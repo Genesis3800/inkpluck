@@ -1,0 +1,65 @@
+#!/usr/bin/python3
+"""Check a built Inkpluck Release app before packaging it."""
+
+import argparse
+import plistlib
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+def codesign(*args):
+    result = subprocess.run(
+        ["/usr/bin/codesign", *args], capture_output=True, check=False
+    )
+    if result.returncode:
+        sys.exit(result.stderr.decode(errors="replace").strip() or "codesign failed")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", type=Path)
+    parser.add_argument("--team-id", help="require this team's timestamped Developer ID signature")
+    args = parser.parse_args()
+    app = args.app.resolve()
+    bundle_id = "local.pictexter.PicTexter"
+    requirement = f'identifier "{bundle_id}"'
+    if args.team_id is not None:
+        if not re.fullmatch(r"[A-Z0-9]{10}", args.team_id):
+            parser.error("--team-id must be a ten-character Apple Developer Team ID")
+        # Apple Developer ID intermediate and Developer ID Application leaf certificates.
+        requirement += (
+            " and anchor apple generic"
+            " and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
+            " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+            f' and certificate leaf[subject.OU] = "{args.team_id}"'
+        )
+
+    codesign("--verify", "--deep", "--strict", "--all-architectures", app)
+    codesign("--verify", "--strict", "--all-architectures", "-R=" + requirement, app)
+    with (app / "Contents/Info.plist").open("rb") as info:
+        if plistlib.load(info).get("CFBundleIdentifier") != bundle_id:
+            sys.exit("The bundle identifier differs from the one used for existing history.")
+
+    details = codesign("--display", "--verbose=4", app).stderr.decode()
+    flags = re.search(r"^CodeDirectory .* flags=0x[0-9a-fA-F]+\(([^)]*)\)", details, re.M)
+    if not flags or "runtime" not in flags[1].split(","):
+        sys.exit("The signed executable is missing Hardened Runtime.")
+    if args.team_id and not re.search(r"^Timestamp=(?!none$)\S.+$", details, re.M | re.I):
+        sys.exit("The Developer ID signature is missing a secure timestamp.")
+
+    signed = codesign("--display", "--entitlements", "-", "--xml", app)
+    permissions = plistlib.loads(signed.stdout) if signed.stdout else {}
+    for key in ("com.apple.security.app-sandbox", "com.apple.security.files.user-selected.read-only"):
+        if permissions.get(key) is not True:
+            sys.exit(f"Missing signed entitlement: {key}")
+    if permissions.get("com.apple.security.get-task-allow", False) is not False:
+        sys.exit("The release grants debugger access.")
+    print("Developer ID signature and release checks passed." if args.team_id
+          else "Local release checks passed. Developer ID and notarization were not assessed.")
+
+
+if __name__ == "__main__":
+    main()
