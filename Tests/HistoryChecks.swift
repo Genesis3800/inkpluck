@@ -1,0 +1,555 @@
+import AppKit
+import ImageIO
+import Observation
+import UniformTypeIdentifiers
+
+private struct HistoryFailure: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+@MainActor
+enum HistoryChecks {
+    private static func expect(_ condition: Bool, _ message: String) throws {
+        guard condition else { throw HistoryFailure(message) }
+        print("PASS", message)
+    }
+
+    private static func wait(_ label: String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !condition() {
+            guard ContinuousClock.now < deadline else { throw HistoryFailure("Timed out: " + label) }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
+    private static func variant(_ image: CGImage, number: Int) throws -> Data {
+        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw HistoryFailure("No image context")
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        context.setFillColor(gray: CGFloat(number) / 255, alpha: 1)
+        context.fill(CGRect(x: 2, y: 2, width: 32, height: 32))
+        let data = NSMutableData()
+        guard let changed = context.makeImage(),
+              let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            throw HistoryFailure("Could not generate fixture")
+        }
+        CGImageDestinationAddImage(destination, changed, nil)
+        guard CGImageDestinationFinalize(destination) else { throw HistoryFailure("Could not write fixture") }
+        return data as Data
+    }
+
+    static func run(fixture: String, directory: URL, relaunch: Bool) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let store = HistoryStore(directory: directory)
+        let model = PanelModel(pasteboard: board, historyStore: store)
+        let firstData = try Data(contentsOf: URL(fileURLWithPath: fixture))
+        let pixels = try await ImageImport.decode(.bytes(firstData))
+        func copyImage(_ data: Data) throws {
+            board.clearContents()
+            guard board.setData(data, forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
+        }
+        func wordParts() throws -> (FragmentSpan, FragmentSpan) {
+            guard let map = model.result?.fragmentMap,
+                  let airway = map.word(at: CGPoint(x: 230, y: 269)), airway.text == "AIRWAY",
+                  let keypad = map.word(at: CGPoint(x: 110, y: 69)), keypad.text == "KEYPAD",
+                  let way = map.span(in: (airway.range.upperBound - 3)..<airway.range.upperBound),
+                  let key = map.span(in: keypad.range.lowerBound..<(keypad.range.lowerBound + 3)) else {
+                throw HistoryFailure("Could not locate test words")
+            }
+            return (way, key)
+        }
+        func choose(_ id: UUID) async throws {
+            model.selectHistory(id)
+            try await wait("selected history entry") { model.activeHistoryID == id && model.canCopyAll }
+        }
+
+        model.startHistory()
+        if !relaunch {
+            try copyImage(firstData)
+            try await wait("unopened panel capture") { model.historyEntries.count == 1 }
+            try expect(model.result == nil, "Images arrive before the panel opens")
+            let first = model.historyEntries[0].id
+            model.opened()
+            try await wait("first image OCR") { model.result?.fragmentMap != nil }
+            let (way, key) = try wordParts()
+            model.commitFragment(way, additive: false)
+            model.commitFragment(key, additive: true)
+            model.editFragment(model.fragments[1].id, text: "Key")
+            let originalIDs = model.fragments.map(\.id)
+            let originalCrops = model.fragments.map(\.cropRect)
+
+            try copyImage(variant(pixels, number: 1))
+            try await wait("background capture while editing") { model.historyEntries.count == 2 }
+            let second = model.historyEntries[0].id
+            try expect(model.activeHistoryID == first && model.selectionText == "WAYKey" && model.fragments.map(\.id) == originalIDs,
+                       "An incoming image preserves the active editor and selected fragments")
+            let version = board.changeCount
+            try await choose(second)
+            model.changeMode(.transcript)
+            let sampleRange = (model.result!.analysis.transcript as NSString).range(of: "BUFFER")
+            model.selectNative("BUFFER", ranges: [sampleRange])
+            try await choose(first)
+            try expect(model.mode == .verify && model.fragments.map(\.id) == originalIDs && model.fragments.map(\.cropRect) == originalCrops &&
+                       model.selectionText == "WAYKey", "Switching away and back restores ordered fragments, crops, and edits")
+            try expect(board.changeCount == version, "Choosing a thumbnail preserves the clipboard")
+
+            model.dismissed()
+            try copyImage(firstData)
+            try await wait("repeat capture") { model.historyEntries.first?.id == first }
+            try expect(model.historyEntries.count == 2 && model.selectionText == "WAYKey", "Recopying an image reuses its saved edits")
+            let concealed = NSPasteboardItem()
+            _ = concealed.setData(try variant(pixels, number: 9), forType: .png)
+            _ = concealed.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+            board.clearContents()
+            board.writeObjects([concealed])
+            await model.finishHistory()
+            let snapshot = try await store.snapshot()
+            try expect(snapshot.entries.count == 2 && snapshot.activeID == first, "Private items are excluded and the active image survives quit")
+            // The board may still contain an older image when Inkpluck relaunches.
+            try copyImage(variant(pixels, number: 1))
+            let reopened = PanelModel(pasteboard: board, historyStore: store)
+            reopened.startHistory()
+            await reopened.finishHistory()
+            let unchanged = try await store.snapshot()
+            try expect(unchanged.entries.map(\.id) == snapshot.entries.map(\.id) &&
+                       unchanged.entries.map(\.date) == snapshot.entries.map(\.date),
+                       "Relaunching preserves the order and dates of previously captured images")
+            return
+        }
+
+        model.opened()
+        try await wait("cold launch restore") { model.canCopySelection && model.historyEntries.count == 2 }
+        let first = model.activeHistoryID!
+        let second = model.historyEntries.first { $0.id != first }!.id
+        try expect(model.fragments.map(\.text) == ["WAY", "Key"] && model.fragments.map(\.span.text) == ["WAY", "KEY"] &&
+                   model.fragments.allSatisfy { $0.crop.width > 0 && $0.crop.height > 0 },
+                   "A separate process restores both original source crops and their edited copy text")
+        let firstCrop = model.fragments[0].crop
+        try await choose(second)
+        try expect(model.mode == .transcript && model.selectionText == "BUFFER" && !model.nativeRanges.isEmpty,
+                   "A previous transcript selection and its mode survive restart")
+        try await choose(first)
+        model.copy(all: false)
+        try expect(board.string(forType: .string) == "WAYKey", "Copy Selection uses the restored fragment order")
+        model.copy(all: true)
+        try expect(board.string(forType: .string) == model.result?.analysis.transcript, "Copy All retains the original transcript")
+        var expectedNewest = model.historyEntries.map(\.id)
+        for index in 2...21 {
+            let previousNewest = model.historyEntries[0].id
+            try copyImage(variant(pixels, number: index))
+            model.opened()
+            try await wait("history entry " + String(index)) { model.historyEntries.first?.id != previousNewest }
+            expectedNewest.insert(model.historyEntries[0].id, at: 0)
+        }
+        try expect(model.historyEntries.map(\.id) == Array(expectedNewest.prefix(20)) && !model.historyEntries.contains { $0.id == first },
+                   "Exactly the latest 20 distinct images remain in capture order")
+        try expect(model.activeHistoryID == first && model.selectionText == "WAYKey" && model.fragments[0].crop.width == firstCrop.width,
+                   "An evicted image remains editable while it is open")
+        model.editFragment(model.fragments[0].id, text: "Way")
+        try copyImage(variant(pixels, number: 22))
+        await model.finishHistory()
+        let snapshot = try await store.snapshot()
+        try expect(snapshot.entries.count == 20 && snapshot.entries[1].id == expectedNewest[0] &&
+                   !snapshot.entries.contains { $0.id == first }, "Quitting flushes the newest clipboard image and keeps the 20-image limit on disk")
+
+        let batchModel = PanelModel(pasteboard: board, historyStore: store)
+        batchModel.startHistory()
+        let batch = try [23, 24].map { index in
+            let item = NSPasteboardItem()
+            item.setData(try variant(pixels, number: index), forType: .png)
+            return item
+        }
+        board.clearContents()
+        board.writeObjects(batch)
+        await batchModel.finishHistory()
+        let afterBatch = try await store.snapshot()
+        let firstOfBatch = try await ImageImport.decode(.bytes(variant(pixels, number: 23)))
+        let matching = try await store.insert(firstOfBatch, at: .distantPast, promoteExisting: false)
+        try expect(afterBatch.entries.count == 20 && afterBatch.entries[2].id == snapshot.entries[0].id &&
+                   afterBatch.entries[0].id == matching?.id,
+                   "Copying two images together adds both thumbnails in their original order")
+    }
+}
+
+extension HistoryChecks {
+    static func settings(fixture: String, directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let store = HistoryStore(directory: directory)
+        let original = try Data(contentsOf: URL(fileURLWithPath: fixture))
+        let pixels = try await ImageImport.decode(.bytes(original))
+        // A pre-settings archive has entries and an active ID, but no preferences key.
+        guard let old = try await store.insert(pixels) else { throw HistoryFailure("Missing fixture entry") }
+        try store.setActive(old.id)
+        let index = directory.appending(path: "index.json")
+        var legacy = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String: Any]
+        legacy.removeValue(forKey: "preferences")
+        try JSONSerialization.data(withJSONObject: legacy).write(to: index, options: .atomic)
+
+        func copyImage(_ number: Int) throws {
+            let data = try variant(pixels, number: number)
+            board.clearContents()
+            guard board.setData(data, forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
+        }
+        func diskUsage() throws -> Int64 {
+            var total: Int64 = 0
+            for entry in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where entry.lastPathComponent.hasPrefix("entry-") {
+                for file in try FileManager.default.contentsOfDirectory(at: entry, includingPropertiesForKeys: [.fileSizeKey]) {
+                    total += Int64(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+                }
+            }
+            return total
+        }
+
+        try await checkDeletionFailure(pixels, directory: directory.appending(path: "protected"))
+        try await checkLegacySelections(pixels, directory: directory.appending(path: "legacy-selections"))
+        try await checkMaximum(pixels, directory: directory.appending(path: "oversized"))
+        let model = PanelModel(pasteboard: board, historyStore: store)
+        model.opened()
+        try await wait("legacy image") { model.historySettingsReady && model.result?.fragmentMap != nil }
+        try expect(model.imageLimit == 20 && model.automaticCollection && model.activeHistoryID == old.id,
+                   "Build 4 history opens with the previous image, automatic collection, and a limit of 20")
+        await model.requestImageLimit(50)
+        try expect(model.imageLimit == 50 && model.storageConfirmation == nil, "Raising the limit takes effect without confirmation")
+        await model.requestImageLimit(27)
+        await model.requestImageLimit(0)
+        try expect(model.imageLimit == 27, "A custom limit is accepted and zero cannot replace it")
+        guard let word = model.result?.fragmentMap?.word(at: CGPoint(x: 230, y: 269)) else { throw HistoryFailure("Missing word") }
+        model.commitFragment(word, additive: false)
+        model.editFragment(model.fragments[0].id, text: "edited")
+        for count in 2...5 {
+            try copyImage(count)
+            model.opened()
+            try await wait("copied image") { model.historyEntries.count == count }
+        }
+        try expect(model.storageBytes == diskUsage(), "Storage usage matches the saved originals, thumbnails, and edits on disk")
+
+        await model.requestImageLimit(2)
+        try expect(model.storageConfirmation?.removedCount == 3 && model.imageLimit == 27,
+                   "Reducing the limit previews the exact removal count before changing anything")
+        model.cancelStorageChange()
+        try expect(model.historyEntries.count == 5 && model.imageLimit == 27, "Cancel preserves all five images and the old limit")
+
+        await model.requestImageLimit(2)
+        try copyImage(6)
+        model.opened()
+        try await wait("copy during trim") { model.historyEntries.count == 6 }
+        await model.confirmStorageChange()
+        try expect(model.historyEntries.count == 6 && model.storageConfirmation?.removedCount == 4,
+                   "A copy arriving during confirmation requires a fresh trim decision")
+        let keep = Array(model.historyEntries.prefix(2).map(\.id))
+        await model.confirmStorageChange()
+        try expect(model.imageLimit == 2 && model.historyEntries.map(\.id) == keep &&
+                   model.activeHistoryID == old.id && model.selectionText == "edited",
+                   "Confirmed trim retains the newest images and the open editor with its edits")
+        try expect(model.storageBytes == diskUsage(), "Trimming releases the removed images’ disk usage")
+
+        await model.setAutomaticCollection(false)
+        try copyImage(7)
+        model.opened()
+        try await Task.sleep(for: .milliseconds(450))
+        try expect(!model.automaticCollection && model.historyEntries.map(\.id) == keep,
+                   "Paused collection ignores copied images even with the panel open")
+        model.paste([NSItemProvider(item: original as NSData, typeIdentifier: UTType.png.identifier)])
+        try await wait("manual paste while paused") { model.canCopyAll && model.activeHistoryID == model.historyEntries.first?.id && model.activeHistoryID != keep.first }
+        try expect(!model.automaticCollection && model.historyEntries.count == 2, "Manual Paste Image still works while collection is paused")
+        let pausedIDs = model.historyEntries.map(\.id)
+        await model.finishHistory()
+
+        let reopened = PanelModel(pasteboard: board, historyStore: store)
+        reopened.opened()
+        try await wait("preferences after relaunch") { reopened.historySettingsReady && reopened.canCopyAll }
+        try expect(!reopened.automaticCollection && reopened.imageLimit == 2 && reopened.historyEntries.map(\.id) == pausedIDs,
+                   "Collection and the image limit survive a fresh model and archive reload")
+        await reopened.setAutomaticCollection(true)
+        reopened.opened()
+        try await Task.sleep(for: .milliseconds(450))
+        try expect(reopened.historyEntries.map(\.id) == pausedIDs, "Resuming does not import an image copied during the pause")
+        try copyImage(8)
+        reopened.opened()
+        try await wait("resumed collection") { reopened.historyEntries.first?.id != pausedIDs.first }
+
+        await reopened.requestClearHistory()
+        reopened.cancelStorageChange()
+        try expect(reopened.historyEntries.count == 2 && reopened.canCopyAll, "Canceling Clear History keeps the archive and editor open")
+        await reopened.requestClearHistory()
+        let previousIDs = Set(reopened.historyEntries.map(\.id))
+        try copyImage(9)
+        reopened.opened()
+        try await wait("copy during clear") { Set(reopened.historyEntries.map(\.id)) != previousIDs }
+        await reopened.confirmStorageChange()
+        try expect(reopened.storageConfirmation?.removedCount == 2 && reopened.historyEntries.count == 2,
+                   "Clear requires a new decision when the affected images change but their count stays the same")
+        let boardVersion = board.changeCount
+        await reopened.confirmStorageChange()
+        try expect(reopened.historyEntries.isEmpty && reopened.result == nil && !reopened.canCopyAll && board.changeCount == boardVersion,
+                   "Confirmed Clear empties history and closes the editor while preserving the clipboard")
+        try expect(reopened.storageBytes == 0 && diskUsage() == 0, "Clearing removes saved images, thumbnails, and edits from disk")
+        await reopened.finishHistory()
+
+        let cleared = PanelModel(pasteboard: board, historyStore: store)
+        cleared.opened()
+        try await wait("cleared archive ready") { cleared.historySettingsReady }
+        try await Task.sleep(for: .milliseconds(450))
+        try expect(cleared.historyEntries.isEmpty && cleared.result == nil, "A restart cannot reimport the just-cleared clipboard image")
+        try copyImage(9)
+        cleared.opened()
+        try await wait("a fresh copy after Clear") { cleared.historyEntries.count == 1 }
+        try expect(cleared.imageLimit == 2, "A new copy of the same image is collected after Clear")
+        await cleared.requestImageLimit(27)
+        for number in 10...30 {
+            try copyImage(number)
+            cleared.opened()
+        }
+        await cleared.finishHistory()
+        let enlarged = try await store.snapshot()
+        try expect(cleared.historyEntries.count == 22 && enlarged.entries.count == 22 && enlarged.settings.limit == 27,
+                   "A custom limit above 20 is honored by both the sidebar and the persisted archive")
+    }
+
+    private static func checkMaximum(_ pixels: CGImage, directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        guard let seed = try await store.insert(pixels, at: .distantPast) else { throw HistoryFailure("Missing legacy image") }
+        let index = directory.appending(path: "index.json")
+        var archive = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String: Any]
+        var records = archive["entries"] as! [[String: Any]]
+        let files = FileManager.default
+        let seedFolder = directory.appending(path: "entry-\(seed.id)")
+        // Build a legacy 501-entry archive cheaply using immutable fixture payloads.
+        for number in 1...500 {
+            let id = UUID()
+            let folder = directory.appending(path: "entry-\(id)")
+            try files.createDirectory(at: folder, withIntermediateDirectories: false)
+            for name in ["image.png", "thumbnail.png"] {
+                try files.linkItem(at: seedFolder.appending(path: name), to: folder.appending(path: name))
+            }
+            records.append(["id": id.uuidString, "date": Double(number), "fingerprint": "fixture-\(number)"])
+        }
+        archive["entries"] = Array(records.reversed())
+        archive["preferences"] = ["limit": 1000, "isPaused": false]
+        try JSONSerialization.data(withJSONObject: archive).write(to: index, options: .atomic)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = PanelModel(pasteboard: board, historyStore: store)
+        model.startHistory()
+        try await wait("oversized history migration") { model.historySettingsReady }
+        try expect(model.imageLimit == 499 && model.historyEntries.count == 501 && model.needsHistoryTrim,
+                   "An oversized legacy archive adopts the 499 limit and preserves its images for review")
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String: Any]
+        try expect((saved["preferences"] as? [String: Any])?["limit"] as? Int == 499,
+                   "The upgraded image limit is persisted")
+        await model.requestImageLimit(500)
+        try expect(model.imageLimit == 499 && model.storageConfirmation == nil, "Settings rejects a custom limit of 500")
+        let stamp = HistoryClipboardVersion(board)
+        for bad in [0, 500, Int.max] {
+            let proposal = HistoryChange.limit(bad).plan(for: model.historyEntries.map(\.id))
+            do {
+                _ = try store.apply(proposal, clipboard: stamp, requestedAt: .now)
+                throw HistoryFailure("Archive accepted invalid limit")
+            } catch is CocoaError { }
+        }
+        try expect(try store.settings().limit == 499, "The on-disk store enforces both ends of the 1–499 range")
+        let different = try await ImageImport.decode(.bytes(variant(pixels, number: 75)))
+        let blocked = try await store.insert(different)
+        let beforeApproval = try await store.snapshot()
+        try expect(blocked == nil && beforeApproval.entries.count == 501,
+                   "A new capture cannot silently trim an oversized library before confirmation")
+        board.clearContents()
+        let source = try Data(contentsOf: seedFolder.appending(path: "image.png"))
+        guard board.setData(source, forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
+        try await wait("legacy duplicate promotion") { model.historyEntries.first?.id == seed.id }
+        try expect(model.historyEntries.count == 501, "Promoting a duplicate preserves all legacy rows in the sidebar")
+        await model.requestImageLimit(499)
+        try expect(model.storageConfirmation?.removedCount == 2, "Trimming 501 images to 499 previews two removals")
+        model.cancelStorageChange()
+        try expect(model.historyEntries.count == 501, "Cancel preserves the entire oversized archive")
+        let retained = Array(model.historyEntries.prefix(499).map(\.id))
+        await model.requestImageLimit(499)
+        await model.confirmStorageChange()
+        try expect(!model.needsHistoryTrim && model.historyEntries.map(\.id) == retained,
+                   "Confirm retains exactly the newest 499 images")
+        board.clearContents()
+        guard board.setData(try variant(pixels, number: 75), forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
+        try await wait("capture at the maximum") { model.historyEntries.first?.id != retained.first }
+        try expect(model.historyEntries.count == 499 && model.historyEntries.dropFirst().map(\.id) == Array(retained.dropLast()),
+                   "A capture at capacity replaces exactly the oldest image")
+        await model.finishHistory()
+        let restarted = try await HistoryStore(directory: directory).snapshot()
+        try expect(restarted.settings.limit == 499 && restarted.entries.map(\.id) == model.historyEntries.map(\.id),
+                   "Relaunch preserves all 499 retained rows in order")
+        try await checkConcurrentScan(directory: directory, before: restarted)
+    }
+
+    private static func checkConcurrentScan(directory: URL, before: HistoryStore.Snapshot) async throws {
+        guard let first = before.entries.first, let last = before.entries.last, first.id != last.id else {
+            throw HistoryFailure("Missing scan fixtures")
+        }
+        let writer = HistoryStore(directory: directory)
+        let reader = HistoryStore(directory: directory)
+        let untouchedBytes = before.usedBytes - first.byteCount - last.byteCount
+        var sizes = [first.byteCount, last.byteCount]
+        var committedSizes: Set<[Int64]> = [sizes]
+        async let reading = reader.snapshot()
+        for length in 1...40 {
+            let draft = SavedSelection(nativeText: String(repeating: "x", count: length))
+            for (position, entry) in [first, last].enumerated() {
+                guard let saved = try writer.saveSelection(draft, for: entry.id) else { throw HistoryFailure("Draft was lost") }
+                sizes[position] = saved.bytes
+                committedSizes.insert(sizes)
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        let observed = try await reading
+        guard let firstSize = observed.entries.first?.byteCount, let lastSize = observed.entries.last?.byteCount else {
+            throw HistoryFailure("Snapshot lost the edited rows")
+        }
+        try expect(committedSizes.contains([firstSize, lastSize]) && observed.usedBytes == untouchedBytes + firstSize + lastSize,
+                   "A scan overlapping edits reports a combination of file sizes that existed together")
+        async let clearingScan = reader.snapshot()
+        let board = HistoryClipboardVersion(board: "fixture", boot: "fixture", version: 1)
+        let clear = HistoryChange.clear.plan(for: before.entries.map(\.id))
+        _ = try writer.apply(clear, clipboard: board, requestedAt: .now)
+        let concurrent = try await clearingScan
+        let after = try await reader.snapshot()
+        try expect((concurrent.entries.isEmpty || concurrent.entries.map(\.id) == before.entries.map(\.id)) &&
+                   after.entries.isEmpty && after.usedBytes == 0,
+                   "A concurrent Clear leaves no partially removed rows or restored thumbnails")
+    }
+
+    private static func checkDeletionFailure(_ pixels: CGImage, directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        guard let entry = try await store.insert(pixels) else { throw HistoryFailure("Missing deletion fixture") }
+        let plan = HistoryChange.clear.plan(for: [entry.id])
+        let stamp = HistoryClipboardVersion(board: "fixture", boot: "fixture", version: 1)
+        let image = directory.appending(path: "entry-\(entry.id.uuidString)/image.png")
+        let index = directory.appending(path: "index.json")
+        for file in [index, image] {
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: file.path)
+            defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file.path) }
+            var failed = false
+            do { _ = try store.apply(plan, clipboard: stamp, requestedAt: .now) }
+            catch { failed = true }
+            let kept = try await store.snapshot()
+            try expect(failed && kept.entries.map(\.id) == [entry.id] && FileManager.default.fileExists(atPath: image.path),
+                       "A locked \(file.lastPathComponent) reports the failure and preserves the saved image")
+        }
+        let earlierImport = HistoryMoment.now
+        let retry = try store.apply(plan, clipboard: stamp, requestedAt: .now)
+        let empty = try await store.snapshot()
+        try expect(retry == .applied && empty.entries.isEmpty && !FileManager.default.fileExists(atPath: image.path),
+                   "Clear can be retried after unlocking the file")
+        let late = try await store.insert(pixels, submittedAt: earlierImport)
+        let fresh = try await store.insert(pixels, at: .distantPast)
+        try expect(late == nil && fresh != nil, "Clear discards an older pending import and accepts a fresh copy after a clock correction")
+        guard let fresh else { throw HistoryFailure("Missing fresh entry") }
+        let thumbnail = directory.appending(path: "entry-\(fresh.id.uuidString)/thumbnail.png")
+        try FileManager.default.removeItem(at: thumbnail)
+        let repaired = try await store.snapshot()
+        try expect(repaired.entries.first?.id == fresh.id && FileManager.default.fileExists(atPath: thumbnail.path),
+                   "A missing thumbnail is rebuilt from the original without losing the history entry")
+        let original = thumbnail.deletingLastPathComponent().appending(path: "image.png")
+        for file in [original, thumbnail] { try Data([0]).write(to: file) }
+        let damaged = try await store.snapshot()
+        guard let damagedEntry = damaged.entries.first else { throw HistoryFailure("Lost damaged entry") }
+        let clear = HistoryChange.clear.plan(for: damaged.entries.map(\.id))
+        let removed = try store.apply(clear, clipboard: stamp, requestedAt: .now)
+        try expect(damagedEntry.thumbnail == nil && damaged.usedBytes == 2 && removed == .applied &&
+                   !FileManager.default.fileExists(atPath: original.path),
+                   "A damaged image remains counted and can be removed with Clear History")
+    }
+}
+
+extension HistoryChecks {
+    private static func checkLegacySelections(_ image: CGImage, directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let store = HistoryStore(directory: directory)
+        guard let id = try await store.insert(image)?.id else { throw HistoryFailure("Missing legacy image") }
+        try store.setActive(id)
+        let file = directory.appending(path: "entry-\(id.uuidString)/selection.json")
+        func oldDraft(text: String, ranges: [NSRange]) throws {
+            let draft = SavedSelection(nativeText: text, nativeRanges: ranges)
+            var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(draft)) as! [String: Any]
+            json["mode"] = "liveText"
+            try JSONSerialization.data(withJSONObject: json).write(to: file, options: .atomic)
+        }
+        func reopen() async throws -> PanelModel {
+            let model = PanelModel(pasteboard: board, historyStore: store)
+            model.opened()
+            try await wait("legacy selection and character map") { model.result?.fragmentMap != nil && model.canCopyAll }
+            return model
+        }
+
+        let transcript = "KEYPAD\nBUFFER\nAIRWAY"
+        let ranges = ["WAY", "KEY"].map { (transcript as NSString).range(of: $0) }
+        try oldDraft(text: "WAY\nKEY", ranges: ranges)
+        let model = PanelModel(pasteboard: board, historyStore: store)
+        // As soon as Apple's transcript arrives, switch views before the separate geometry task runs.
+        withObservationTracking {
+            _ = model.result
+        } onChange: {
+            Task { @MainActor in model.changeMode(.transcript) }
+        }
+        model.opened()
+        try await wait("geometry while viewing the legacy transcript") {
+            model.mode == .transcript && model.result?.fragmentMap != nil && model.canCopyAll
+        }
+        try expect(model.fragments.isEmpty && model.selectionText == "WAY\nKEY",
+                   "Opening the transcript during recognition keeps its legacy selection while geometry loads")
+        model.changeMode(.verify)
+        try expect(model.mode == .verify && model.fragments.map(\.text) == ["WAY", "KEY"] &&
+                   model.fragments.map(\.span.firstLine) == [3, 1] && model.fragments.allSatisfy { $0.crop.width > 0 },
+                   "A native-mode draft restores partial-word crops in its stored range order")
+        model.copy(all: false)
+        try expect(board.string(forType: .string) == "WAYKEY", "Restored native fragments copy without a generated separator")
+        model.editFragment(model.fragments[0].id, text: "Way")
+        let ids = model.fragments.map(\.id)
+        model.changeMode(.transcript)
+        model.selectNative("BUFFER", ranges: [(transcript as NSString).range(of: "BUFFER")])
+        model.changeMode(.verify)
+        try expect(model.fragments.map(\.id) == ids && model.selectionText == "WayKEY",
+                   "Reading and selecting the transcript preserves image fragments and edits")
+        await model.finishHistory()
+        let restored = try await reopen()
+        try expect(restored.fragments.map(\.id) == ids && restored.selectionText == "WayKEY",
+                   "Migrated selections reopen with stable IDs and later edits")
+
+        guard let map = restored.result?.fragmentMap else { throw HistoryFailure("Missing migration geometry") }
+        let reordered = "EXTRA\nBUFFER\nAIRWAY\nKEYPAD"
+        let shiftedRanges = ["KEY", "WAY"].map { (reordered as NSString).range(of: $0) }
+        try expect(map.restoredSpans(for: shiftedRanges, in: reordered)?.map(\.firstLine) == [1, 3],
+                   "Unique enclosing words recover source ranges when recognition orders differ")
+        let repeated = "KEYPAD\nKEYPAD\nBUFFER"
+        try expect(map.restoredSpans(for: [(repeated as NSString).range(of: "KEY")], in: repeated) == nil,
+                   "A repeated word without a reliable matching position is never guessed")
+        await restored.finishHistory()
+
+        try oldDraft(text: "KEPT", ranges: [NSRange(location: 0, length: 4)])
+        let fallback = try await reopen()
+        try expect(fallback.fragments.isEmpty && fallback.nativeRanges.isEmpty && fallback.selectionText == "KEPT",
+                   "Changed OCR retains legacy copy text without highlighting the wrong word")
+        fallback.changeMode(.transcript)
+        fallback.copy(all: false)
+        try expect(board.string(forType: .string) == "KEPT" && fallback.canCopyAll,
+                   "The transcript fallback keeps unmatched saved text available for copying")
+        await fallback.finishHistory()
+        let reopenedFallback = try await reopen()
+        reopenedFallback.changeMode(.verify)
+        try expect(reopenedFallback.selectionText == "KEPT" && reopenedFallback.fragments.isEmpty,
+                   "Returning from a saved transcript after relaunch preserves unplaceable legacy text")
+        await reopenedFallback.finishHistory()
+
+        try oldDraft(text: "WAY\nLOST", ranges: [ranges[0], NSRange(location: 1000, length: 4)])
+        let partial = try await reopen()
+        partial.changeMode(.transcript)
+        try expect(partial.nativeRanges == [ranges[0]] && partial.selectionText == "WAY\nLOST" && partial.fragments.isEmpty,
+                   "Mixed-validity legacy ranges highlight the trustworthy portion and keep the complete copy text")
+        await partial.finishHistory()
+    }
+}

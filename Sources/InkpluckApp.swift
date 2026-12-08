@@ -1,0 +1,49 @@
+import AppKit
+import SwiftUI
+
+@main
+struct InkpluckApp: App {
+    @NSApplicationDelegateAdaptor(InkpluckDelegate.self) private var delegate
+
+    var body: some Scene {
+        MenuBarExtra {
+            PanelView(model: delegate.model, openSettings: delegate.openSettings, openFullView: delegate.openFullView)
+        } label: {
+            Image("InkpluckMenuBar", label: Text("Inkpluck"))
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+@MainActor
+private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
+    let model = PanelModel(historyStore: HistoryStore())
+    private lazy var settings = SettingsWindowPresenter(model: model)
+    private lazy var fullView = FullViewPresenter(model: model)
+    private var finishingHistory = false
+
+    func openFullView() { fullView.show() }
+
+    func openSettings(_ pane: SettingsPane) { settings.show(pane) }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        model.startHistory()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !finishingHistory else { return .terminateLater }
+        guard let writes = model.stopHistoryCapture() else { return .terminateNow }
+        finishingHistory = true
+        Task(name: "Finish image history before quitting") { @concurrent in
+            await writes.value
+            // AppKit waits in a nested modal run loop. A main-queue task may be the
+            // caller of terminate(), so deliver the reply directly in that run loop.
+            let loop = CFRunLoopGetMain()
+            CFRunLoopPerformBlock(loop, RunLoop.Mode.modalPanel.rawValue as CFString) {
+                MainActor.assumeIsolated { NSApp.reply(toApplicationShouldTerminate: true) }
+            }
+            CFRunLoopWakeUp(loop)
+        }
+        return .terminateLater
+    }
+}

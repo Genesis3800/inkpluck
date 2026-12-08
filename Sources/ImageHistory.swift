@@ -1,0 +1,296 @@
+import AppKit
+import Observation
+
+/// Saves clipboard changes independently of which screenshot the panel is displaying.
+@MainActor
+@Observable
+final class ImageHistory {
+    private(set) var entries: [HistoryEntry] = []
+    private(set) var preferredID: UUID?
+    private(set) var access: NSPasteboard.AccessBehavior
+    private(set) var notice: String?
+    private(set) var limit = 20
+    private(set) var isPaused = false
+    private(set) var usedBytes: Int64 = 0
+    private(set) var isReady = false
+
+    private let store: HistoryStore
+    private let pasteboard: NSPasteboard
+    @ObservationIgnored private var monitor: ClipboardMonitor?
+    @ObservationIgnored private var writer: Task<Void, Never>?
+    @ObservationIgnored private var displayUpdates: Task<Void, Never>?
+    @ObservationIgnored private var commands: AsyncStream<Command>.Continuation?
+    @ObservationIgnored private var sizes: [UUID: Int64] = [:]
+    @ObservationIgnored private var editedSizes: [UUID: HistoryStore.DraftSize] = [:]
+    @ObservationIgnored private var pauseRequest: UUID?
+
+    private struct Capture: Sendable {
+        enum Source: Sendable {
+            case clipboard(ImageImport.Input, HistoryClipboardVersion)
+            case decoded(CGImage)
+        }
+        let source: Source
+        let date: Date
+        let promoteExisting: Bool
+        let submittedAt: HistoryMoment
+        var completion: CheckedContinuation<UUID?, Never>?
+    }
+
+    private enum Command: Sendable {
+        case capture(Capture)
+        case change(HistoryChangePlan, HistoryClipboardVersion, HistoryMoment, CheckedContinuation<HistoryChangeOutcome, any Error>)
+        case pause(Bool, HistoryClipboardVersion, UUID, CheckedContinuation<Void, any Error>)
+    }
+
+    private enum Update: Sendable {
+        case inserted(HistoryEntry)
+        case initial(HistoryStore.Snapshot)
+        case changed(HistoryStore.Snapshot, HistoryChangeOutcome, CheckedContinuation<HistoryChangeOutcome, any Error>)
+        case changeFailed(HistoryStore.Snapshot?, any Error, CheckedContinuation<HistoryChangeOutcome, any Error>)
+        case paused(HistorySettings, UUID, CheckedContinuation<Void, any Error>)
+        case failure(String)
+    }
+
+    init(store: HistoryStore, pasteboard: NSPasteboard) {
+        self.store = store
+        self.pasteboard = pasteboard
+        self.access = pasteboard.accessBehavior
+    }
+
+    func start(entriesChanged: @escaping () -> Void) {
+        guard writer == nil else { return }
+        let (stream, input) = AsyncStream<Command>.makeStream()
+        let (updates, output) = AsyncStream<Update>.makeStream()
+        commands = input
+        // The writer can drain during AppKit's termination modal loop, independently of the UI.
+        writer = Task(name: "Save image history in order") { @concurrent [store] in
+            do { output.yield(.initial(try await store.snapshot())) }
+            catch { output.yield(.failure("Couldn’t load image history. \(error.localizedDescription)")) }
+            for await command in stream {
+                switch command {
+                case .capture(let capture):
+                    var id: UUID?
+                    do {
+                        let pixels: CGImage
+                        let version: HistoryClipboardVersion?
+                        switch capture.source {
+                        case .clipboard(let data, let stamp):
+                            pixels = try await ImageImport.decode(data)
+                            version = stamp
+                        case .decoded(let image):
+                            pixels = image
+                            version = nil
+                        }
+                        if let entry = try await store.insert(pixels, at: capture.date, promoteExisting: capture.promoteExisting,
+                                                              automaticClipboard: version, submittedAt: capture.submittedAt) {
+                            id = entry.id
+                            output.yield(.inserted(entry))
+                        }
+                    } catch is ImageImport.Failure {
+                        // An advertised clipboard image can disappear while being read.
+                    } catch {
+                        output.yield(.failure("Couldn’t save the image in history. \(error.localizedDescription)"))
+                    }
+                    capture.completion?.resume(returning: id)
+                case .change(let plan, let clipboard, let date, let completion):
+                    do {
+                        let outcome = try store.apply(plan, clipboard: clipboard, requestedAt: date)
+                        output.yield(.changed(try await store.snapshot(), outcome, completion))
+                    } catch { output.yield(.changeFailed(try? await store.snapshot(), error, completion)) }
+                case .pause(let paused, let clipboard, let request, let completion):
+                    do { output.yield(.paused(try store.setPaused(paused, clipboard: clipboard), request, completion)) }
+                    catch { completion.resume(throwing: error) }
+                }
+            }
+            output.finish()
+        }
+        displayUpdates = Task(name: "Publish image history") { [weak self] in
+            for await update in updates {
+                guard let self else { return }
+                switch update {
+                case .initial(let index):
+                    publish(index)
+                    entriesChanged()
+                case .inserted(let entry):
+                    merge(entry)
+                    entriesChanged()
+                case .changed(let index, let outcome, let completion):
+                    publish(index)
+                    entriesChanged()
+                    completion.resume(returning: outcome)
+                case .changeFailed(let index, let error, let completion):
+                    if let index { publish(index); entriesChanged() }
+                    completion.resume(throwing: error)
+                case .paused(let settings, let request, let completion):
+                    if pauseRequest == request {
+                        pauseRequest = nil
+                        isPaused = settings.isPaused
+                        monitor?.paused = isPaused
+                        monitor?.ignoredVersion = settings.ignoredClipboard
+                        monitor?.checkNow()
+                    }
+                    completion.resume()
+                case .failure(let message): notice = message
+                }
+            }
+        }
+        let launchVersion = pasteboard.changeCount
+        var lastVersion: Int?
+        var lastDate = Date.distantPast
+        let watcher = ClipboardMonitor(pasteboard: pasteboard, onImage: { [pasteboard] version, data in
+            var date = Date()
+            if version == lastVersion, date <= lastDate {
+                date = Date(timeIntervalSinceReferenceDate: lastDate.timeIntervalSinceReferenceDate.nextUp)
+            }
+            lastVersion = version
+            lastDate = date
+            let stamp = HistoryClipboardVersion(pasteboard, version: version)
+            input.yield(.capture(Capture(source: .clipboard(data, stamp), date: date, promoteExisting: version != launchVersion,
+                                         submittedAt: .now)))
+        }, onAccessChange: { [weak self] access in self?.access = access })
+        // Read the small preference record before the monitor's first synchronous check.
+        // This also permits a launch immediately followed by Quit to flush a new clipboard image.
+        do {
+            let settings = try store.settings()
+            watcher.paused = settings.isPaused
+            watcher.ignoredVersion = settings.ignoredClipboard
+            isPaused = settings.isPaused
+            limit = settings.limit
+        } catch {
+            watcher.paused = true
+            notice = "Couldn’t load capture preferences. \(error.localizedDescription)"
+        }
+        monitor = watcher
+        watcher.start()
+    }
+
+    private func publish(_ snapshot: HistoryStore.Snapshot) {
+        entries = snapshot.entries
+        preferredID = snapshot.activeID
+        limit = snapshot.settings.limit
+        isPaused = snapshot.settings.isPaused
+        if pauseRequest == nil {
+            monitor?.paused = isPaused
+            monitor?.ignoredVersion = snapshot.settings.ignoredClipboard
+        }
+        sizes = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0.byteCount) })
+        usedBytes = snapshot.usedBytes
+        // A draft can be saved after the writer reads its snapshot but before the UI sees it.
+        editedSizes = editedSizes.filter { id, edit in sizes[id] != nil && edit.savedAt > snapshot.sampledAt }
+        for (id, edit) in editedSizes { updateSize(edit.bytes, for: id) }
+        isReady = true
+    }
+
+    private func updateSize(_ size: Int64, for id: UUID) {
+        let previous = sizes.updateValue(size, forKey: id) ?? 0
+        usedBytes += size - previous
+    }
+
+    private func merge(_ entry: HistoryEntry) {
+        // A different running copy can clear a row after this writer has queued its thumbnail.
+        guard let currentSize = try? store.currentSize(for: entry.id) else { return }
+        updateSize(currentSize, for: entry.id)
+        if let existing = entries.first(where: { $0.id == entry.id }), existing.date >= entry.date { return }
+        let retainedCount = entries.count > HistorySettings.imageLimits.upperBound ? entries.count : limit
+        entries.removeAll { $0.id == entry.id }
+        entries.append(entry)
+        entries.sort {
+            if $0.date == $1.date { return $0.id.uuidString > $1.id.uuidString }
+            return $0.date > $1.date
+        }
+        while entries.count > retainedCount {
+            let evicted = entries.removeLast().id
+            usedBytes -= sizes.removeValue(forKey: evicted) ?? 0
+            editedSizes.removeValue(forKey: evicted)
+            if preferredID == evicted { preferredID = nil }
+        }
+    }
+
+    func plan(_ change: HistoryChange) -> HistoryChangePlan { change.plan(for: entries.map(\.id)) }
+
+    func apply(_ plan: HistoryChangePlan) async throws -> HistoryChangeOutcome {
+        let version = HistoryClipboardVersion(pasteboard)
+        return try await withCheckedThrowingContinuation { completion in
+            guard let commands, case .enqueued = commands.yield(.change(plan, version, .now, completion)) else {
+                completion.resume(throwing: CancellationError())
+                return
+            }
+        }
+    }
+
+    func setPaused(_ paused: Bool) async throws {
+        guard paused != isPaused || pauseRequest != nil else { return }
+        let request = UUID()
+        pauseRequest = request
+        let version = HistoryClipboardVersion(pasteboard)
+        // Stop before any suspension so a copy made while the switch changes cannot slip in.
+        monitor?.paused = true
+        do {
+            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
+                guard let commands, case .enqueued = commands.yield(.pause(paused, version, request, completion)) else {
+                    completion.resume(throwing: CancellationError())
+                    return
+                }
+            }
+        } catch {
+            if pauseRequest == request {
+                pauseRequest = nil
+                monitor?.paused = isPaused
+            }
+            throw error
+        }
+    }
+
+    func checkClipboard() { monitor?.checkNow() }
+    func requestAccess() { monitor?.requestAccess() }
+
+    func stopCapturing() -> Task<Void, Never>? {
+        if let monitor {
+            monitor.checkNow()
+            monitor.stop()
+            self.monitor = nil
+            commands?.finish()
+            commands = nil
+        }
+        return writer
+    }
+
+    func finish() async {
+        await stopCapturing()?.value
+        await displayUpdates?.value
+    }
+
+    func record(_ pixels: CGImage, at date: Date, submittedAt: HistoryMoment = .now) async -> UUID? {
+        guard let commands else { return nil }
+        return await withCheckedContinuation { completion in
+            let capture = Capture(source: .decoded(pixels), date: date, promoteExisting: true,
+                                  submittedAt: submittedAt, completion: completion)
+            if case .terminated = commands.yield(.capture(capture)) { completion.resume(returning: nil) }
+        }
+    }
+
+    func image(for id: UUID) async throws -> CGImage { try await store.image(for: id) }
+
+    func draft(for id: UUID) -> SavedSelection {
+        do { return try store.selection(for: id) }
+        catch {
+            notice = "Couldn’t restore the saved selection. \(error.localizedDescription)"
+            return SavedSelection()
+        }
+    }
+
+    func save(_ draft: SavedSelection, for id: UUID) {
+        do {
+            if let size = try store.saveSelection(draft, for: id) {
+                editedSizes[id] = size
+                if sizes[id] != nil { updateSize(size.bytes, for: id) }
+            }
+        } catch { notice = "Couldn’t save the selection. \(error.localizedDescription)" }
+    }
+
+    func activate(_ id: UUID?) {
+        preferredID = id
+        do { try store.setActive(id) }
+        catch { notice = "Couldn’t save the current image. \(error.localizedDescription)" }
+    }
+}

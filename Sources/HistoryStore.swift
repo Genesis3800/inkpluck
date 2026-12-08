@@ -1,0 +1,621 @@
+import CoreGraphics
+import CryptoKit
+import Darwin
+import Foundation
+import ImageIO
+import Synchronization
+import UniformTypeIdentifiers
+
+struct HistoryEntry: Identifiable, Sendable {
+    let id: UUID
+    let date: Date
+    let thumbnail: CGImage?
+    var byteCount: Int64 = 0
+}
+
+struct SavedFragment: Codable, Sendable {
+    let id: UUID
+    let span: FragmentSpan
+    var text: String
+}
+
+/// Stored UTF-16 ranges must still fit the text produced by the current recognizer.
+func validSelectionRanges(_ ranges: [NSRange], in text: String) -> [NSRange] {
+    let length = text.utf16.count
+    return ranges.filter {
+        $0.location >= 0 && $0.location < length && $0.length > 0 &&
+            $0.length <= length - $0.location && Range($0, in: text) != nil
+    }
+}
+
+struct SavedSelection: Codable, Sendable {
+    var fragments: [SavedFragment] = []
+    var nativeText = ""
+    var nativeRanges: [NSRange] = []
+    var mode: ResultViewMode = .verify
+    // An older image selection can also be viewed in the transcript before its crop is recovered.
+    var preservesImageText: Bool?
+
+    /// A range can remain in bounds after recognition changes but point to different words.
+    /// VisionKit inserts separators between disjoint ranges in its selectedText representation.
+    func trustedRanges(in transcript: String) -> [NSRange] {
+        guard !nativeRanges.isEmpty, !nativeText.isEmpty else { return [] }
+        let saved = nativeText as NSString
+        let text = transcript as NSString
+        let valid = Set(validSelectionRanges(nativeRanges, in: transcript))
+        for separator in ["", "\n", " ", "\r\n"] {
+            var offset = 0
+            var matches: [NSRange] = []
+            for (index, range) in nativeRanges.enumerated() {
+                if index > 0 {
+                    let length = separator.utf16.count
+                    guard length <= saved.length - offset,
+                          saved.substring(with: NSRange(location: offset, length: length)) == separator else { break }
+                    offset += length
+                }
+                guard range.length > 0, range.length <= saved.length - offset else { break }
+                let piece = saved.substring(with: NSRange(location: offset, length: range.length))
+                offset += range.length
+                if valid.contains(range), text.substring(with: range) == piece {
+                    matches.append(range)
+                }
+                if index == nativeRanges.count - 1, offset == saved.length { return matches }
+            }
+        }
+        return []
+    }
+}
+
+enum HistoryChange: Equatable, Sendable {
+    case limit(Int), clear
+
+    func plan(for orderedIDs: [UUID]) -> HistoryChangePlan {
+        switch self {
+        case .clear: HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs))
+        case .limit(let limit): HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs.dropFirst(max(0, limit))))
+        }
+    }
+}
+
+struct HistoryChangePlan: Equatable, Sendable {
+    let change: HistoryChange
+    let affectedIDs: Set<UUID>
+}
+
+enum HistoryChangeOutcome: Equatable, Sendable {
+    case applied, stale(HistoryChangePlan)
+}
+
+struct HistoryClipboardVersion: Codable, Equatable, Sendable {
+    let board: String
+    let boot: String
+    let version: Int
+}
+
+struct HistoryMoment: Codable, Sendable {
+    let boot: String
+    let uptime: TimeInterval
+    static var now: Self { Self(boot: bootSession, uptime: ProcessInfo.processInfo.systemUptime) }
+
+    static let bootSession: String = {
+        var bytes = [CChar](repeating: 0, count: 64)
+        var count = bytes.count
+        if sysctlbyname("kern.bootsessionuuid", &bytes, &count, nil, 0) == 0 {
+            return String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        }
+        return String(Int((Date.timeIntervalSinceReferenceDate - ProcessInfo.processInfo.systemUptime).rounded()))
+    }()
+
+}
+
+struct HistorySettings: Codable, Sendable {
+    static let imageLimits = 1...499
+    var limit = 20
+    var isPaused = false
+    var ignoredClipboard: HistoryClipboardVersion?
+    var clearedAt: HistoryMoment?
+}
+
+final class HistoryStore: Sendable {
+    struct Snapshot: Sendable {
+        let entries: [HistoryEntry]
+        let activeID: UUID?
+        let settings: HistorySettings
+        let usedBytes: Int64
+        let sampledAt: ContinuousClock.Instant
+    }
+
+    struct DraftSize: Sendable {
+        let bytes: Int64
+        let savedAt: ContinuousClock.Instant
+    }
+
+    private struct Record: Codable {
+        let id: UUID
+        var date: Date
+        let fingerprint: String
+    }
+
+    private struct Index: Codable {
+        var entries: [Record] = []
+        var activeID: UUID?
+        var preferences: HistorySettings?
+        var pendingRemoval: RemovalIntent?
+        var settings: HistorySettings { preferences ?? HistorySettings() }
+
+        mutating func sortByRecency() {
+            entries.sort {
+                $0.date == $1.date ? $0.id.uuidString > $1.id.uuidString : $0.date > $1.date
+            }
+        }
+    }
+
+    private struct RemovalIntent: Codable {
+        let ids: Set<UUID>
+        let settingsAfterRemoval: HistorySettings
+        let clearing: Bool
+        let addedID: UUID?
+    }
+
+    private let directory: URL
+    private struct FileVersion: Equatable {
+        let inode: UInt64
+        let seconds: Int
+        let nanoseconds: Int
+    }
+    private struct ScannedImage {
+        let preview: CGImage?
+        let imageBytes: Int64
+        let draftPath: String
+    }
+    private let membership = Mutex<(version: FileVersion, ids: Set<UUID>)?>(nil)
+    private var indexURL: URL { directory.appending(path: "index.json") }
+
+    init(directory: URL? = nil) {
+        // Preserve the original on-disk location for installs made under the PicTexter name.
+        self.directory = directory ?? URL.applicationSupportDirectory.appending(path: "PicTexter/History", directoryHint: .isDirectory)
+    }
+
+    @concurrent
+    func snapshot() async throws -> Snapshot {
+        var (index, version, token) = try withIndexLock { fd in
+            let index = try readIndex()
+            return (index, try indexVersion(), try draftToken(fd))
+        }
+
+        // Directory enumeration can be slow. Recheck candidates under the lock before
+        // removing anything: a capture in another process may have just committed it.
+        let known = Set(index.entries.map(\.id))
+        let orphans = try FileManager.default.contentsOfDirectory(atPath: directory.path).compactMap { name -> String? in
+            guard name.hasPrefix("entry-"), let id = UUID(uuidString: String(name.dropFirst(6))), !known.contains(id)
+            else { return nil }
+            return name
+        }
+        if !orphans.isEmpty {
+            try withIndexLock {
+                let indexed = Set(try readIndex().entries.map { entryDirectory($0.id).lastPathComponent })
+                for name in orphans where !indexed.contains(name) {
+                    let orphan = directory.appending(path: name)
+                    guard FileManager.default.fileExists(atPath: orphan.path) else { continue }
+                    try ensureRemovable(orphan)
+                    try FileManager.default.removeItem(at: orphan)
+                }
+            }
+        }
+
+        // The original and its preview are immutable for an ID. Retain their results if
+        // an overlapping insertion, trim, or draft edit makes us revalidate the index.
+        var images: [UUID: ScannedImage] = [:]
+        var retries = 0
+        while true {
+            let loaded = try index.entries.map { record in
+                try Task.checkCancellation()
+                if let image = images[record.id] { return image }
+                let preview = try? storedThumbnail(for: record.id, lockForRepair: true)
+                let bytes = try fileSize(entryDirectory(record.id).appending(path: "image.png")) + fileSize(thumbnailURL(record.id))
+                let image = ScannedImage(preview: preview, imageBytes: bytes, draftPath: draftURL(record.id).path)
+                images[record.id] = image
+                return image
+            }
+            func readDraftSizes() throws -> [HistoryEntry] {
+                try zip(index.entries, loaded).map { record, image in
+                    let bytes = try image.imageBytes + fileSize(atPath: image.draftPath)
+                    return HistoryEntry(id: record.id, date: record.date, thumbnail: image.preview, byteCount: bytes)
+                }
+            }
+            var entries = try readDraftSizes()
+            let sampledAt = try withIndexLock { fd -> ContinuousClock.Instant? in
+                let currentVersion = try indexVersion()
+                let currentToken = try draftToken(fd)
+                guard currentVersion != version || currentToken != token else { return .now }
+                if currentVersion == version, retries >= 2 {
+                    // A continuously changing draft must not starve a snapshot. Only stat
+                    // the prepared draft paths here. No directory walk or image decoding.
+                    entries = try readDraftSizes()
+                    return .now
+                }
+                if currentVersion != version {
+                    index = try readIndex()
+                    version = try indexVersion() // Recovery can replace index.json.
+                }
+                token = currentToken
+                return nil
+            }
+            if let sampledAt {
+                let usedBytes = entries.reduce(Int64(0)) { $0 + $1.byteCount }
+                return Snapshot(entries: entries, activeID: entries.contains { $0.id == index.activeID } ? index.activeID : nil,
+                                settings: index.settings, usedBytes: usedBytes, sampledAt: sampledAt)
+            }
+            retries += 1
+        }
+    }
+
+    @concurrent
+    func insert(_ pixels: CGImage, at date: Date = Date(), promoteExisting: Bool = true,
+                automaticClipboard: HistoryClipboardVersion? = nil, submittedAt: HistoryMoment = .now) async throws -> HistoryEntry? {
+        try Task.checkCancellation()
+        let fingerprint = try Self.fingerprint(pixels)
+        let promotionDate = promoteExisting ? date : nil
+        let duplicate = try withIndexLock {
+            var index = try readIndex()
+            guard accepts(index.settings, automaticClipboard, submittedAt) else { return (false, nil as HistoryEntry?) }
+            let existing = try existingEntry(fingerprint, promotingTo: promotionDate, index: &index)
+            return (existing != nil || index.entries.count <= HistorySettings.imageLimits.upperBound, existing)
+        }
+        guard duplicate.0 else { return nil }
+        if let existing = duplicate.1 { return existing }
+
+        let files = FileManager.default
+        // Prepare outside the index lock so a quick edit or quit never waits for PNG compression.
+        let staged = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: directory, create: true)
+        defer { try? files.removeItem(at: staged) }
+        let stagedImage = staged.appending(path: "image.png")
+        try Self.writePNG(pixels, to: stagedImage)
+        try Task.checkCancellation()
+        let thumbnail = try Self.thumbnail(of: stagedImage)
+        try Self.writePNG(thumbnail, to: staged.appending(path: "thumbnail.png"))
+        try Task.checkCancellation()
+
+        return try withIndexLock {
+            try Task.checkCancellation()
+            var index = try readIndex()
+            guard accepts(index.settings, automaticClipboard, submittedAt) else { return nil }
+            if let duplicate = try existingEntry(fingerprint, promotingTo: promotionDate, index: &index) {
+                return duplicate
+            }
+            // An oversized archive from an earlier build stays intact until the user approves a trim.
+            guard index.entries.count <= HistorySettings.imageLimits.upperBound else { return nil }
+            let record = Record(id: UUID(), date: date, fingerprint: fingerprint)
+            index.entries.append(record)
+            index.sortByRecency()
+            let evicted = Array(index.entries.dropFirst(index.settings.limit))
+            if evicted.contains(where: { $0.id == record.id }) { return nil }
+            let destination = entryDirectory(record.id)
+            try files.moveItem(at: staged, to: destination)
+            do {
+                let settings = index.settings
+                try commit(&index, removing: Set(evicted.map(\.id)), settings: settings, clearing: false, addedID: record.id)
+            } catch {
+                // The durable intent may already own the new image after an interrupted final
+                // index write. Only discard it when recovery confirms that it was not committed.
+                if let existing = try? readIndex(), !existing.entries.contains(where: { $0.id == record.id }) {
+                    try? files.removeItem(at: destination)
+                }
+                throw error
+            }
+            return HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: try byteCount(for: record.id))
+        }
+    }
+
+    @concurrent
+    func image(for id: UUID) async throws -> CGImage {
+        try Task.checkCancellation()
+        return try Self.readImage(entryDirectory(id).appending(path: "image.png"))
+    }
+
+    func selection(for id: UUID) throws -> SavedSelection {
+        try withIndexLock {
+            let file = draftURL(id)
+            guard try readIndex().entries.contains(where: { $0.id == id }),
+                  FileManager.default.fileExists(atPath: file.path) else { return SavedSelection() }
+            return try JSONDecoder().decode(SavedSelection.self, from: Data(contentsOf: file))
+        }
+    }
+
+    @discardableResult
+    func saveSelection(_ draft: SavedSelection, for id: UUID) throws -> DraftSize? {
+        let data = try JSONEncoder().encode(draft)
+        return try withIndexLock { fd in
+            guard try contains(id) else { return nil }
+            // Invalidate overlapping size reads before writing. A failed save may cause a
+            // harmless retry; a crash cannot leave an undetectable committed edit.
+            var token = UUID().uuid
+            let written = withUnsafeBytes(of: &token) { pwrite(fd, $0.baseAddress, $0.count, 0) }
+            guard written == MemoryLayout<uuid_t>.size else {
+                throw POSIXError(written < 0 ? POSIXErrorCode(rawValue: errno) ?? .EIO : .EIO)
+            }
+            try data.write(to: draftURL(id), options: .atomic)
+            return DraftSize(bytes: try byteCount(for: id), savedAt: .now)
+        }
+    }
+
+    func currentSize(for id: UUID) throws -> Int64? {
+        try withIndexLock { try contains(id) ? byteCount(for: id) : nil }
+    }
+
+    // Index writes atomically replace its inode. Repeated keystrokes only stat the index
+    // and the active entry's three files, even with thousands of saved images.
+    private func contains(_ id: UUID) throws -> Bool {
+        guard let version = try indexVersion() else { return false }
+        return try membership.withLock { cache in
+            if let cache, cache.version == version { return cache.ids.contains(id) }
+            let ids = Set(try readIndex().entries.map(\.id))
+            cache = (version, ids)
+            return ids.contains(id)
+        }
+    }
+
+    private func indexVersion() throws -> FileVersion? {
+        var info = stat()
+        guard stat(indexURL.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return FileVersion(inode: info.st_ino, seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
+    }
+
+    // A token in the existing lock file detects edits by any running copy without
+    // rewriting the index. Empty/short tokens from old or interrupted writes self-heal
+    // on the next save. Any complete bit pattern works because only equality matters.
+    private func draftToken(_ fd: Int32) throws -> UUID? {
+        var bytes: uuid_t = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        let count = withUnsafeMutableBytes(of: &bytes) { pread(fd, $0.baseAddress, $0.count, 0) }
+        guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return count == MemoryLayout<uuid_t>.size ? UUID(uuid: bytes) : nil
+    }
+
+    func setActive(_ id: UUID?) throws {
+        try withIndexLock {
+            var index = try readIndex()
+            guard index.activeID != id else { return }
+            if let id, !index.entries.contains(where: { $0.id == id }) { return }
+            index.activeID = id
+            try writeIndex(index)
+        }
+    }
+
+    func settings() throws -> HistorySettings {
+        try withIndexLock { try readIndex().settings }
+    }
+
+    func setPaused(_ paused: Bool, clipboard: HistoryClipboardVersion) throws -> HistorySettings {
+        try withIndexLock {
+            var index = try readIndex()
+            var settings = index.settings
+            settings.isPaused = paused
+            settings.ignoredClipboard = clipboard
+            index.preferences = settings
+            try writeIndex(index)
+            return settings
+        }
+    }
+
+    func apply(_ plan: HistoryChangePlan, clipboard: HistoryClipboardVersion,
+               requestedAt: HistoryMoment) throws -> HistoryChangeOutcome {
+        try withIndexLock {
+            var index = try readIndex()
+            if case .limit(let value) = plan.change, !HistorySettings.imageLimits.contains(value) {
+                throw CocoaError(value < HistorySettings.imageLimits.lowerBound ? .validationNumberTooSmall : .validationNumberTooLarge)
+            }
+            let current = plan.change.plan(for: index.entries.map(\.id))
+            guard current.affectedIDs == plan.affectedIDs else { return .stale(current) }
+            var settings = index.settings
+            switch plan.change {
+            case .limit(let limit): settings.limit = limit
+            case .clear:
+                settings.clearedAt = requestedAt
+                settings.ignoredClipboard = clipboard
+            }
+            try commit(&index, removing: current.affectedIDs, settings: settings, clearing: plan.change == .clear)
+            return .applied
+        }
+    }
+
+    private func commit(_ index: inout Index, removing ids: Set<UUID>, settings: HistorySettings,
+                        clearing: Bool, addedID: UUID? = nil) throws {
+        // Check all candidates before deleting any. A Finder-locked file must remain
+        // represented in Settings so the user can unlock it and retry.
+        for id in ids {
+            let folder = entryDirectory(id)
+            guard FileManager.default.fileExists(atPath: folder.path) else { continue }
+            try ensureRemovable(folder)
+        }
+        if !ids.isEmpty {
+            // Keep all original records in this durable intent. A failure to write it must
+            // leave every image intact. A restart can reconcile each subsequent unlink.
+            index.pendingRemoval = RemovalIntent(ids: ids, settingsAfterRemoval: settings,
+                                                 clearing: clearing, addedID: addedID)
+            try writeIndex(index)
+            for id in ids {
+                let folder = entryDirectory(id)
+                if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
+            }
+            index.pendingRemoval = nil
+        }
+        index.preferences = settings
+        index.entries.removeAll { ids.contains($0.id) }
+        if clearing || index.activeID.map(ids.contains) == true { index.activeID = nil }
+        try writeIndex(index)
+    }
+
+    private func ensureRemovable(_ folder: URL) throws {
+        let children = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        for file in [folder] + children {
+            let values = try file.resourceValues(forKeys: [.isUserImmutableKey, .isSystemImmutableKey])
+            if values.isUserImmutable == true || values.isSystemImmutable == true {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        }
+    }
+
+    private func accepts(_ settings: HistorySettings, _ clipboard: HistoryClipboardVersion?, _ submitted: HistoryMoment) -> Bool {
+        if let cleared = settings.clearedAt, submitted.boot == cleared.boot, submitted.uptime <= cleared.uptime { return false }
+        guard let clipboard else { return true }
+        return !settings.isPaused && settings.ignoredClipboard != clipboard
+    }
+
+    private func fileSize(_ url: URL) throws -> Int64 { try fileSize(atPath: url.path) }
+
+    private func fileSize(atPath path: String) throws -> Int64 {
+        var info = stat()
+        guard stat(path, &info) == 0 else {
+            if errno == ENOENT { return 0 }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return info.st_size
+    }
+
+    private func byteCount(for id: UUID) throws -> Int64 {
+        try fileSize(entryDirectory(id).appending(path: "image.png")) + fileSize(thumbnailURL(id)) + fileSize(draftURL(id))
+    }
+
+    private func entryDirectory(_ id: UUID) -> URL {
+        directory.appending(path: "entry-\(id.uuidString)", directoryHint: .isDirectory)
+    }
+
+    private func storedThumbnail(for id: UUID, lockForRepair: Bool = false) throws -> CGImage {
+        let target = thumbnailURL(id)
+        if FileManager.default.fileExists(atPath: target.path), let image = try? Self.readImage(target) { return image }
+        let regenerated = try Self.thumbnail(of: entryDirectory(id).appending(path: "image.png"))
+        // An unwritable thumbnail cache can still be displayed from the retained source.
+        if lockForRepair {
+            // Encode off-lock. Publish atomically only if a concurrent Clear/trim kept this ID.
+            let data = NSMutableData()
+            if let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(destination, regenerated, nil)
+                if CGImageDestinationFinalize(destination) {
+                    try? withIndexLock {
+                        guard try contains(id) else { return }
+                        try (data as Data).write(to: target, options: .atomic)
+                    }
+                }
+            }
+        } else {
+            try? Self.writePNG(regenerated, to: target)
+        }
+        return regenerated
+    }
+
+    private func thumbnailURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "thumbnail.png") }
+    private func draftURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "selection.json") }
+
+    private func readIndex() throws -> Index {
+        guard FileManager.default.fileExists(atPath: indexURL.path) else { return Index() }
+        var index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL))
+        let recovered = index.pendingRemoval != nil
+        if let intent = index.pendingRemoval {
+            let removed = intent.ids.filter { !FileManager.default.fileExists(atPath: entryDirectory($0).path) }
+            index.entries.removeAll { removed.contains($0.id) }
+            if removed.count == intent.ids.count {
+                index.preferences = intent.settingsAfterRemoval
+                if intent.clearing { index.activeID = nil }
+            } else if let added = intent.addedID {
+                // Quota eviction failed. Keep the earlier image and discard the staged addition.
+                let folder = entryDirectory(added)
+                if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
+                index.entries.removeAll { $0.id == added }
+            } else if intent.clearing {
+                index.preferences = intent.settingsAfterRemoval
+            }
+            if let active = index.activeID, removed.contains(active) { index.activeID = nil }
+            index.pendingRemoval = nil
+        }
+        let limits = HistorySettings.imageLimits
+        let oldLimit = index.settings.limit
+        if !limits.contains(oldLimit) {
+            index.preferences?.limit = min(max(oldLimit, limits.lowerBound), limits.upperBound)
+        }
+        // Recovery and preference migration also work in memory on a read-only volume.
+        if recovered || !limits.contains(oldLimit) { try? writeIndex(index) }
+        return index
+    }
+
+    private func writeIndex(_ index: Index) throws {
+        try JSONEncoder().encode(index).write(to: indexURL, options: .atomic)
+    }
+
+    private func existingEntry(_ fingerprint: String, promotingTo date: Date?, index: inout Index) throws -> HistoryEntry? {
+        guard let position = index.entries.firstIndex(where: { $0.fingerprint == fingerprint }) else { return nil }
+        var record = index.entries[position]
+        let thumbnail = try storedThumbnail(for: record.id)
+        if let date, date > record.date {
+            record.date = date
+            index.entries[position] = record
+            index.sortByRecency()
+            try writeIndex(index)
+        }
+        return HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: try byteCount(for: record.id))
+    }
+
+    // Separate app launches and store instances can share the directory. Only short filesystem
+    // transactions hold this lock; full-size decoding, hashing and compression run outside it.
+    private func withIndexLock<T>(_ body: () throws -> T) throws -> T {
+        try withIndexLock { _ in try body() }
+    }
+
+    private func withIndexLock<T>(_ body: (Int32) throws -> T) throws -> T {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let descriptor = open(directory.appending(path: ".lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(descriptor) }
+        while flock(descriptor, LOCK_EX) != 0 {
+            if errno != EINTR { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        return try body(descriptor)
+    }
+
+    private static func writePNG(_ image: CGImage, to url: URL) throws {
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    private static func readImage(_ url: URL) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        else { throw CocoaError(.fileReadCorruptFile) }
+        return image
+    }
+
+    private static func thumbnail(of url: URL) throws -> CGImage {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 160,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else { throw CocoaError(.fileReadCorruptFile) }
+        return image
+    }
+
+    private static func fingerprint(_ image: CGImage) throws -> String {
+        // The same pixels can arrive as PNG, TIFF, or an image file with a different row stride.
+        let stride = image.width * 4
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: stride, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let buffer = context.data else { throw CocoaError(.fileReadCorruptFile) }
+        context.setBlendMode(.copy)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        var hash = SHA256()
+        hash.update(data: Data("\(image.width)x\(image.height):".utf8))
+        withExtendedLifetime(context) {
+            hash.update(data: Data(bytesNoCopy: buffer, count: stride * image.height, deallocator: .none))
+        }
+        return Data(hash.finalize()).base64EncodedString()
+    }
+}
