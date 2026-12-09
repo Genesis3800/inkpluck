@@ -179,7 +179,7 @@ def notarize(dmg, receipts, profile):
     require(result.get("status") == "Accepted", f"Apple returned {result.get('status')}. See {receipts}/notary-log.json")
 
 
-def archive_and_package(source, work, dmg, version, build, packages, public, identity):
+def archive_and_package(source, work, dmg, version, build, packages, public, identity, non_notarized=False):
     cfg = source / "Configuration/GitHubRelease.xcconfig"
     bundle_id = "local.pictexter.PicTexter"
     options = []
@@ -187,6 +187,14 @@ def archive_and_package(source, work, dmg, version, build, packages, public, ide
         fingerprint, team = identity
         options = [f"DEVELOPMENT_TEAM={team}", f"CODE_SIGN_IDENTITY={fingerprint}",
                    "OTHER_CODE_SIGN_FLAGS=$(inherited) --timestamp"]
+    elif non_notarized:
+        # An ad-hoc signature has no Team ID to match the embedded Sparkle framework.
+        # Keep the sandbox and Hardened Runtime, including its other protections.
+        entitlements = read_plist(source / "Configuration/Inkpluck.entitlements")
+        entitlements["com.apple.security.cs.disable-library-validation"] = True
+        app_entitlements = work / "NonNotarized.entitlements"
+        app_entitlements.write_bytes(plistlib.dumps(entitlements))
+        options = [f"CODE_SIGN_ENTITLEMENTS={app_entitlements}", "CODE_SIGN_IDENTITY=-"]
     else:
         base_config = cfg.read_text()
         cfg = work / "Rehearsal.xcconfig"
@@ -218,13 +226,21 @@ def archive_and_package(source, work, dmg, version, build, packages, public, ide
     if identity:
         run(source / "Scripts/package-dmg", app, dmg, team, fingerprint)
     else:
-        run("codesign", "--verify", "--deep", "--strict", app)
+        if non_notarized:
+            run(source / "Scripts/check-release", app, "--non-notarized")
+        else:
+            run("codesign", "--verify", "--deep", "--strict", app)
         volume = work / "volume"
         volume.mkdir()
         run("ditto", app, volume / "Inkpluck.app")
         (volume / "Applications").symlink_to("/Applications")
-        run("hdiutil", "create", "-quiet", "-fs", "APFS", "-format", "UDZO", "-volname", "Inkpluck Rehearsal",
-            "-srcfolder", volume, dmg)
+        volume_name = "Inkpluck" if non_notarized else "Inkpluck Rehearsal"
+        with tempfile.TemporaryDirectory(dir=dmg.parent) as staging:
+            candidate = Path(staging) / dmg.name
+            run("hdiutil", "create", "-quiet", "-fs", "APFS", "-format", "UDZO", "-volname", volume_name,
+                "-srcfolder", volume, candidate)
+            run("hdiutil", "verify", candidate)
+            candidate.replace(dmg)
 
 
 def verify_channel(channel, version, build, tools, key, official):
@@ -310,13 +326,15 @@ def digest(file):
     return checksum.hexdigest()
 
 
-def prepare(version, rehearsal, base):
+def prepare(version, rehearsal, base, *, non_notarized=False, local_only=False, expected_commit=None):
     main_sha = api("commits/main")["sha"]
     require(re.fullmatch(r"[0-9a-f]{40}", main_sha), "GitHub returned an unexpected main commit.")
     tag = "v" + version
     releases = github_releases()
     existing = matching_draft(tag, releases)
     sha = release_commit(main_sha, existing)
+    if expected_commit is not None:
+        require(sha == expected_commit, f"Resolved commit {sha} differs from expected {expected_commit}.")
     verify_target(tag, sha)
     with tempfile.TemporaryDirectory(prefix="inkpluck-release-") as temp:
         work = Path(temp)
@@ -330,7 +348,7 @@ def prepare(version, rehearsal, base):
         print(f"{'Rehearsing' if rehearsal else 'Preparing'} {tag}, build {build}, commit {sha}", flush=True)
         packages = ROOT / "build/SourcePackages"
         profile = os.getenv("INKPLUCK_NOTARY_PROFILE", "InkpluckNotary")
-        identity = None if rehearsal else signing_identity()
+        identity = None if rehearsal or non_notarized else signing_identity()
         if identity:
             output("xcrun", "notarytool", "history", "--keychain-profile", profile, "--output-format", "json")
         run("xcodebuild", "-resolvePackageDependencies", "-scheme", "Inkpluck", "-clonedSourcePackagesDirPath",
@@ -345,6 +363,8 @@ def prepare(version, rehearsal, base):
             config = (source / "Configuration/GitHubRelease.xcconfig").read_text()
             require(f"INKPLUCK_UPDATE_PUBLIC_KEY = {public}" in config.splitlines(), "Keychain and release public keys differ.")
             receipts = base / tag / sha / str(build)
+            if non_notarized:
+                receipts = receipts / "non-notarized"
             receipts.mkdir(parents=True, exist_ok=True)
         channel = receipts / "assets"
         name = f"Inkpluck-{build}.dmg"
@@ -352,7 +372,7 @@ def prepare(version, rehearsal, base):
             original = receipts / name
             if not original.exists():
                 run(source / "Tests/run-fragment-checks.sh", cwd=source)
-                archive_and_package(source, work, original, version, build, packages, public, identity)
+                archive_and_package(source, work, original, version, build, packages, public, identity, non_notarized)
             if identity:
                 notarize(original, receipts, profile)
             # Stapling changes the bytes. Preserve Apple's input and sign the finished copy.
@@ -370,6 +390,8 @@ def prepare(version, rehearsal, base):
             verify_channel(channel, version, build, tools, key, bool(identity))
         if rehearsal:
             print("Rehearsal passed. Archive, DMG, appcast, signatures and GitHub download URL verified.")
+        elif local_only:
+            print("Verified local release assets:", channel)
         else:
             latest_draft, latest_build = release_plan(version, github_releases(), project_build)
             require(latest_build == build, "Another release changed the next build number. Rerun to rebuild.")
@@ -381,10 +403,17 @@ def prepare(version, rehearsal, base):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version", help="release version, e.g. 0.8.1")
-    parser.add_argument("--rehearse", action="store_true", help="test locally with a disposable key and no GitHub writes")
+    signing = parser.add_mutually_exclusive_group()
+    signing.add_argument("--rehearse", action="store_true", help="test locally with a disposable key and no GitHub writes")
+    signing.add_argument("--non-notarized", action="store_true",
+                         help="create an ad-hoc signed release with the permanent Sparkle key")
+    parser.add_argument("--local-only", action="store_true", help="keep the verified assets locally without staging a draft")
+    parser.add_argument("--expected-commit", metavar="SHA", help="require this exact release commit")
     args = parser.parse_args()
     if not VERSION.fullmatch(args.version):
         parser.error("Use a numeric X.Y.Z version, e.g. 0.8.1.")
+    if args.expected_commit is not None and not re.fullmatch(r"[0-9a-f]{40}", args.expected_commit):
+        parser.error("--expected-commit requires a full lowercase Git commit SHA.")
     base = ROOT / "build/releases"
     base.mkdir(parents=True, exist_ok=True)
     # A release Mac may have multiple checkouts of Inkpluck.
@@ -393,7 +422,8 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ReleaseError("Another Inkpluck release command is running on this Mac.")
-        prepare(args.version, args.rehearse, base)
+        prepare(args.version, args.rehearse, base, non_notarized=args.non_notarized,
+                local_only=args.local_only, expected_commit=args.expected_commit)
 
 
 if __name__ == "__main__":

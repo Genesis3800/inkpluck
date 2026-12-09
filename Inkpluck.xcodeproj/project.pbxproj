@@ -134,7 +134,7 @@
 				CODE_SIGN_ENTITLEMENTS = Configuration/Inkpluck.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 19;
 				ENABLE_APP_SANDBOX = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Configuration/Updates.plist;
@@ -142,7 +142,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Inkpluck;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_LSUIElement = YES;
-				MARKETING_VERSION = 0.8.1;
+				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = local.pictexter.PicTexter;
 				PRODUCT_NAME = Inkpluck;
 				SUPPORTED_PLATFORMS = macosx;
@@ -157,7 +157,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 19;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -166,7 +166,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Inkpluck;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_LSUIElement = YES;
-				MARKETING_VERSION = 0.8.1;
+				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = local.pictexter.PicTexter;
 				PRODUCT_NAME = Inkpluck;
 				SUPPORTED_PLATFORMS = macosx;

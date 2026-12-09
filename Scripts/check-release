@@ -49,7 +49,10 @@ def check_update_channel(info, official):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
-    parser.add_argument("--team-id", help="require this team's timestamped Developer ID signature")
+    signing = parser.add_mutually_exclusive_group()
+    signing.add_argument("--team-id", help="require this team's timestamped Developer ID signature")
+    signing.add_argument("--non-notarized", action="store_true",
+                         help="check an ad-hoc signed direct download with a configured update feed")
     args = parser.parse_args()
     app = args.app.resolve()
     bundle_id = "local.pictexter.PicTexter"
@@ -81,14 +84,17 @@ def main():
             sys.exit(f"Missing updater setting: {key}")
     if info.get("SUAllowsAutomaticUpdates") is not False:
         sys.exit("An update installation must be user initiated.")
-    check_update_channel(info, bool(team_requirement))
+    check_update_channel(info, bool(team_requirement) or args.non_notarized)
 
     binary = contents / "MacOS" / info["CFBundleExecutable"]
     linked = subprocess.check_output(["xcrun", "otool", "-L", binary], text=True)
     has_updater = "@rpath/Sparkle.framework/" in linked
     if (team_requirement or info.get("SUFeedURL")) and not has_updater:
         sys.exit("Enable INKPLUCK_DISTRIBUTION=INKPLUCK_DIRECT_DOWNLOAD for an update-enabled Release.")
-    if has_updater and b"Signature=adhoc" in codesign("--display", "--verbose=4", app).stderr:
+    ad_hoc = b"Signature=adhoc" in codesign("--display", "--verbose=4", app).stderr
+    if args.non_notarized and not ad_hoc:
+        sys.exit("Expected an ad-hoc signature for the non-notarized release.")
+    if has_updater and ad_hoc and not args.non_notarized:
         sys.exit("Ad-hoc hardened releases cannot load the signed Sparkle framework.")
 
     framework = contents / "Frameworks/Sparkle.framework"
@@ -104,6 +110,8 @@ def main():
 
     signed = codesign("--display", "--entitlements", "-", "--xml", app)
     permissions = plistlib.loads(signed.stdout) if signed.stdout else {}
+    if permissions.get("com.apple.security.cs.disable-library-validation", False) is not args.non_notarized:
+        sys.exit("The library validation entitlement does not match the selected signing mode.")
     for key in ("com.apple.security.app-sandbox", "com.apple.security.files.user-selected.read-only"):
         if permissions.get(key) is not True:
             sys.exit(f"Missing signed entitlement: {key}")
@@ -114,8 +122,12 @@ def main():
     services = permissions.get("com.apple.security.temporary-exception.mach-lookup.global-name", [])
     if set(services) != {f"{bundle_id}-spki", f"{bundle_id}-spks"}:
         sys.exit("Invalid sandbox service exceptions for Sparkle.")
-    print("Developer ID signature and release checks passed." if args.team_id
-          else "Local release checks passed. Developer ID and notarization were not assessed.")
+    if args.team_id:
+        print("Developer ID signature and release checks passed.")
+    elif args.non_notarized:
+        print("Non-notarized direct-download release checks passed.")
+    else:
+        print("Local release checks passed. Developer ID and notarization were not assessed.")
 
 
 if __name__ == "__main__":

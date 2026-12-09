@@ -3,6 +3,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
 from pathlib import Path
+import plistlib
 from subprocess import CompletedProcess
 import tempfile
 import unittest
@@ -19,6 +20,94 @@ def record(tag="v0.8.1", build=None, draft=True):
 
 
 class ReleaseChecks(unittest.TestCase):
+    def test_non_notarized_archive_keeps_the_production_identity_and_sandbox(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            source = release.ROOT
+            app = work / "Inkpluck.xcarchive/Products/Applications/Inkpluck.app"
+            info = {"CFBundleIdentifier": "local.pictexter.PicTexter", "CFBundleVersion": "19",
+                    "CFBundleShortVersionString": "1.0.0", "SUPublicEDKey": "test-key", "SUFeedURL": release.FEED,
+                    "SURequireSignedFeed": True, "SUVerifyUpdateBeforeExtraction": True}
+            (app / "Contents").mkdir(parents=True)
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+            dmg = work / "Inkpluck-19.dmg"
+
+            def simulate(*command, **kwargs):
+                if command[:2] == ("hdiutil", "create"):
+                    self.assertEqual(command[command.index("-volname") + 1], "Inkpluck")
+                    command[-1].write_bytes(b"disk image")
+
+            with patch.object(release, "run", side_effect=simulate) as run:
+                release.archive_and_package(source, work, dmg, "1.0.0", 19, work / "packages", "test-key", None, True)
+            archive_command = run.call_args_list[0].args
+            self.assertEqual(archive_command[archive_command.index("-xcconfig") + 1],
+                             source / "Configuration/GitHubRelease.xcconfig")
+            entitlements_argument = next(arg for arg in archive_command if str(arg).startswith("CODE_SIGN_ENTITLEMENTS="))
+            permissions = release.read_plist(Path(entitlements_argument.split("=", 1)[1]))
+            expected = release.read_plist(source / "Configuration/Inkpluck.entitlements")
+            expected["com.apple.security.cs.disable-library-validation"] = True
+            self.assertEqual(permissions, expected)
+            run.assert_any_call(source / "Scripts/check-release", app, "--non-notarized")
+            self.assertEqual(dmg.read_bytes(), b"disk image")
+
+    def test_non_notarized_candidate_survives_local_trial_and_stages_the_same_files(self):
+        sha = "a" * 40
+        draft = record("v1.0.0")
+
+        def snapshot(commit, source):
+            self.assertEqual(commit, sha)
+            project = source / "Inkpluck.xcodeproj"
+            project.mkdir(parents=True)
+            (project / "project.pbxproj").write_text("CURRENT_PROJECT_VERSION = 19;")
+            config = source / "Configuration"
+            config.mkdir()
+            (config / "GitHubRelease.xcconfig").write_text("INKPLUCK_UPDATE_PUBLIC_KEY = test-key\n")
+
+        def archive(source, work, dmg, version, build, packages, public, identity, non_notarized):
+            self.assertEqual((version, build, public, identity, non_notarized), ("1.0.0", 19, "test-key", None, True))
+            dmg.write_bytes(b"candidate")
+
+        def run(*command, **kwargs):
+            if Path(command[0]).name == "generate_appcast":
+                self.assertEqual(command[1:3], ("--account", "Inkpluck"))
+                command[-2].write_bytes(b"signed feed")
+            self.assertNotIn("stapler", command)
+            self.assertNotIn("notarytool", command)
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            receipt = base / "v1.0.0" / sha / "19"
+            # Receipts from the other signing mode cannot become an ad-hoc candidate.
+            (receipt / "assets").mkdir(parents=True)
+            channel = receipt / "non-notarized/assets"
+            files = [channel / "Inkpluck-19.dmg", channel / "appcast.xml"]
+            with patch.object(release, "api", return_value={"sha": sha}), \
+                    patch.object(release, "github_releases", return_value=[draft]), \
+                    patch.object(release, "verify_target"), patch.object(release, "snapshot", side_effect=snapshot), \
+                    patch.object(release, "signing_identity") as identity, patch.object(release, "notarize") as notarize, \
+                    patch.object(release, "run", side_effect=run), patch.object(release, "output", return_value="test-key") as output, \
+                    patch.object(release, "archive_and_package", side_effect=archive) as package, \
+                    patch.object(release, "verify_channel") as verify, patch.object(release, "stage_draft") as stage:
+                release.prepare("1.0.0", False, base, non_notarized=True, local_only=True, expected_commit=sha)
+                stage.assert_not_called()
+                self.assertEqual([f.read_bytes() for f in files], [b"candidate", b"signed feed"])
+                release.prepare("1.0.0", False, base, non_notarized=True, expected_commit=sha)
+                identity.assert_not_called()
+                notarize.assert_not_called()
+                package.assert_called_once()
+                self.assertEqual(output.call_args.args[1:], ("--account", "Inkpluck", "-p"))
+                self.assertEqual(verify.call_args.args[-2:], (["--account", "Inkpluck"], False))
+                stage.assert_called_once_with(draft, "v1.0.0", sha, files)
+
+    def test_expected_commit_rejects_new_main_before_archiving_or_staging(self):
+        with patch.object(release, "api", return_value={"sha": "b" * 40}), \
+                patch.object(release, "github_releases", return_value=[record("v1.0.0")]), \
+                patch.object(release, "snapshot") as snapshot, patch.object(release, "stage_draft") as stage, \
+                self.assertRaisesRegex(release.ReleaseError, "differs from expected"):
+            release.prepare("1.0.0", False, Path("unused"), non_notarized=True, expected_commit="a" * 40)
+        snapshot.assert_not_called()
+        stage.assert_not_called()
+
     def test_project_floor_next_number_and_draft_retry(self):
         old = record(build=23, draft=False)
         draft = record("v0.8.2", build=27)

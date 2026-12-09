@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise two real Sparkle DMG updates using a separate app, clipboard, archive, feed, and throwaway key."""
+"""Exercise ad-hoc Release DMG updates using an isolated app, clipboard, loopback feed, and throwaway key."""
 import base64
 import fcntl
 import functools
@@ -56,9 +56,13 @@ def stage_project(stage):
     tested = tested.replace("updates?.start()", "Task { await UpdateTrial.run(model, updates) }")
     assert tested.count("UpdateTrial.") == 2, "Update the smoke-test entry points"
     entry.write_text(tested)
-    # Expose Sparkle's real scheduling state only in the disposable test app.
-    with (stage / "Sources/InkpluckUpdates.swift").open("a") as source:
-        source.write("\nextension InkpluckUpdates { var trialUpdater: SPUUpdater { updater } }\n")
+    # The production Release rejects HTTP. Enable the existing localhost-only exception
+    # in this disposable source tree without enabling DEBUG on the Release binaries.
+    updates = stage / "Sources/InkpluckUpdates.swift"
+    original = updates.read_text()
+    assert original.count("#if DEBUG\n") == 1, "Update the trial's loopback exception"
+    updates.write_text(original.replace("#if DEBUG\n", "#if true\n") +
+                       "\nextension InkpluckUpdates { var trialUpdater: SPUUpdater { updater } }\n")
     shutil.copy2(ROOT / "Tests/Updates/UpdateTrial.swift", stage / "Sources")
     fixture = base64.b64encode((ROOT / "Tests/Fixtures/three-words.png").read_bytes()).decode()
     (stage / "Sources/TrialFixture.swift").write_text(f'let trialFixture = "{fixture}"\n')
@@ -74,6 +78,10 @@ def tools_at(packages):
 def make_builds(scratch, feed, base):
     project = scratch / "project"
     stage_project(project)
+    entitlements = project / "Configuration/Inkpluck.entitlements"
+    permissions = plistlib.loads(entitlements.read_bytes())
+    permissions["com.apple.security.cs.disable-library-validation"] = True
+    entitlements.write_bytes(plistlib.dumps(permissions))
     derived = scratch / "derived"
     packages = Path(os.environ.get("INKPLUCK_TRIAL_PACKAGES", scratch / "packages"))
     # An ephemeral Sparkle key signs only the loopback feed's update archives.
@@ -89,29 +97,38 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
     try:
         for build in [17, 18]:
             log_path = scratch / f"build-{build}.log"
+            archive = scratch / f"trial-{build}.xcarchive"
             command = ["xcodebuild", "-project", project / "Inkpluck.xcodeproj", "-scheme", "Inkpluck",
-                    "-configuration", "Debug", "-destination", "generic/platform=macOS",
+                    "-configuration", "Release", "-destination", "generic/platform=macOS",
                     "-derivedDataPath", derived, "-clonedSourcePackagesDirPath", packages,
+                    "-onlyUsePackageVersionsFromResolvedFile", "-archivePath", archive,
+                    "INKPLUCK_DISTRIBUTION=INKPLUCK_DIRECT_DOWNLOAD",
                     "PRODUCT_NAME=" + APP[:-4], "PRODUCT_BUNDLE_IDENTIFIER=" + BUNDLE_ID,
                     f"CURRENT_PROJECT_VERSION={build}", f"MARKETING_VERSION=0.8.{build}",
                     "INKPLUCK_UPDATE_FEED_URL=" + base + "/appcast.xml",
-                    "INKPLUCK_UPDATE_PUBLIC_KEY=" + public, "build"]
+                    "INKPLUCK_UPDATE_PUBLIC_KEY=" + public, "archive"]
             with log_path.open("w") as log:
                 result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
             if result.returncode:
                 lines = log_path.read_text().splitlines()
                 diagnostics = [line for line in lines if "error:" in line or "warning:" in line]
                 raise RuntimeError("Build failed:\n" + "\n".join(diagnostics or lines[-20:]))
-            app = derived / "Build/Products/Debug" / APP
+            app = archive / "Products/Applications" / APP
             with (app / "Contents/Info.plist").open("rb") as file:
                 info = plistlib.load(file)
             assert info["CFBundleVersion"] == str(build) and info["SUFeedURL"] == base + "/appcast.xml"
+            assert info["CFBundleIdentifier"] == BUNDLE_ID and info["SUPublicEDKey"] == public
             run("codesign", "--verify", "--strict", "--deep", app)
+            signed = run("codesign", "--display", "--entitlements", "-", "--xml", app, capture_output=True)
+            actual = plistlib.loads(signed.stdout)
+            assert actual.get("com.apple.security.app-sandbox") is True
+            assert actual.get("com.apple.security.cs.disable-library-validation") is True
+            assert not actual.get("com.apple.security.get-task-allow")
             image_root = scratch / f"dmg-{build}"
             image_root.mkdir()
             run("ditto", app, image_root / APP)
             (image_root / "Applications").symlink_to("/Applications")
-            run("hdiutil", "create", "-quiet", "-volname", "Inkpluck Trial", "-format", "UDZO",
+            run("hdiutil", "create", "-quiet", "-volname", "Inkpluck Trial", "-fs", "APFS", "-format", "UDZO",
                 "-srcfolder", image_root, feed / f"Inkpluck-{build}.dmg")
         signer = tools_at(packages)
         # The replacement changes only the advertised version. The trial declines it before downloading.
