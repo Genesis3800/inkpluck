@@ -37,6 +37,7 @@ struct PanelView: View {
             }
         }
         .frame(width: width, height: height, alignment: .topLeading)
+        .background(PanelPalette.window)
         .onPasteCommand(of: searching || previewFocused ? [] : ImageImport.acceptedTypes, perform: model.paste)
         .background {
             PanelVisibility(changed: setOpen, openSettings: { showSettings(.general) })
@@ -202,7 +203,7 @@ struct PanelContent: View {
                 SelectionCanvas(image: image, zoom: zoom)
                     .overlay(alignment: .bottom) {
                         ProgressView("Recognizing text…").controlSize(.small)
-                            .padding(8).background(.regularMaterial, in: Capsule()).padding(8)
+                            .padding(8).background(PanelPalette.window, in: Capsule()).padding(8)
                     }
             case .idle:
                 if let result = model.result {
@@ -222,18 +223,18 @@ struct PanelContent: View {
                     }
                 } else {
                     VStack(spacing: 7) {
-                        Image(systemName: "photo.on.rectangle").font(.title).foregroundStyle(.secondary)
+                        Image(systemName: "photo.on.rectangle").font(.title).foregroundStyle(PanelPalette.secondaryText)
                         Text("Paste a screenshot").font(.headline)
                         Text("Press ⌃⇧⌘4 and drag to copy part of your screen.\nThen choose Paste or press ⌘V here.")
                             .multilineTextAlignment(.center)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(PanelPalette.secondaryText)
                             .accessibilityLabel("Press Control Shift Command 4 and drag to copy part of your screen. Then choose Paste or press Command V here.")
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.quaternary.opacity(0.4))
+        .background(PanelPalette.canvas)
         .clipShape(RoundedRectangle(cornerRadius: 7))
         .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(.separator).allowsHitTesting(false) }
         .padding(10)
@@ -263,9 +264,11 @@ struct CopyFooter: View {
             .buttonStyle(.borderless)
             CopyPreviewField(model: model, focused: $previewFocused)
             HStack(spacing: 8) {
-                SelectionStatus(model: model)
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 0) {
+                    SelectionStatus(model: model)
+                        .font(.caption).foregroundStyle(PanelPalette.secondaryText)
+                    Spacer(minLength: 0)
+                }
                 Button("Copy All") { model.copy(all: true) }
                     .disabled(!model.canCopyAll)
                     .help("Copy the entire original transcript")

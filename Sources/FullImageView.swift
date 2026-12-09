@@ -87,6 +87,7 @@ struct FullImageView: View {
             Divider()
             CopyFooter(model: model, previewFocused: $previewFocused)
         }
+        .background(PanelPalette.window)
         .ignoresSafeArea(.container, edges: .top)
         .onPasteCommand(of: previewFocused ? [] : ImageImport.acceptedTypes, perform: model.paste)
     }

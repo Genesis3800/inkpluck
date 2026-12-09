@@ -14,15 +14,15 @@ struct CopyPreviewField: View {
             PreviewEditor(text: text, editable: editable, source: source, model: model, focused: $focused)
             if text.isEmpty {
                 Text(editable ? "Enter text to copy" : "Select text in the image")
-                    .foregroundStyle(.tertiary).padding(.leading, 8).padding(.top, 6)
+                    .foregroundStyle(PanelPalette.secondaryText).padding(.leading, 8).padding(.top, 6)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
         .frame(height: 42)
-        .background(.background, in: RoundedRectangle(cornerRadius: 6))
+        .background(PanelPalette.field, in: RoundedRectangle(cornerRadius: 6))
         .overlay {
             RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(focused && editable ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator),
+                .strokeBorder(focused && editable ? AnyShapeStyle(.tint) : AnyShapeStyle(PanelPalette.fieldBorder),
                               lineWidth: focused && editable ? 2 : 1)
                 .allowsHitTesting(false)
         }

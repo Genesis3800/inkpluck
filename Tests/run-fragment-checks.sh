@@ -9,7 +9,8 @@ for source in Sources/*.swift; do
 done
 xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
     -target arm64-apple-macos26.0 -parse-as-library \
-    "${sources[@]}" Tests/FragmentCopyChecks.swift Tests/FullViewChecks.swift Tests/HistoryChecks.swift Tests/SearchChecks.swift -o "$scratch/fragment-checks"
+    "${sources[@]}" Tests/FragmentCopyChecks.swift Tests/FullViewChecks.swift Tests/HistoryChecks.swift Tests/SearchChecks.swift Tests/AppearanceChecks.swift -o "$scratch/fragment-checks"
+"$scratch/fragment-checks" Tests/Fixtures/three-words.png "$scratch/appearance" appearance
 "$scratch/fragment-checks" Tests/Fixtures/three-words.png
 "$scratch/fragment-checks" Tests/Fixtures/three-words.png "$scratch/history" record
 "$scratch/fragment-checks" Tests/Fixtures/three-words.png "$scratch/history" relaunch

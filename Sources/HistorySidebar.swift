@@ -15,7 +15,7 @@ struct HistorySidebar: View {
                 Spacer(minLength: 0)
                 if !entries.isEmpty {
                     Text(entries.count, format: .number)
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .font(.caption.monospacedDigit()).foregroundStyle(PanelPalette.secondaryText)
                         .accessibilityLabel("\(entries.count) images")
                 }
             }
@@ -26,7 +26,7 @@ struct HistorySidebar: View {
                 }
             }
             if model.historyEntries.isEmpty {
-                Text("No images yet").font(.caption).foregroundStyle(.secondary)
+                Text("No images yet").font(.caption).foregroundStyle(PanelPalette.secondaryText)
             } else if !entries.isEmpty {
                 ScrollViewReader { proxy in
                     ScrollView(horizontal ? .horizontal : .vertical) {
@@ -60,7 +60,7 @@ struct HistorySidebar: View {
             if let notice = model.historyNotice {
                 Text(verbatim: notice)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(PanelPalette.secondaryText)
                     .lineLimit(horizontal ? 2 : 4)
                     .help(notice)
             }
@@ -74,7 +74,7 @@ struct HistorySidebar: View {
         }
         .padding(horizontal ? 8 : 10)
         .frame(maxWidth: .infinity, maxHeight: horizontal ? nil : .infinity, alignment: .topLeading)
-        .background(.quaternary.opacity(0.28))
+        .background(PanelPalette.sidebar)
         .onChange(of: model.historyNotice) { _, notice in
             if let notice { AccessibilityNotification.Announcement(notice).post() }
         }
@@ -118,10 +118,11 @@ private struct HistorySearchField: View {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
-        .background(.background, in: RoundedRectangle(cornerRadius: 6))
+        .background(PanelPalette.field, in: RoundedRectangle(cornerRadius: 6))
         .overlay {
             RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(searching.wrappedValue ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator))
+                .strokeBorder(searching.wrappedValue ? AnyShapeStyle(.tint) : AnyShapeStyle(PanelPalette.fieldBorder),
+                              lineWidth: searching.wrappedValue ? 2 : 1)
                 .allowsHitTesting(false)
         }
     }
@@ -146,7 +147,7 @@ private struct HistorySearchStatus: View {
             }
         }
         .font(.caption)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(PanelPalette.secondaryText)
     }
 }
 
@@ -184,7 +185,7 @@ private struct HistoryThumbnail: View {
                 }
                 Text(entry.date, format: .dateTime.month(.abbreviated).day().hour().minute())
                     .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(PanelPalette.secondaryText)
                     .lineLimit(1)
             }
             .padding(4)
