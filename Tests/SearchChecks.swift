@@ -31,14 +31,7 @@ enum SearchChecks {
         model.commitFragment(way, additive: false)
         model.commitFragment(key, additive: true)
         panel.setContentSize(host.fittingSize)
-        try await waitUntil("fragment field") {
-            host.layoutSubtreeIfNeeded()
-            return descendant(of: host) { (field: NSTextField) in field.isEditable && field.stringValue == "KEY" } != nil
-        }
-        guard let field: NSTextField = descendant(of: host, matching: { $0.isEditable && $0.stringValue == "KEY" }),
-              panel.makeFirstResponder(field), let editor = panel.firstResponder as? NSTextView else {
-            throw CheckFailure("Fragment editor could not take focus.")
-        }
+        let editor = try await focusPreview(in: host, showing: "WAYKEY")
         // Measure dispatch with Apple's worker active, independently of the time spent waiting for OCR.
         search.query = "kEyPaD"
         try await waitUntil("partial results while indexing") {
@@ -47,10 +40,10 @@ enum SearchChecks {
         try check(model.activeHistoryID == ids[0] && panel.firstResponder === editor,
                   "Partial matches appear during backfill without moving keyboard focus from an edit")
         let editStart = ProcessInfo.processInfo.systemUptime
-        editor.insertText("QuillEdit", replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+        editor.insertText("QuillEdit", replacementRange: NSRange(location: 3, length: 3))
         let editMS = (ProcessInfo.processInfo.systemUptime - editStart) * 1000
-        guard model.selectionText == "WAYQuillEdit" else { throw CheckFailure("Fragment edit was not committed on insertion.") }
-        guard let surface: FragmentSelectionView = descendant(of: host, matching: { !$0.spans.isEmpty }),
+        guard model.selectionText == "WAYQuillEdit" else { throw CheckFailure("The combined preview edit was not committed on insertion.") }
+        guard let surface: FragmentSelectionView = descendant(of: host, matching: { !$0.highlights.isEmpty }),
               panel.makeFirstResponder(surface), panel.firstResponder === surface else {
             throw CheckFailure("The screenshot did not regain keyboard focus.")
         }

@@ -13,10 +13,16 @@ struct HistoryEntry: Identifiable, Sendable {
     var byteCount: Int64 = 0
 }
 
-struct SavedFragment: Codable, Sendable {
+struct SelectedFragment: Codable, Identifiable, Sendable {
     let id: UUID
     let span: FragmentSpan
     var text: String
+
+    init(_ span: FragmentSpan) {
+        id = UUID()
+        self.span = span
+        text = span.text
+    }
 }
 
 /// Stored UTF-16 ranges must still fit the text produced by the current recognizer.
@@ -29,12 +35,14 @@ func validSelectionRanges(_ ranges: [NSRange], in text: String) -> [NSRange] {
 }
 
 struct SavedSelection: Codable, Sendable {
-    var fragments: [SavedFragment] = []
+    var fragments: [SelectedFragment] = []
     var nativeText = ""
     var nativeRanges: [NSRange] = []
     var mode: ResultViewMode = .verify
-    // An older image selection can also be viewed in the transcript before its crop is recovered.
+    // An older image selection can also be viewed in the transcript before its geometry is recovered.
     var preservesImageText: Bool?
+    // Preserve original OCR text and ranges for verification, even when the user edits the preview.
+    var nativePreview: String?
 
     /// A range can remain in bounds after recognition changes but point to different words.
     /// VisionKit inserts separators between disjoint ranges in its selectedText representation.

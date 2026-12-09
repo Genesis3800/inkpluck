@@ -79,20 +79,20 @@ enum HistoryChecks {
             let (way, key) = try wordParts()
             model.commitFragment(way, additive: false)
             model.commitFragment(key, additive: true)
-            model.editFragment(model.fragments[1].id, text: "Key")
+            model.editCopyPreview("WAY · Key")
             let originalIDs = model.fragments.map(\.id)
-            let originalCrops = model.fragments.map(\.cropRect)
+            let originalSpans = model.fragments.map(\.span)
             model.clearAllFragments()
             try expect(try store.selection(for: first).fragments.isEmpty, "Clear All persists the empty selection")
             model.undoClearFragments()
             let restored = try store.selection(for: first).fragments
-            try expect(restored.map(\.id) == originalIDs && restored.map(\.text) == ["WAY", "Key"] &&
+            try expect(restored.map(\.id) == originalIDs && restored.map(\.text).joined() == "WAY · Key" &&
                        restored.map(\.span) == [way, key], "Undo saves the edited fragments and original ranges in order")
 
             try copyImage(variant(pixels, number: 1))
             try await wait("background capture while editing") { model.historyEntries.count == 2 }
             let second = model.historyEntries[0].id
-            try expect(model.activeHistoryID == first && model.selectionText == "WAYKey" && model.fragments.map(\.id) == originalIDs,
+            try expect(model.activeHistoryID == first && model.selectionText == "WAY · Key" && model.fragments.map(\.id) == originalIDs,
                        "An incoming image preserves the active editor and selected fragments")
             let version = board.changeCount
             try await choose(second)
@@ -100,14 +100,14 @@ enum HistoryChecks {
             let sampleRange = (model.result!.analysis.transcript as NSString).range(of: "BUFFER")
             model.selectNative("BUFFER", ranges: [sampleRange])
             try await choose(first)
-            try expect(model.mode == .verify && model.fragments.map(\.id) == originalIDs && model.fragments.map(\.cropRect) == originalCrops &&
-                       model.selectionText == "WAYKey", "Switching away and back restores ordered fragments, crops, and edits")
+            try expect(model.mode == .verify && model.fragments.map(\.id) == originalIDs && model.fragments.map(\.span) == originalSpans &&
+                       model.selectionText == "WAY · Key", "Switching away and back restores ordered highlights and the edited preview")
             try expect(board.changeCount == version, "Choosing a thumbnail preserves the clipboard")
 
             model.dismissed()
             try copyImage(firstData)
             try await wait("repeat capture") { model.historyEntries.first?.id == first }
-            try expect(model.historyEntries.count == 2 && model.selectionText == "WAYKey", "Recopying an image reuses its saved edits")
+            try expect(model.historyEntries.count == 2 && model.selectionText == "WAY · Key", "Recopying an image reuses its saved edits")
             let concealed = NSPasteboardItem()
             _ = concealed.setData(try variant(pixels, number: 9), forType: .png)
             _ = concealed.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
@@ -132,16 +132,16 @@ enum HistoryChecks {
         try await wait("cold launch restore") { model.canCopySelection && model.historyEntries.count == 2 }
         let first = model.activeHistoryID!
         let second = model.historyEntries.first { $0.id != first }!.id
-        try expect(model.fragments.map(\.text) == ["WAY", "Key"] && model.fragments.map(\.span.text) == ["WAY", "KEY"] &&
-                   model.fragments.allSatisfy { $0.crop.width > 0 && $0.crop.height > 0 },
-                   "A separate process restores both original source crops and their edited copy text")
-        let firstCrop = model.fragments[0].crop
+        try expect(model.selectionText == "WAY · Key" && model.fragments.map(\.span.text) == ["WAY", "KEY"] &&
+                   model.fragments.allSatisfy { !$0.span.boxes.isEmpty },
+                   "A separate process restores ordered source highlights and the exact edited preview")
+        let firstSpan = model.fragments[0].span
         try await choose(second)
         try expect(model.mode == .transcript && model.selectionText == "BUFFER" && !model.nativeRanges.isEmpty,
                    "A previous transcript selection and its mode survive restart")
         try await choose(first)
         model.copy(all: false)
-        try expect(board.string(forType: .string) == "WAYKey", "Copy Selection uses the restored fragment order")
+        try expect(board.string(forType: .string) == "WAY · Key", "Copy Selection uses the restored fragment order")
         model.copy(all: true)
         try expect(board.string(forType: .string) == model.result?.analysis.transcript, "Copy All retains the original transcript")
         var expectedNewest = model.historyEntries.map(\.id)
@@ -154,9 +154,9 @@ enum HistoryChecks {
         }
         try expect(model.historyEntries.map(\.id) == Array(expectedNewest.prefix(20)) && !model.historyEntries.contains { $0.id == first },
                    "Exactly the latest 20 distinct images remain in capture order")
-        try expect(model.activeHistoryID == first && model.selectionText == "WAYKey" && model.fragments[0].crop.width == firstCrop.width,
+        try expect(model.activeHistoryID == first && model.selectionText == "WAY · Key" && model.fragments[0].span == firstSpan,
                    "An evicted image remains editable while it is open")
-        model.editFragment(model.fragments[0].id, text: "Way")
+        model.editCopyPreview("WayKEY")
         try copyImage(variant(pixels, number: 22))
         await model.finishHistory()
         let snapshot = try await store.snapshot()
@@ -232,7 +232,7 @@ extension HistoryChecks {
         try expect(model.imageLimit == 27, "A custom limit is accepted and zero cannot replace it")
         guard let word = model.result?.fragmentMap?.word(at: CGPoint(x: 230, y: 269)) else { throw HistoryFailure("Missing word") }
         model.commitFragment(word, additive: false)
-        model.editFragment(model.fragments[0].id, text: "edited")
+        model.editCopyPreview("edited")
         for count in 2...5 {
             try copyImage(count)
             model.opened()
@@ -534,11 +534,11 @@ extension HistoryChecks {
                    "Opening the transcript during recognition keeps its legacy selection while geometry loads")
         model.changeMode(.verify)
         try expect(model.mode == .verify && model.fragments.map(\.text) == ["WAY", "KEY"] &&
-                   model.fragments.map(\.span.firstLine) == [3, 1] && model.fragments.allSatisfy { $0.crop.width > 0 },
-                   "A native-mode draft restores partial-word crops in its stored range order")
+                   model.fragments.map(\.span.firstLine) == [3, 1] && model.fragments.allSatisfy { !$0.span.boxes.isEmpty },
+                   "A native-mode draft restores partial-word highlights in its stored range order")
         model.copy(all: false)
         try expect(board.string(forType: .string) == "WAYKEY", "Restored native fragments copy without a generated separator")
-        model.editFragment(model.fragments[0].id, text: "Way")
+        model.editCopyPreview("WayKEY")
         let ids = model.fragments.map(\.id)
         model.changeMode(.transcript)
         model.selectNative("BUFFER", ranges: [(transcript as NSString).range(of: "BUFFER")])
@@ -559,6 +559,18 @@ extension HistoryChecks {
         try expect(map.restoredSpans(for: [(repeated as NSString).range(of: "KEY")], in: repeated) == nil,
                    "A repeated word without a reliable matching position is never guessed")
         await restored.finishHistory()
+
+        // A pre-preview Verify Selection draft stores editable text independently for each fragment.
+        var legacyFragments = try store.selection(for: id).fragments
+        legacyFragments[0].text = "old · "
+        legacyFragments[1].text = "edit"
+        let fields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacyFragments))
+        let legacyDraft: [String: Any] = ["fragments": fields, "nativeRanges": [], "nativeText": "", "mode": "verify"]
+        try JSONSerialization.data(withJSONObject: legacyDraft).write(to: file, options: .atomic)
+        let legacy = try await reopen()
+        try expect(legacy.fragments.map(\.id) == ids && legacy.selectionText == "old · edit",
+                   "An earlier Verify Selection draft joins its saved per-fragment edits in original order")
+        await legacy.finishHistory()
 
         try oldDraft(text: "KEPT", ranges: [NSRange(location: 0, length: 4)])
         let fallback = try await reopen()
@@ -581,5 +593,25 @@ extension HistoryChecks {
         try expect(partial.nativeRanges == [ranges[0]] && partial.selectionText == "WAY\nLOST" && partial.fragments.isEmpty,
                    "Mixed-validity legacy ranges highlight the trustworthy portion and keep the complete copy text")
         await partial.finishHistory()
+
+        guard let context = CGContext(data: nil, width: 640, height: 360, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { throw HistoryFailure("Cannot create a blank screenshot.") }
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 640, height: 360))
+        guard let blank = context.makeImage(), let blankID = try await store.insert(blank)?.id else {
+            throw HistoryFailure("Cannot store a blank screenshot.")
+        }
+        try store.setActive(blankID)
+        _ = try store.saveSelection(SavedSelection(nativeText: "Retained", nativeRanges: [NSRange(location: 0, length: 8)],
+                                                   preservesImageText: true), for: blankID)
+        let emptyOCR = PanelModel(pasteboard: board, historyStore: store)
+        emptyOCR.opened()
+        try await wait("legacy text with an empty new recognition") { emptyOCR.result != nil && emptyOCR.canEditCopyPreview }
+        try expect(!emptyOCR.canCopyAll && emptyOCR.selectionText == "Retained", "A saved preview stays editable when new OCR is empty")
+        emptyOCR.editCopyPreview("Retained edit")
+        emptyOCR.copy(all: false)
+        try expect(board.string(forType: .string) == "Retained edit", "Retained preview edits copy without any new OCR")
+        await emptyOCR.finishHistory()
     }
 }

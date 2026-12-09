@@ -4,7 +4,7 @@ import SwiftUI
 struct HistorySidebar: View {
     let model: PanelModel
     let horizontal: Bool
-    let editing: FocusState<PanelInput?>.Binding
+    let searching: FocusState<Bool>.Binding
     var manageHistory: () -> Void = {}
 
     var body: some View {
@@ -20,7 +20,7 @@ struct HistorySidebar: View {
                 }
             }
             if let search = model.historySearch {
-                HistorySearchField(search: search, editing: editing)
+                HistorySearchField(search: search, searching: searching)
                 if search.isFiltering && !model.historyEntries.isEmpty {
                     HistorySearchStatus(search: search, hasMatches: !entries.isEmpty)
                 }
@@ -83,7 +83,7 @@ struct HistorySidebar: View {
     private func thumbnails(_ entries: [HistoryEntry]) -> some View {
         ForEach(entries.enumerated(), id: \.element.id) { index, entry in
             HistoryThumbnail(entry: entry, position: index + 1, horizontal: horizontal, selected: entry.id == model.activeHistoryID) {
-                editing.wrappedValue = nil
+                searching.wrappedValue = false
                 model.selectHistory(entry.id)
             }
         }
@@ -92,7 +92,7 @@ struct HistorySidebar: View {
 
 private struct HistorySearchField: View {
     @Bindable var search: HistorySearch
-    let editing: FocusState<PanelInput?>.Binding
+    let searching: FocusState<Bool>.Binding
 
     var body: some View {
         HStack(spacing: 4) {
@@ -100,13 +100,13 @@ private struct HistorySearchField: View {
             TextField("Search", text: $search.query)
                 .textFieldStyle(.plain)
                 .autocorrectionDisabled()
-                .focused(editing, equals: .historySearch)
+                .focused(searching)
                 .accessibilityLabel("Search screenshots")
                 .accessibilityIdentifier("historySearchField")
             if !search.query.isEmpty {
                 Button {
                     search.query = ""
-                    editing.wrappedValue = .historySearch
+                    searching.wrappedValue = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                 }
@@ -121,7 +121,7 @@ private struct HistorySearchField: View {
         .background(.background, in: RoundedRectangle(cornerRadius: 6))
         .overlay {
             RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(editing.wrappedValue == .historySearch ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator))
+                .strokeBorder(searching.wrappedValue ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator))
                 .allowsHitTesting(false)
         }
     }

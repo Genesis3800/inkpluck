@@ -1,15 +1,21 @@
 import AppKit
 
+struct FragmentHighlight: Equatable {
+    let id: UUID
+    let span: FragmentSpan
+}
+
 /// Draws and hit-tests precise character selections in source-image coordinates.
 @MainActor
 final class FragmentSelectionView: NSView {
     var map: FragmentMap?
     var sourceSize = CGSize.zero
-    var spans: [FragmentSpan] = [] {
+    var highlights: [FragmentHighlight] = [] {
         didSet { needsDisplay = true }
     }
     var unmappedAddition: () -> Void = {}
     var commitFragment: (FragmentSpan, Bool) -> Void = { _, _ in }
+    var removeFragment: (UUID) -> Void = { _ in }
     var copyFragments: () -> Void = {}
 
     private struct Drag {
@@ -43,14 +49,16 @@ final class FragmentSelectionView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
-        return imageRect.contains(local) ? self : nil
+        guard bounds.contains(local) else { return nil }
+        // A badge can extend into the letterbox beside a fitted screenshot.
+        return imageRect.contains(local) || highlight(at: local) != nil ? self : nil
     }
 
     override func mouseDown(with event: NSEvent) {
         let start = convert(event.locationInWindow, from: nil)
         guard imageRect.contains(start) else { return }
         guard let anchor = map?.caret(at: pixels(at: start), nearest: false) else {
-            if event.modifierFlags.contains(.command), !spans.isEmpty { unmappedAddition() }
+            if event.modifierFlags.contains(.command), !highlights.isEmpty { unmappedAddition() }
             return
         }
         window?.makeFirstResponder(self)
@@ -98,7 +106,7 @@ final class FragmentSelectionView: NSView {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .option, .shift, .control])
-        if window?.firstResponder === self, !spans.isEmpty,
+        if window?.firstResponder === self, !highlights.isEmpty,
            modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
             copyFragments()
             return true
@@ -107,60 +115,112 @@ final class FragmentSelectionView: NSView {
     }
 
     @objc func copy(_ sender: Any?) {
-        if !spans.isEmpty { copyFragments() }
+        if !highlights.isEmpty { copyFragments() }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard !spans.isEmpty else { return nil }
+        guard !highlights.isEmpty else { return nil }
         let menu = NSMenu()
+        if let highlight = highlight(at: convert(event.locationInWindow, from: nil)) {
+            let remove = menu.addItem(withTitle: "Remove Fragment", action: #selector(removeTarget(_:)), keyEquivalent: "")
+            remove.representedObject = highlight.id
+            remove.target = self
+        }
         let item = menu.addItem(withTitle: "Copy Selection", action: #selector(copy(_:)), keyEquivalent: "")
         item.target = self
         return menu
     }
 
+    @objc private func removeTarget(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        _ = removeIfPresent(id)
+    }
+
+    private func removeIfPresent(_ id: UUID) -> Bool {
+        guard highlights.contains(where: { $0.id == id }) else { return false }
+        removeFragment(id)
+        return true
+    }
+
+    func removalActions() -> [NSAccessibilityCustomAction] {
+        highlights.enumerated().map { index, highlight in
+            let name = String(localized: "Remove fragment \(index + 1), \(highlight.span.text.prefix(45))")
+            return NSAccessibilityCustomAction(name: name) { [weak self, id = highlight.id] in
+                self?.removeIfPresent(id) ?? false
+            }
+        }
+    }
+
+    // One screen point expressed in the magnified document's coordinates.
+    private var unit: CGFloat { 1 / max(0.0001, convert(CGSize(width: 1, height: 1), to: nil).width) }
+
+    private func region(for box: CGRect, image: CGRect) -> CGRect {
+        let scale = image.width / sourceSize.width
+        return CGRect(x: image.minX + box.minX * scale, y: image.minY + box.minY * scale,
+                      width: box.width * scale, height: box.height * scale)
+    }
+
+    private func highlight(at point: CGPoint) -> FragmentHighlight? {
+        let image = imageRect
+        guard !image.isEmpty else { return nil }
+        let unit = self.unit
+        // Badges are drawn last. When targets overlap, use the frontmost one.
+        for index in highlights.indices.reversed() {
+            if let first = highlights[index].span.boxes.first,
+               badgeRect(index + 1, beside: region(for: first, image: image), unit: unit).contains(point) {
+                return highlights[index]
+            }
+        }
+        let pixel = pixels(at: point)
+        return highlights.last { $0.span.boxes.contains { $0.contains(pixel) } }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let rect = imageRect
         guard !rect.isEmpty else { return }
-        let scale = rect.width / sourceSize.width
-        // Keep selection outlines and order badges legible at every scroll-view magnification.
-        let unit = 1 / max(0.0001, convert(CGSize(width: 1, height: 1), to: nil).width)
-        var visible = spans
+        let unit = self.unit
+        var visible = highlights.map(\.span)
         if let current = drag, current.moved {
             if !current.appending { visible.removeAll() }
             if let preview = current.span { visible.append(preview) }
         }
-        for (index, span) in visible.enumerated() {
-            for (line, box) in span.boxes.enumerated() {
-                let region = CGRect(x: rect.minX + box.minX * scale, y: rect.minY + box.minY * scale,
-                                    width: box.width * scale, height: box.height * scale)
+        for span in visible {
+            for box in span.boxes {
+                let region = region(for: box, image: rect)
                 let outline = NSBezierPath(roundedRect: region, xRadius: 2 * unit, yRadius: 2 * unit)
                 outline.lineWidth = unit
                 NSColor.selectedTextBackgroundColor.withAlphaComponent(0.45).setFill()
                 outline.fill()
                 NSColor.controlAccentColor.setStroke()
                 outline.stroke()
-                if line == 0 { drawNumber(index + 1, beside: region, unit: unit) }
+            }
+        }
+        for (index, span) in visible.enumerated() {
+            if let first = span.boxes.first {
+                drawNumber(index + 1, beside: region(for: first, image: rect), unit: unit)
             }
         }
     }
 
+    private func badgeRect(_ number: Int, beside region: CGRect, unit: CGFloat) -> CGRect {
+        let height = 16 * unit
+        let width = max(height, CGFloat(8 + 7 * String(number).count) * unit)
+        return CGRect(x: max(bounds.minX, region.minX - width - 2 * unit),
+                      y: min(max(bounds.minY, region.midY - height / 2), max(bounds.minY, bounds.maxY - height)),
+                      width: width, height: height)
+    }
+
     private func drawNumber(_ number: Int, beside region: CGRect, unit: CGFloat) {
+        let badge = badgeRect(number, beside: region, unit: unit)
+        let outline = NSBezierPath(roundedRect: badge, xRadius: badge.height / 2, yRadius: badge.height / 2)
+        NSColor.systemBlue.setFill()
+        outline.fill()
         let label = String(number) as NSString
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10 * unit, weight: .semibold),
-            .foregroundColor: NSColor.labelColor
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10 * unit, weight: .bold),
+            .foregroundColor: NSColor.white
         ]
         let textSize = label.size(withAttributes: attributes)
-        let width = max(14 * unit, textSize.width + 6 * unit)
-        let badge = CGRect(x: max(bounds.minX, region.minX - width - 2 * unit),
-                           y: min(max(bounds.minY, region.minY), max(bounds.minY, bounds.maxY - 14 * unit)),
-                           width: width, height: 14 * unit)
-        let outline = NSBezierPath(roundedRect: badge, xRadius: 4 * unit, yRadius: 4 * unit)
-        outline.lineWidth = unit
-        NSColor.controlBackgroundColor.setFill()
-        outline.fill()
-        NSColor.controlAccentColor.setStroke()
-        outline.stroke()
         label.draw(at: CGPoint(x: badge.midX - textSize.width / 2, y: badge.midY - textSize.height / 2),
                    withAttributes: attributes)
     }

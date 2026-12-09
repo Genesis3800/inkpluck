@@ -6,8 +6,9 @@ import SwiftUI
 struct SelectionCanvas: NSViewRepresentable {
     let image: NSImage
     var fragmentMap: FragmentMap?
-    var fragmentSpans: [FragmentSpan] = []
+    var fragments: [SelectedFragment] = []
     var commitFragment: (FragmentSpan, Bool) -> Void = { _, _ in }
+    var removeFragment: (UUID) -> Void = { _ in }
     var copyFragments: () -> Void = {}
     var unmappedAddition: () -> Void = {}
     var zoom: CanvasZoom?
@@ -23,6 +24,7 @@ struct SelectionCanvas: NSViewRepresentable {
     static func dismantleNSView(_ view: SelectionScrollView, coordinator: ()) {
         view.fragments.cancelGesture()
         view.fragments.commitFragment = { _, _ in }
+        view.fragments.removeFragment = { _ in }
         view.fragments.copyFragments = {}
         view.fragments.unmappedAddition = {}
     }
@@ -109,12 +111,17 @@ final class SelectionScrollView: NSScrollView {
         }
         fragments.sourceSize = canvas.image.size
         fragments.map = canvas.fragmentMap
-        if fragments.spans != canvas.fragmentSpans { fragments.spans = canvas.fragmentSpans }
+        let highlights = canvas.fragments.map { FragmentHighlight(id: $0.id, span: $0.span) }
+        if fragments.highlights != highlights {
+            fragments.highlights = highlights
+            screenshot.setAccessibilityCustomActions(fragments.removalActions())
+        }
         fragments.commitFragment = canvas.commitFragment
+        fragments.removeFragment = canvas.removeFragment
         fragments.copyFragments = canvas.copyFragments
         fragments.unmappedAddition = canvas.unmappedAddition
         if expanded && framing == .opening {
-            openingTarget = canvas.fragmentSpans.first?.boxes.first ?? canvas.fragmentMap?.firstTextBounds
+            openingTarget = highlights.first?.span.boxes.first ?? canvas.fragmentMap?.firstTextBounds
         }
         needsLayout = true
     }

@@ -6,7 +6,7 @@ import VisionKit
 enum FullViewChecks {
     static func run(model: PanelModel, clipboard: NSPasteboard, result: PanelModel.Result, compactHost: NSView) async throws {
         let ids = model.fragments.map(\.id)
-        let crops = model.fragments.map(\.cropRect)
+        let spans = model.fragments.map(\.span)
         let full = NSPanel(contentRect: CGRect(x: -12000, y: -12000, width: 740, height: 700),
                            styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
         let host = NSHostingView(rootView: FullImageView(model: model).environment(\.accessibilityEnabled, true))
@@ -16,17 +16,15 @@ enum FullViewChecks {
         defer { full.orderOut(nil) }
 
         func surface() -> NSImageView? { descendant(of: host) { $0.image === result.image } }
-        try await waitUntil("Full View image and the compact editor’s second fragment") {
+        try await waitUntil("Full View image and the edited Copy Preview") {
             host.layoutSubtreeIfNeeded()
-            return surface() != nil && descendant(of: host) { (field: NSTextField) in
-                field.isEditable && field.stringValue == "Key"
-            } != nil
+            return surface() != nil && copyPreview(in: host)?.string == "WAY · Key"
         }
         guard let imageView = surface(), let scroll = imageView.enclosingScrollView else {
             throw CheckFailure("Full View must contain the scrollable screenshot.")
         }
-        try check(model.fragments.map(\.id) == ids && model.fragments.map(\.cropRect) == crops &&
-                  model.selectionText == "WAYKey", "Opening Full View keeps both source crops and the compact edit")
+        try check(model.fragments.map(\.id) == ids && model.fragments.map(\.span) == spans &&
+                  model.selectionText == "WAY · Key", "Opening Full View keeps both source highlights and the edited preview")
         try check(descendant(of: host) { (_: ImageAnalysisOverlayView) in true } == nil,
                   "Full View offers only precise selection on the image")
         try await checkClearAndUndo(model: model, clipboard: clipboard, from: compactHost, to: host,
@@ -34,7 +32,7 @@ enum FullViewChecks {
 
         // Send events into the native magnified document after panning each target into view.
         // These pixel positions come from the fixture independently of OCR geometry.
-        scroll.setMagnification(2, centeredAt: CGPoint(x: 240, y: 180))
+        scroll.setMagnification(3, centeredAt: CGPoint(x: 240, y: 180))
         func reveal(_ yFromTop: CGFloat) {
             let y = imageView.isFlipped ? yFromTop : imageView.bounds.height - yFromTop
             imageView.scrollToVisible(CGRect(x: 68, y: y - 10, width: 265, height: 20))
@@ -48,20 +46,31 @@ enum FullViewChecks {
         try await drag(in: imageView, image: result.image, from: CGPoint(x: 197, y: 69), to: CGPoint(x: 82, y: 69),
                        modifiers: .command)
         try await waitUntil("Full View Command-drag of KEY") { model.fragments.map(\.text) == ["WAY", "KEY"] }
-        try check(abs(scroll.magnification - 2) < 0.01 && abs(scroll.contentView.bounds.origin.y - firstOrigin.y) > 1,
+        try check(abs(scroll.magnification - 3) < 0.01 && abs(scroll.contentView.bounds.origin.y - firstOrigin.y) > 1,
                   "Full View preserves manual zoom and selects exact partial words after a pan")
         try copyShortcut(in: full, clipboard: clipboard, expected: "WAYKEY", label: "Full View")
 
-        guard let keyField: NSTextField = descendant(of: host, matching: { $0.isEditable && $0.stringValue == "KEY" }),
-              full.makeFirstResponder(keyField), let editor = full.firstResponder as? NSTextView else {
-            throw CheckFailure("The second Full View fragment could not take focus.")
-        }
-        editor.insertText("Key", replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
-        try await waitUntil("Full View edit") { model.selectionText == "WAYKey" }
-        try check(model.fragments.map(\.cropRect) == crops, "Full View edits keep the source pixels of both crops")
-        model.editFragment(model.fragments[0].id, text: "")
+        try await removeFromContextMenu(1, in: host, model: model, clickBadge: false)
+        try check(model.selectionText == "WAY", "Removing the second highlight preserves the first fragment")
+        try await drag(in: imageView, image: result.image, from: CGPoint(x: 197, y: 69), to: CGPoint(x: 82, y: 69),
+                       modifiers: .command)
+        let editor = try await focusPreview(in: host, showing: "WAYKEY")
+        editor.insertText(" · Key", replacementRange: NSRange(location: 3, length: 3))
+        try await waitUntil("Full View edit") { model.selectionText == "WAY · Key" }
+        try copyShortcut(in: full, clipboard: clipboard, expected: "WAY · Key", label: "Full View preview caret")
+        try await Task.sleep(for: .milliseconds(50))
+        try previewUndo(in: full)
+        try check(editor.string == "WAYKEY" && model.selectionText == "WAYKEY", "Full View ⌘Z restores the editor and model together")
+        editor.setSelectedRange(NSRange(location: 6, length: 0))
+        try copyShortcut(in: full, clipboard: clipboard, expected: "WAYKEY", label: "Full View caret after native Undo")
+        try previewUndo(in: full, redo: true)
+        try check(editor.string == "WAY · Key" && model.selectionText == "WAY · Key", "Full View ⇧⌘Z restores edited text")
+        editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+        try copyShortcut(in: full, clipboard: clipboard, expected: "WAY · Key", label: "Full View caret after native Redo")
+        try check(model.fragments.map(\.span) == spans, "Full View edits preserve both original highlight ranges")
         try await checkClearAndUndo(model: model, clipboard: clipboard, from: host, to: compactHost,
                                     label: "Full View Clear All and compact Undo")
+        model.editCopyPreview("")
         try await pressButton("clearAllFragments", in: host)
         guard let undo = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
                                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: full.windowNumber,
@@ -71,35 +80,41 @@ enum FullViewChecks {
             host.layoutSubtreeIfNeeded()
             return full.performKeyEquivalent(with: undo)
         }
-        try check(model.fragments.map(\.text) == ["", "Key"], "Full View ⌘Z restores both edits, including an empty edit")
-        model.editFragment(model.fragments[0].id, text: "WAY")
+        try check(model.fragments.map(\.span) == spans && model.selectionText.isEmpty && !model.canCopySelection,
+                  "Full View ⌘Z restores both fragments and their intentionally empty preview")
+        model.commitFragment(spans[0], additive: false)
+        model.commitFragment(spans[1], additive: true)
+        model.editCopyPreview("WAYKey")
     }
 
     private static func checkClearAndUndo(model: PanelModel, clipboard: NSPasteboard, from source: NSView,
                                           to destination: NSView, label: String) async throws {
         let original = model.fragments
+        let text = model.selectionText
+        let size = source.fittingSize
         let version = clipboard.changeCount
         model.reportUnmappedAddition()
         try await pressButton("clearAllFragments", in: source)
+        try await waitUntil("cleared preview") {
+            source.layoutSubtreeIfNeeded()
+            return copyPreview(in: source)?.string == ""
+        }
         try check(model.fragments.isEmpty && !model.canCopySelection && model.canCopyAll &&
-                  model.canUndoClearFragments && model.notice == nil && clipboard.changeCount == version,
-                  "\(label) clears every fragment and preserves the clipboard")
+                  model.canUndoClearFragments && model.notice == nil && clipboard.changeCount == version &&
+                  source.fittingSize == size,
+                  "\(label) clears the preview and highlights without resizing or changing the clipboard")
         try await pressButton("undoClearFragments", in: destination)
         let restored = model.fragments
-        try check(restored.count == original.count && zip(original, restored).allSatisfy { before, after in
-            before.id == after.id && before.span == after.span && before.text == after.text &&
-            before.cropRect == after.cropRect && before.crop.dataProvider?.data == after.crop.dataProvider?.data
-        } && !model.canUndoClearFragments && clipboard.changeCount == version,
-                  "\(label) restores every ID, source range, crop, and edit in gesture order")
+        try check(restored.map(\.id) == original.map(\.id) && restored.map(\.span) == original.map(\.span) &&
+                  model.selectionText == text && !model.canUndoClearFragments && clipboard.changeCount == version,
+                  "\(label) restores every ID, source range, and the exact edited preview in gesture order")
         guard let window = destination.window else { throw CheckFailure("Undo lost its window.") }
         window.makeFirstResponder(nil)
-        try await waitUntil("restored fragment field") {
+        try await waitUntil("restored preview") {
             destination.layoutSubtreeIfNeeded()
-            return descendant(of: destination) { (field: NSTextField) in
-                field.isEditable && field.stringValue == "Key"
-            } != nil
+            return copyPreview(in: destination)?.string == text
         }
-        try copyShortcut(in: window, clipboard: clipboard, expected: original.map(\.text).joined(), label: label)
+        try copyShortcut(in: window, clipboard: clipboard, expected: text, label: label)
     }
 
     static func transcript(model: PanelModel, clipboard: NSPasteboard, panel: NSPanel, host: NSView) async throws {
@@ -137,6 +152,15 @@ enum FullViewChecks {
         // SwiftUI installs the enabled Copy Selection shortcut on the next view update.
         try await Task.sleep(for: .milliseconds(120))
         try copyShortcut(in: panel, clipboard: clipboard, expected: "KEYWAY", label: "Transcript")
+        let ranges = model.nativeRanges
+        let editor = try await focusPreview(in: host, showing: "KEYWAY")
+        editor.insertText(" · ", replacementRange: NSRange(location: 3, length: 0))
+        try await waitUntil("edited transcript preview") { model.selectionText == "KEY · WAY" }
+        try copyShortcut(in: panel, clipboard: clipboard, expected: "KEY · WAY", label: "Edited transcript preview")
+        try await pressButton("clearAllFragments", in: host)
+        try check(!model.canCopySelection && model.nativeRanges.isEmpty, "Clear All clears a transcript selection")
+        try await pressButton("undoClearFragments", in: host)
+        try check(model.nativeRanges == ranges && model.selectionText == "KEY · WAY", "Undo restores transcript ranges and edited copy text")
         model.copy(all: true)
         try check(clipboard.string(forType: .string) == view.string, "Copy All still uses the original Apple transcript")
     }

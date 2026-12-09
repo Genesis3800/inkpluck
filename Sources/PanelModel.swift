@@ -26,29 +26,6 @@ struct StorageConfirmation: Identifiable {
     }
 }
 
-struct SelectedFragment: Identifiable {
-    let id: UUID
-    let span: FragmentSpan
-    let cropRect: CGRect
-    let crop: CGImage
-    var text: String
-
-    init?(_ span: FragmentSpan, in pixels: CGImage, id: UUID = UUID(), text: String? = nil) {
-        guard let first = span.boxes.first else { return nil }
-        let bounds = span.boxes.reduce(CGRect.null) { $0.union($1) }
-        let bitmap = CGRect(x: 0, y: 0, width: pixels.width, height: pixels.height)
-        // Include adjacent pixels so letters at the edge of an approximate OCR box remain legible.
-        let rect = bounds.insetBy(dx: -max(4, first.height * 0.55), dy: -max(3, first.height * 0.25))
-            .integral.intersection(bitmap)
-        guard !rect.isEmpty, let crop = pixels.cropping(to: rect) else { return nil }
-        self.id = id
-        self.span = span
-        self.cropRect = rect
-        self.crop = crop
-        self.text = text ?? span.text
-    }
-}
-
 @MainActor
 @Observable
 final class PanelModel {
@@ -84,8 +61,9 @@ final class PanelModel {
     private(set) var result: Result?
     private(set) var notice: String?
     private(set) var fragments: [SelectedFragment] = []
-    private var clearedFragments: [SelectedFragment] = []
-    var selection = ""
+    private var clearedSelection: SavedSelection?
+    private(set) var selection = ""
+    private var nativePreview: String?
     private(set) var nativeRanges: [NSRange] = []
     private(set) var mode: ResultViewMode = .verify
     private(set) var activeHistoryID: UUID?
@@ -201,7 +179,7 @@ final class PanelModel {
                         activeHistoryID = nil
                         result = nil
                         mode = .verify
-                        clearedFragments = []
+                        clearedSelection = nil
                         clearSelection()
                         clearNotice()
                     }
@@ -247,6 +225,7 @@ final class PanelModel {
             if savedImageRanges == nil {
                 selection = ""
                 nativeRanges = []
+                nativePreview = nil
             } else {
                 restoreImageRangesIfPossible()
             }
@@ -260,25 +239,26 @@ final class PanelModel {
     }
 
     var selectionText: String {
-        mode == .transcript || fragments.isEmpty ? selection : fragments.lazy.map(\.text).joined()
+        mode == .transcript || fragments.isEmpty ? nativePreview ?? selection : fragments.lazy.map(\.text).joined()
     }
 
     var hasSelection: Bool {
         (mode == .verify && !fragments.isEmpty) || !selection.isEmpty
     }
 
-    var hasTextOnlySelection: Bool {
-        !selection.isEmpty && (mode == .transcript || fragments.isEmpty)
+    var canEditCopyPreview: Bool {
+        guard case .idle = phase, result != nil else { return false }
+        return hasSelection
     }
 
-    var canUndoClearFragments: Bool { !clearedFragments.isEmpty }
+    var canUndoClearFragments: Bool { clearedSelection?.mode == mode }
 
     var canCopySelection: Bool {
         guard case .idle = phase, result != nil else { return false }
         if mode == .verify && !fragments.isEmpty {
             return fragments.contains { !$0.text.isEmpty }
         }
-        return !selection.isEmpty
+        return !(nativePreview ?? selection).isEmpty
     }
 
     func selectNative(_ text: String, ranges: [NSRange], image: NSImage, mode sourceMode: ResultViewMode) {
@@ -289,40 +269,47 @@ final class PanelModel {
     func selectNative(_ text: String, ranges: [NSRange]) {
         guard mode == .transcript, selection != text || nativeRanges != ranges else { return }
         savedImageRanges = nil
+        clearedSelection = nil
+        nativePreview = nil
         selection = text
         nativeRanges = ranges
         saveDraft()
     }
 
-    func clearSelection() {
+    private func clearSelection() {
         savedImageRanges = nil
         selection = ""
         nativeRanges = []
+        nativePreview = nil
         if mode == .verify { fragments.removeAll() }
         saveDraft()
     }
 
     func clearAllFragments() {
-        guard case .idle = phase, mode == .verify, !fragments.isEmpty else { return }
+        guard case .idle = phase, hasSelection else { return }
         clearNotice()
-        clearedFragments = fragments
+        clearedSelection = currentDraft
         clearSelection()
     }
 
     func undoClearFragments() {
-        guard case .idle = phase, mode == .verify, canUndoClearFragments else { return }
+        guard case .idle = phase, let clearedSelection, clearedSelection.mode == mode, let result else { return }
         clearNotice()
-        fragments = clearedFragments
-        clearedFragments = []
+        if mode == .verify { fragments = clearedSelection.fragments }
+        restoreNativeText(clearedSelection, transcript: result.analysis.transcript)
+        self.clearedSelection = nil
+        restoreImageRangesIfPossible()
         saveDraft()
+    }
+
+    private var currentDraft: SavedSelection {
+        SavedSelection(fragments: fragments, nativeText: selection, nativeRanges: savedImageRanges ?? nativeRanges,
+                       mode: mode, preservesImageText: savedImageRanges == nil ? nil : true, nativePreview: nativePreview)
     }
 
     private func saveDraft() {
         guard let history, let id = activeHistoryID else { return }
-        let saved = fragments.map { SavedFragment(id: $0.id, span: $0.span, text: $0.text) }
-        let draft = SavedSelection(fragments: saved, nativeText: selection, nativeRanges: savedImageRanges ?? nativeRanges,
-                                   mode: mode, preservesImageText: savedImageRanges == nil ? nil : true)
-        history.save(draft, for: id)
+        history.save(currentDraft, for: id)
     }
 
     func commitFragment(_ span: FragmentSpan, additive: Bool) {
@@ -343,21 +330,44 @@ final class PanelModel {
             }
         }
         if next < span.range.upperBound { ranges.append(next..<span.range.upperBound) }
-        let additions = ranges.compactMap { map.span(in: $0) }.compactMap { SelectedFragment($0, in: result.pixels) }
+        let additions = ranges.compactMap { map.span(in: $0) }.map(SelectedFragment.init)
         guard !additions.isEmpty else { return }
         clearNotice()
-        clearedFragments = []
+        clearedSelection = nil
         savedImageRanges = nil
         selection = ""
         nativeRanges = []
+        nativePreview = nil
         if additive { fragments.append(contentsOf: additions) } else { fragments = additions }
         saveDraft()
     }
 
-    func editFragment(_ id: UUID, text: String) {
-        guard let index = fragments.firstIndex(where: { $0.id == id }) else { return }
-        fragments[index].text = text
+    func editCopyPreview(_ text: String, replacing range: NSRange? = nil) {
+        guard case .idle = phase, hasSelection, !selectionText.utf8.elementsEqual(text.utf8) else { return }
+        clearNotice()
+        if mode == .verify && !fragments.isEmpty {
+            fragments.replacePreview(with: text, replacing: range)
+        } else {
+            nativePreview = selection.utf8.elementsEqual(text.utf8) ? nil : text
+        }
         saveDraft()
+    }
+
+    // The editor's undo manager needs the contributions as well as the joined string.
+    var previewParts: [String] {
+        mode == .verify && !fragments.isEmpty ? fragments.map(\.text) : [selectionText]
+    }
+
+    func restorePreviewParts(_ parts: [String]) {
+        guard case .idle = phase, hasSelection else { return }
+        if mode == .verify && !fragments.isEmpty {
+            guard parts.count == fragments.count else { return }
+            for index in fragments.indices { fragments[index].text = parts[index] }
+            clearNotice()
+            saveDraft()
+        } else if let text = parts.first {
+            editCopyPreview(text)
+        }
     }
 
     func removeFragment(_ id: UUID) {
@@ -470,15 +480,10 @@ final class PanelModel {
                 geometryTask?.cancel()
                 geometryTask = nil
                 let draft = id.flatMap { history?.draft(for: $0) } ?? SavedSelection()
-                clearedFragments = []
+                clearedSelection = nil
                 mode = draft.mode
-                selection = draft.nativeText
-                nativeRanges = draft.trustedRanges(in: analysis.transcript)
-                fragments = draft.fragments.compactMap {
-                    SelectedFragment($0.span, in: pixels, id: $0.id, text: $0.text)
-                }
-                let savedImageText = draft.preservesImageText == true || mode == .verify
-                savedImageRanges = savedImageText && fragments.isEmpty && !selection.isEmpty ? draft.nativeRanges : nil
+                fragments = draft.fragments
+                restoreNativeText(draft, transcript: analysis.transcript)
                 activeHistoryID = id
                 if let id { history?.activate(id) }
                 result = Result(image: image, pixels: pixels, analysis: analysis,
@@ -496,6 +501,14 @@ final class PanelModel {
                     ?? "Couldn’t read the text. Try copying and pasting the screenshot again."
             }
         }
+    }
+
+    private func restoreNativeText(_ draft: SavedSelection, transcript: String) {
+        selection = draft.nativeText
+        nativeRanges = draft.trustedRanges(in: transcript)
+        nativePreview = selection.isEmpty ? nil : draft.nativePreview
+        let savedImageText = draft.preservesImageText == true || mode == .verify
+        savedImageRanges = savedImageText && fragments.isEmpty && !selection.isEmpty ? draft.nativeRanges : nil
     }
 
     // Copy All and the transcript are usable while character coordinates are still being computed.
@@ -517,10 +530,9 @@ final class PanelModel {
         guard mode == .verify, let savedImageRanges, !savedImageRanges.isEmpty,
               nativeRanges.count == savedImageRanges.count, let result, let map = result.fragmentMap,
               let spans = map.restoredSpans(for: nativeRanges, in: result.analysis.transcript) else { return false }
-        let restored = spans.compactMap { SelectedFragment($0, in: result.pixels) }
-        // Keep the entire original selection copyable if part of the geometry is missing.
-        guard restored.count == spans.count else { return false }
-        fragments = restored
+        fragments = spans.map(SelectedFragment.init)
+        if let nativePreview { fragments.replacePreview(with: nativePreview) }
+        nativePreview = nil
         selection = ""
         nativeRanges = []
         self.savedImageRanges = nil
@@ -536,6 +548,15 @@ final class PanelModel {
     func copy(all: Bool) {
         guard case .idle = phase, let result else { return }
         let string = all ? result.analysis.transcript : selectionText
+        writeToPasteboard(string, confirmation: all ? "Copied all text." : "Copied selection.")
+    }
+
+    func copyPreviewText(_ string: String) {
+        guard case .idle = phase, hasSelection else { return }
+        writeToPasteboard(string, confirmation: "Copied selection.")
+    }
+
+    private func writeToPasteboard(_ string: String, confirmation message: String) {
         guard !string.isEmpty else { return }
         clearNotice()
         pasteboard.clearContents()
@@ -544,11 +565,67 @@ final class PanelModel {
             return
         }
         lastClipboardVersion = pasteboard.changeCount
-        notice = all ? "Copied all text." : "Copied selection."
+        notice = message
         confirmation = Task(name: "Clear copy confirmation") { [weak self] in
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else { return }
             self?.notice = nil
         }
+    }
+}
+
+private extension Array where Element == SelectedFragment {
+    /// Project the old fragment boundaries through a single edit in AppKit's UTF-16 coordinates.
+    mutating func replacePreview(with text: String, replacing editedRange: NSRange? = nil) {
+        guard count > 1 else {
+            if !isEmpty { self[0].text = text }
+            return
+        }
+        let old = lazy.map(\.text).joined() as NSString
+        let new = text as NSString
+        let range = editedRange.flatMap { Self.accepts($0, from: old, to: new) ? $0 : nil }
+            ?? Self.changedRange(from: old, to: new)
+        let replacementLength = new.length - (old.length - range.length)
+        var oldEnd = 0
+        var start = 0
+        for index in indices {
+            oldEnd += self[index].text.utf16.count
+            var end: Int
+            if index == endIndex - 1 {
+                end = new.length
+            } else if oldEnd <= range.location {
+                end = oldEnd
+            } else if oldEnd >= NSMaxRange(range) {
+                end = oldEnd + replacementLength - range.length
+            } else {
+                end = range.location + Swift.min(oldEnd - range.location, replacementLength)
+            }
+            // Cutting through a surrogate pair would silently substitute U+FFFD.
+            if end > 0 && end < new.length && (0xDC00...0xDFFF).contains(new.character(at: end)) { end -= 1 }
+            self[index].text = new.substring(with: NSRange(location: start, length: end - start))
+            start = end
+        }
+    }
+
+    // IME and multiple-selection operations can report more than one edit before didChangeText.
+    private static func accepts(_ range: NSRange, from old: NSString, to new: NSString) -> Bool {
+        guard range.location >= 0, range.location <= old.length,
+              range.length >= 0, range.length <= old.length - range.location,
+              old.length - range.length <= new.length else { return false }
+        let suffixLength = old.length - NSMaxRange(range)
+        return (0..<range.location).allSatisfy { old.character(at: $0) == new.character(at: $0) }
+            && (0..<suffixLength).allSatisfy { old.character(at: old.length - $0 - 1) == new.character(at: new.length - $0 - 1) }
+    }
+
+    // Imported native drafts and whole-value replacements have no AppKit edit location.
+    private static func changedRange(from old: NSString, to new: NSString) -> NSRange {
+        let limit = Swift.min(old.length, new.length)
+        var prefix = 0
+        while prefix < limit && old.character(at: prefix) == new.character(at: prefix) { prefix += 1 }
+        var suffix = 0
+        while suffix < limit - prefix && old.character(at: old.length - 1 - suffix) == new.character(at: new.length - 1 - suffix) {
+            suffix += 1
+        }
+        return NSRange(location: prefix, length: old.length - prefix - suffix)
     }
 }

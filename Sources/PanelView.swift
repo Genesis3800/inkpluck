@@ -2,11 +2,6 @@ import Accessibility
 import AppKit
 import SwiftUI
 
-enum PanelInput: Hashable {
-    case historySearch
-    case fragment(UUID)
-}
-
 struct PanelView: View {
     let model: PanelModel
     var openSettings: (SettingsPane) -> Void = { _ in }
@@ -14,40 +9,39 @@ struct PanelView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var panelOpen = false
     @State private var screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1024, height: 768)
-    @State private var historyStripHeight: CGFloat = 150
-    @FocusState private var editing: PanelInput?
+    @FocusState private var searching: Bool
+    @State private var previewFocused = false
 
     var body: some View {
-        let available = screenSize.width - 16
-        let useStrip = model.hasHistory && available < 550
-        let sidebarWidth = min(140, max(104, available - 455))
-        let reviewWidth = min(454, available - (model.hasHistory && !useStrip ? sidebarWidth + 1 : 0))
+        let width = min(model.hasHistory ? 800 : 620, screenSize.width - 16)
+        let height = min(532, screenSize.height - 24)
+        let useStrip = model.hasHistory && width < 580
         let layout = useStrip ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         layout {
             if model.hasHistory {
-                HistorySidebar(model: model, horizontal: useStrip, editing: $editing, manageHistory: { showSettings(.storage) })
-                    .frame(width: useStrip ? reviewWidth : sidebarWidth)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                        if useStrip { historyStripHeight = height }
-                    }
+                HistorySidebar(model: model, horizontal: useStrip, searching: $searching,
+                               manageHistory: { showSettings(.storage) })
+                    .frame(width: useStrip ? nil : 166)
                 Divider()
             }
-            ReviewPane(model: model, width: reviewWidth, screenHeight: screenSize.height - (useStrip ? historyStripHeight : 0),
-                       editing: $editing, openSettings: { showSettings(.general) },
-                       openFullView: {
-                           openFullView()
-                           dismiss()
-                       })
-                .frame(width: reviewWidth)
+            VStack(spacing: 0) {
+                PanelToolbar(model: model, textInputFocused: searching || previewFocused,
+                             openSettings: { showSettings(.general) }, openFullView: {
+                                 openFullView()
+                                 dismiss()
+                             })
+                Divider()
+                PanelContent(model: model)
+                Divider()
+                CopyFooter(model: model, previewFocused: $previewFocused)
+            }
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .onPasteCommand(of: editing == nil ? ImageImport.acceptedTypes : [], perform: model.paste)
+        .frame(width: width, height: height, alignment: .topLeading)
+        .onPasteCommand(of: searching || previewFocused ? [] : ImageImport.acceptedTypes, perform: model.paste)
         .background {
             PanelVisibility(changed: setOpen, openSettings: { showSettings(.general) })
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
-        .onChange(of: model.mode) { _, _ in if case .fragment = editing { editing = nil } }
-        .onChange(of: model.activeHistoryID) { _, _ in if case .fragment = editing { editing = nil } }
         .onDisappear { setOpen(false) }
     }
 
@@ -66,95 +60,58 @@ struct PanelView: View {
             }
             model.opened()
         } else {
-            editing = nil
+            searching = false
             model.dismissed()
         }
     }
 }
 
-private struct ReviewPane: View {
+private struct PanelToolbar: View {
     let model: PanelModel
-    let width: CGFloat
-    let screenHeight: CGFloat
-    let editing: FocusState<PanelInput?>.Binding
+    let textInputFocused: Bool
     let openSettings: () -> Void
     let openFullView: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 9) {
-                Image(nsImage: NSApplication.shared.applicationIconImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 38, height: 38)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Inkpluck").font(.headline)
-                    Text(model.result == nil ? "Clipboard image" : "Displayed image")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if model.hasTextOnlySelection {
-                    Button("Clear selection", action: model.clearSelection)
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                }
-                PasteButton(supportedContentTypes: ImageImport.acceptedTypes, payloadAction: model.paste)
-                    .labelStyle(.titleAndIcon)
-                    .controlSize(.small)
-                    .keyboardShortcut(editing.wrappedValue == nil ? KeyboardShortcut("v", modifiers: .command) : nil)
-                    .help("Paste the current clipboard image (⌘V)")
-                Menu {
-                    if model.canCopyAll {
-                        Button(model.mode == .transcript ? "Show Image" : "Show Transcript") {
-                            model.changeMode(model.mode == .transcript ? .verify : .transcript)
-                        }
-                        Divider()
+        HStack(spacing: 8) {
+            Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable().interpolation(.high)
+                .frame(width: 26, height: 26)
+                .accessibilityHidden(true)
+            Text("Inkpluck").font(.headline)
+            Spacer(minLength: 4)
+            PasteButton(supportedContentTypes: ImageImport.acceptedTypes, payloadAction: model.paste)
+                .labelStyle(.titleAndIcon)
+                .keyboardShortcut(textInputFocused ? nil : KeyboardShortcut("v", modifiers: .command))
+                .help("Paste the current clipboard image (⌘V)")
+            Button(action: openFullView) {
+                Label("Open Full View", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+            .disabled(model.result == nil)
+            .help("Open this image in a resizable Inkpluck window")
+            Menu {
+                if model.canCopyAll {
+                    Button(model.mode == .transcript ? "Show Image" : "Show Transcript") {
+                        model.changeMode(model.mode == .transcript ? .verify : .transcript)
                     }
-                    Button("Settings…", action: openSettings)
-                        .keyboardShortcut(",", modifiers: .command)
-                    Button("Quit Inkpluck") { NSApp.terminate(nil) }
-                        .keyboardShortcut("q")
-                } label: {
-                    Image(systemName: "ellipsis.circle")
+                    Divider()
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel("More options")
-                .help("More options")
+                Button("Settings…", action: openSettings)
+                    .keyboardShortcut(",", modifiers: .command)
+                Button("Quit Inkpluck") { NSApp.terminate(nil) }
+                    .keyboardShortcut("q")
+            } label: {
+                Image(systemName: "ellipsis.circle")
             }
-            .padding(.horizontal, 16).padding(.vertical, 11)
-
-            PanelContent(model: model, mode: model.mode, width: width - 32,
-                         screenHeight: screenHeight, editing: editing, openFullView: openFullView)
-            Divider()
-            CopyFooter(model: model, editing: editing)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("More options")
+            .help("More options")
         }
-    }
-}
-
-struct CopyFooter: View {
-    let model: PanelModel
-    let editing: FocusState<PanelInput?>.Binding
-
-    var body: some View {
-        HStack(spacing: 10) {
-            if model.hasSelection {
-                CopyPreview(text: model.selectionText)
-            }
-            Spacer(minLength: 0)
-            Button("Copy All") { model.copy(all: true) }
-                .disabled(!model.canCopyAll)
-                .help("Copy the entire original transcript")
-            Button { model.copy(all: false) } label: {
-                Label("Copy Selection", systemImage: "doc.on.doc")
-            }
-            .buttonStyle(.borderedProminent)
-            .keyboardShortcut(editing.wrappedValue == nil ? KeyboardShortcut("c", modifiers: .command) : nil)
-            .disabled(!model.canCopySelection)
-        }
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .controlSize(.small)
+        .padding(.horizontal, 14)
+        .frame(height: 46)
     }
 }
 
@@ -234,162 +191,120 @@ private struct PanelVisibility: NSViewRepresentable {
 
 struct PanelContent: View {
     let model: PanelModel
-    let mode: ResultViewMode
-    let width: CGFloat
-    let screenHeight: CGFloat
-    let editing: FocusState<PanelInput?>.Binding
-    var openFullView: (() -> Void)?
     var zoom: CanvasZoom?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        Group {
             switch model.phase {
             case .reading:
-                ProgressView("Reading image…").frame(maxWidth: .infinity, minHeight: 92)
+                ProgressView("Reading image…")
             case .recognizing(let image):
                 SelectionCanvas(image: image, zoom: zoom)
-                    .modifier(ImageSurface(height: zoom == nil ? sourceHeight(for: image) : nil))
-                ProgressView("Recognizing text…").controlSize(.small)
+                    .overlay(alignment: .bottom) {
+                        ProgressView("Recognizing text…").controlSize(.small)
+                            .padding(8).background(.regularMaterial, in: Capsule()).padding(8)
+                    }
             case .idle:
                 if let result = model.result {
-                    if mode == .transcript && model.canCopyAll {
+                    if model.mode == .transcript && model.canCopyAll {
                         ReadableTranscript(text: result.analysis.transcript, restoredRanges: model.nativeRanges,
                                            copySelection: { model.copy(all: false) }) { text, ranges in
-                            model.selectNative(text, ranges: ranges, image: result.image, mode: mode)
+                            model.selectNative(text, ranges: ranges, image: result.image, mode: .transcript)
                         }
-                            .id(ObjectIdentifier(result.image))
-                            .frame(height: zoom == nil ? min(220, screenHeight * 0.35) : nil)
-                            .frame(maxHeight: zoom == nil ? nil : .infinity)
-                        if let openFullView { FullViewButton(action: openFullView) }
+                        .id(ObjectIdentifier(result.image))
                     } else {
-                        let height = sourceHeight(for: result.image)
                         SelectionCanvas(image: result.image, fragmentMap: result.fragmentMap,
-                                        fragmentSpans: model.fragments.map(\.span),
+                                        fragments: model.fragments,
                                         commitFragment: { model.commitFragment($0, additive: $1) },
+                                        removeFragment: model.removeFragment,
                                         copyFragments: { model.copy(all: false) },
                                         unmappedAddition: model.reportUnmappedAddition, zoom: zoom)
-                            .modifier(ImageSurface(height: zoom == nil ? height : nil))
-                        ViewThatFits(in: .horizontal) {
-                            HStack {
-                                ImageSelectionHint(model: model, result: result)
-                                Spacer(minLength: 8)
-                                if let openFullView { FullViewButton(action: openFullView) }
-                            }
-                            VStack(alignment: .leading, spacing: 4) {
-                                ImageSelectionHint(model: model, result: result)
-                                if let openFullView { FullViewButton(action: openFullView) }
-                            }
-                        }
-                        if !model.fragments.isEmpty || model.canUndoClearFragments {
-                            Divider()
-                            let sourceScale = zoom.map { CGFloat($0.percent) / 100 }
-                                ?? min(width / CGFloat(result.pixels.width), height / CGFloat(result.pixels.height))
-                            FragmentReview(model: model, sourceScale: sourceScale,
-                                           maxHeight: zoom == nil ? max(105, min(250, screenHeight - height - 227))
-                                               : min(210, max(100, screenHeight * 0.36)), editing: editing)
-                        }
                     }
                 } else {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 7) {
                         Image(systemName: "photo.on.rectangle").font(.title).foregroundStyle(.secondary)
                         Text("Paste a screenshot").font(.headline)
                         Text("Press ⌃⇧⌘4 and drag to copy part of your screen.\nThen choose Paste or press ⌘V here.")
                             .multilineTextAlignment(.center)
+                            .foregroundStyle(.secondary)
                             .accessibilityLabel("Press Control Shift Command 4 and drag to copy part of your screen. Then choose Paste or press Command V here.")
                     }
-                    .padding(.vertical, 18)
-                    .frame(maxWidth: .infinity)
-                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 9))
                 }
             }
-            if let notice = model.notice {
-                Text(verbatim: notice)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.quaternary.opacity(0.4))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(.separator).allowsHitTesting(false) }
+        .padding(10)
+    }
+}
+
+struct CopyFooter: View {
+    let model: PanelModel
+    @Binding var previewFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Copy Preview").font(.headline)
+                Spacer()
+                if model.canUndoClearFragments && !model.hasSelection {
+                    Button("Undo", action: model.undoClearFragments)
+                        .accessibilityIdentifier("undoClearFragments")
+                        .help("Restore the cleared selections and your edited preview (⌘Z)")
+                } else {
+                    Button("Clear All", action: model.clearAllFragments)
+                        .disabled(!model.hasSelection)
+                        .accessibilityIdentifier("clearAllFragments")
+                        .help("Clear the selections on this image")
+                }
+            }
+            .buttonStyle(.borderless)
+            CopyPreviewField(model: model, focused: $previewFocused)
+            HStack(spacing: 8) {
+                SelectionStatus(model: model)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Copy All") { model.copy(all: true) }
+                    .disabled(!model.canCopyAll)
+                    .help("Copy the entire original transcript")
+                Button { model.copy(all: false) } label: {
+                    Label("Copy Selection", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!model.canCopySelection)
             }
         }
-        .font(.callout)
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 16).padding(.bottom, 11)
+        .padding(.horizontal, 14).padding(.vertical, 9)
+    }
+}
+
+private struct SelectionStatus: View {
+    let model: PanelModel
+
+    var body: some View {
+        Group {
+            if let notice = model.notice {
+                Text(verbatim: notice).lineLimit(2).help(notice)
+            } else if let result = model.result, model.mode == .verify, case .idle = model.phase {
+                if result.preparingFragments {
+                    Text("Preparing selection…")
+                } else if !model.canCopyAll {
+                    Text("No text found")
+                } else if result.fragmentMap == nil || (model.fragments.isEmpty && model.hasSelection) {
+                    Button("Show Transcript") { model.changeMode(.transcript) }
+                        .buttonStyle(.link)
+                        .help("Open the transcript when text cannot be highlighted on the image")
+                } else {
+                    Text("⌘-drag to add")
+                        .accessibilityLabel("Drag to select letters. Command-drag to add to your selection.")
+                }
+            }
+        }
         .onChange(of: model.notice) { _, notice in
             if let notice { AccessibilityNotification.Announcement(notice).post() }
         }
-    }
-
-    private func sourceHeight(for image: NSImage) -> CGFloat {
-        // Keep room for the source, both verification cards and the copy controls on smaller screens.
-        let cap = min(288, max(100, screenHeight - 380))
-        return min(cap, max(105, width * image.size.height / max(1, image.size.width)))
-    }
-}
-
-private struct FullViewButton: View {
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Label("Open Full View", systemImage: "arrow.up.left.and.arrow.down.right")
-        }
-        .buttonStyle(.link)
-        .fixedSize()
-        .help("Open this image in a resizable Inkpluck window")
-    }
-}
-
-private struct ImageSelectionHint: View {
-    let model: PanelModel
-    let result: PanelModel.Result
-
-    var body: some View {
-        if result.preparingFragments {
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("Preparing character selection…")
-            }
-            .accessibilityElement(children: .combine)
-        } else if !model.canCopyAll {
-            Label("No text found. Try another image.", systemImage: "text.magnifyingglass")
-        } else if result.fragmentMap == nil || (model.fragments.isEmpty && !model.selection.isEmpty) {
-            HStack {
-                Text(model.selection.isEmpty ? "Precise selection unavailable." : "Saved text has no image highlight.")
-                Button("Show Transcript") { model.changeMode(.transcript) }.buttonStyle(.link)
-            }
-        } else if model.notice == nil {
-            Label("⌘-drag to select succesively", systemImage: "cursorarrow")
-                .accessibilityLabel("Drag to select letters. Command-drag to add to your selection.")
-        }
-    }
-}
-
-private struct ImageSurface: ViewModifier {
-    let height: CGFloat?
-
-    func body(content: Content) -> some View {
-        content
-            .frame(maxWidth: .infinity)
-            .frame(height: height)
-            .frame(maxHeight: height == nil ? .infinity : nil)
-            .background(.quaternary.opacity(0.4))
-            .clipShape(RoundedRectangle(cornerRadius: 7))
-            .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(.separator).allowsHitTesting(false) }
-    }
-}
-
-private struct CopyPreview: View {
-    let text: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("Copy preview").font(.caption).foregroundStyle(.secondary)
-            ScrollView([.horizontal, .vertical]) {
-                Text(verbatim: text.isEmpty ? "—" : text)
-                    .font(.system(.body, design: .monospaced).weight(.medium))
-                    .fixedSize()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .scrollIndicators(.hidden)
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(height: text.contains(where: \.isNewline) ? 36 : 19)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

@@ -21,9 +21,11 @@ final class FullViewPresenter: NSObject, NSWindowDelegate {
         let space = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1024, height: 768)
         let size = CGSize(width: min(1040, space.width - 32), height: min(760, space.height - 64))
         let window = InkpluckWindow(contentRect: CGRect(origin: .zero, size: size),
-                                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                     backing: .buffered, defer: false, screen: screen)
         window.title = "Inkpluck — Full View"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
         window.identifier = NSUserInterfaceItemIdentifier("InkpluckFullView")
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.isReleasedWhenClosed = false
@@ -48,15 +50,13 @@ final class FullViewPresenter: NSObject, NSWindowDelegate {
 struct FullImageView: View {
     let model: PanelModel
     @State private var zoom = CanvasZoom()
-    @FocusState private var editing: PanelInput?
+    @State private var previewFocused = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                if model.hasTextOnlySelection {
-                    Button("Clear selection", action: model.clearSelection).buttonStyle(.borderless)
-                }
-                Spacer()
+                Text("Inkpluck — Full View").font(.headline).lineLimit(1)
+                Spacer(minLength: 2)
                 if model.mode == .verify, model.result != nil {
                     ControlGroup {
                         Button(action: zoom.zoomOut) { Image(systemName: "minus") }
@@ -79,19 +79,15 @@ struct FullImageView: View {
                     }
                 }
             }
-            .padding(.horizontal, 16).padding(.vertical, 8)
+            .controlSize(.small)
+            .padding(.leading, 80).padding(.trailing, 14)
+            .frame(height: 40)
             Divider()
-            GeometryReader { area in
-                PanelContent(model: model, mode: model.mode, width: max(1, area.size.width - 32),
-                             screenHeight: area.size.height, editing: $editing, zoom: zoom)
-                    .padding(.top, 10)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            PanelContent(model: model, zoom: zoom)
             Divider()
-            CopyFooter(model: model, editing: $editing)
+            CopyFooter(model: model, previewFocused: $previewFocused)
         }
-        .onPasteCommand(of: editing == nil ? ImageImport.acceptedTypes : [], perform: model.paste)
-        .onChange(of: model.mode) { _, _ in editing = nil }
-        .onChange(of: model.activeHistoryID) { _, _ in editing = nil }
+        .ignoresSafeArea(.container, edges: .top)
+        .onPasteCommand(of: previewFocused ? [] : ImageImport.acceptedTypes, perform: model.paste)
     }
 }

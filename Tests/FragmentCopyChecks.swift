@@ -62,8 +62,21 @@ func copyShortcut(in window: NSWindow, clipboard: NSPasteboard, expected: String
                                      context: nil, characters: "c", charactersIgnoringModifiers: "c",
                                      isARepeat: false, keyCode: 8) else { throw CheckFailure("No copy key event.") }
     if !window.performKeyEquivalent(with: key) { window.sendEvent(key) }
-    try check(clipboard.changeCount != version && clipboard.string(forType: .string) == expected,
-              "\(label) ⌘C writes exactly \(expected) to the private clipboard")
+    let actual = clipboard.string(forType: .string)
+    guard clipboard.changeCount != version && actual == expected else {
+        throw CheckFailure("\(label) ⌘C expected \(expected.debugDescription), received \(String(describing: actual)).")
+    }
+    print("PASS \(label) ⌘C writes exactly \(expected) to the private clipboard")
+}
+
+@MainActor
+func previewUndo(in window: NSWindow, redo: Bool = false) throws {
+    let flags: NSEvent.ModifierFlags = redo ? [.command, .shift] : .command
+    guard let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                     context: nil, characters: redo ? "Z" : "z", charactersIgnoringModifiers: "z",
+                                     isARepeat: false, keyCode: 6) else { throw CheckFailure("No undo key event.") }
+    if !window.performKeyEquivalent(with: key) { window.sendEvent(key) }
 }
 
 @MainActor
@@ -82,6 +95,67 @@ func pressButton(_ id: String, in host: NSView) async throws {
     guard find(in: host)?.accessibilityPerformPress?() == true else {
         throw CheckFailure("Could not press \(id).")
     }
+}
+
+@MainActor
+func copyPreview(in host: NSView) -> NSTextView? {
+    descendant(of: host) { $0.accessibilityIdentifier() == "copyPreviewField" }
+}
+
+@MainActor
+func focusPreview(in host: NSView, showing expected: String) async throws -> NSTextView {
+    try await waitUntil("Copy Preview shows " + expected) {
+        host.layoutSubtreeIfNeeded()
+        return copyPreview(in: host)?.string == expected
+    }
+    guard let field = copyPreview(in: host), let window = host.window, field.isEditable,
+          window.makeFirstResponder(field), window.firstResponder === field else {
+        throw CheckFailure("Copy Preview could not take keyboard focus.")
+    }
+    return field
+}
+
+@MainActor
+func removeFromContextMenu(_ index: Int, in host: NSView, model: PanelModel, clickBadge: Bool) async throws {
+    try await waitUntil("numbered highlights") {
+        host.layoutSubtreeIfNeeded()
+        return descendant(of: host) { (view: FragmentSelectionView) in
+            view.highlights.count == model.fragments.count
+        } != nil
+    }
+    guard let canvas: FragmentSelectionView = descendant(of: host, matching: { !$0.highlights.isEmpty }),
+          let box = model.fragments[index].span.boxes.first, let window = canvas.window else {
+        throw CheckFailure("Missing source highlight.")
+    }
+    let scale = min(canvas.bounds.width / canvas.sourceSize.width, canvas.bounds.height / canvas.sourceSize.height)
+    let offset = CGPoint(x: canvas.bounds.midX - canvas.sourceSize.width * scale / 2,
+                         y: canvas.bounds.midY - canvas.sourceSize.height * scale / 2)
+    func menu(at location: CGPoint) throws -> NSMenu? {
+        guard let event = NSEvent.mouseEvent(with: .rightMouseDown, location: location,
+                                             modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                             clickCount: 1, pressure: 1) else { throw CheckFailure("Missing right-click.") }
+        return canvas.menu(for: event)
+    }
+    let center = CGPoint(x: offset.x + box.midX * scale, y: offset.y + box.midY * scale)
+    var location = canvas.convert(center, to: nil)
+    if clickBadge {
+        // The badge sits just left of the first outlined line, at a fixed size in window points.
+        let leading = CGPoint(x: offset.x + box.minX * scale, y: center.y)
+        let origin = canvas.convert(leading, to: nil)
+        location = CGPoint(x: origin.x - 8, y: origin.y)
+    }
+    let id = model.fragments[index].id
+    let count = model.fragments.count
+    let empty = canvas.convert(CGPoint(x: canvas.bounds.maxX - 1, y: canvas.bounds.maxY - 1), to: nil)
+    try check(try menu(at: empty)?.item(withTitle: "Remove Fragment") == nil,
+              "Right-clicking outside a highlight cannot remove a fragment")
+    guard let item = try menu(at: location)?.item(withTitle: "Remove Fragment"), let action = item.action,
+          NSApp.sendAction(action, to: item.target, from: item) else {
+        throw CheckFailure("The numbered highlight’s Remove Fragment menu action did not run.")
+    }
+    try check(model.fragments.count == count - 1 && !model.fragments.contains { $0.id == id },
+              "Remove Fragment removes only the right-clicked " + (clickBadge ? "numbered badge" : "source highlight"))
 }
 
 @main
@@ -152,19 +226,28 @@ struct FragmentCopyChecks {
         try check(model.fragments.map(\.span.text) == ["WAY", "KEY"], "Command-drag appends in gesture order")
         try copyShortcut(in: panel, clipboard: clipboard, expected: "WAYKEY", label: "Compact view")
 
-        let second = model.fragments[1]
+        let spans = model.fragments.map(\.span)
         fitPanel()
-        func secondField() -> NSTextField? { descendant(of: host) { $0.isEditable && $0.stringValue == "KEY" } }
-        try await waitUntil("editable KEY field") { secondField() != nil }
-        guard let field = secondField(), panel.makeFirstResponder(field), let editor = panel.firstResponder as? NSTextView else {
-            throw CheckFailure("Fragment field could not take focus.")
-        }
-        editor.insertText("Key", replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+        let popupSize = host.fittingSize
+        let editor = try await focusPreview(in: host, showing: "WAYKEY")
+        guard let viewport = editor.enclosingScrollView else { throw CheckFailure("Copy Preview needs a scroll viewport.") }
+        let previewFrame = viewport.convert(viewport.bounds, to: host)
+        editor.insertText("Key", replacementRange: NSRange(location: 3, length: 3))
         try await waitUntil("edited preview") { model.selectionText == "WAYKey" }
-        try check(model.fragments[1].crop === second.crop && model.fragments[1].span == second.span,
-                  "Editing a fragment keeps its original source crop and range")
-        model.copy(all: false)
-        try check(clipboard.string(forType: .string) == "WAYKey", "Edited text is copied in selection order")
+        try check(model.fragments.map(\.span) == spans, "Editing Copy Preview keeps both source ranges")
+        try copyShortcut(in: panel, clipboard: clipboard, expected: "WAYKey", label: "Focused Copy Preview caret")
+        editor.setSelectedRange(NSRange(location: 2, length: 3))
+        try copyShortcut(in: panel, clipboard: clipboard, expected: "YKe", label: "Selected substring in Copy Preview")
+        editor.setSelectedRange(NSRange(location: 3, length: 0))
+        editor.insertText(" · ", replacementRange: NSRange(location: 3, length: 0))
+        try await waitUntil("separator across fragments") { model.selectionText == "WAY · Key" }
+        try copyShortcut(in: panel, clipboard: clipboard, expected: "WAY · Key", label: "Edited separator")
+        model.editCopyPreview(String(repeating: "Many lines of editable text\n", count: 30))
+        try await waitUntil("long preview") { editor.string.hasPrefix("Many lines") }
+        fitPanel()
+        try check(host.fittingSize == popupSize && viewport.convert(viewport.bounds, to: host) == previewFrame,
+                  "Long multiline text keeps the popup and preview frame fixed")
+        model.editCopyPreview("WAY · Key")
         model.copy(all: true)
         try check(clipboard.string(forType: .string) == result.analysis.transcript,
                   "Copy All keeps the complete original transcript")
@@ -187,16 +270,17 @@ struct FragmentCopyChecks {
         guard let keypad = map.word(at: CGPoint(x: 110, y: 69)) else { throw CheckFailure("No KEYPAD word.") }
         model.commitFragment(keypad, additive: true)
         try check(model.selectionText == "WAYKeyPAD", "An overlapping drag keeps edits and adds only new characters")
-        model.removeFragment(editedKeyID)
+        try await removeFromContextMenu(1, in: host, model: model, clickBadge: true)
+        try check(!model.fragments.contains { $0.id == editedKeyID }, "The correct selection was removed")
         try check(model.selectionText == "WAYPAD", "Removing a fragment preserves the remaining order")
-        for fragment in model.fragments { model.editFragment(fragment.id, text: "") }
+        model.editCopyPreview("")
         let clipboardVersion = clipboard.changeCount
         model.copy(all: false)
         try check(model.hasSelection && !model.canCopySelection && clipboard.changeCount == clipboardVersion,
-                  "Empty fragment edits remain clearable and leave the clipboard untouched")
+                  "An empty edited preview remains clearable and leaves the clipboard untouched")
         model.copy(all: true)
         try check(clipboard.string(forType: .string) == result.analysis.transcript,
-                  "Copy All preserves the original transcript when every edited fragment is empty")
+                  "Copy All preserves the original transcript when the edited preview is empty")
         fitPanel()
         try await drag(in: restoredSurface, image: result.image, from: CGPoint(x: 197, y: 69), to: CGPoint(x: 82, y: 69))
         try await waitUntil("replacement drag") { model.fragments.map(\.text) == ["KEY"] }
@@ -206,6 +290,48 @@ struct FragmentCopyChecks {
         model.undoClearFragments()
         try check(!model.canUndoClearFragments && model.selectionText == "KEYPAD",
                   "A new selection supersedes Undo for the previous Clear All")
+        model.commitFragment(spans[0], additive: false)
+        model.commitFragment(spans[1], additive: true)
+        let repeatEditor = try await focusPreview(in: host, showing: "WAYKEY")
+        repeatEditor.insertText("AA", replacementRange: NSRange(location: 0, length: 3))
+        repeatEditor.insertText("AA", replacementRange: NSRange(location: 2, length: 3))
+        try check(model.fragments.map(\.text) == ["AA", "AA"], "Each preview edit stays attached to its original highlight")
+        repeatEditor.breakUndoCoalescing()
+        try await Task.sleep(for: .milliseconds(50))
+        repeatEditor.insertText("", replacementRange: NSRange(location: 0, length: 2))
+        try check(model.fragments.map(\.text) == ["", "AA"], "Deleting repeated characters changes the fragment under the edit")
+        try await Task.sleep(for: .milliseconds(50))
+        let undoClipboard = clipboard.changeCount
+        try previewUndo(in: panel)
+        try check(model.fragments.map(\.text) == ["AA", "AA"] && clipboard.changeCount == undoClipboard,
+                  "Preview ⌘Z restores each identical fragment to its source without changing the clipboard")
+        repeatEditor.setSelectedRange(NSRange(location: repeatEditor.string.utf16.count, length: 0))
+        try copyShortcut(in: panel, clipboard: clipboard, expected: "AAAA", label: "Compact preview caret after native Undo")
+        let redoClipboard = clipboard.changeCount
+        try previewUndo(in: panel, redo: true)
+        try check(model.fragments.map(\.text) == ["", "AA"] && clipboard.changeCount == redoClipboard,
+                  "Preview ⇧⌘Z preserves repeated-fragment ownership and the clipboard")
+        repeatEditor.setSelectedRange(NSRange(location: repeatEditor.string.utf16.count, length: 0))
+        try copyShortcut(in: panel, clipboard: clipboard, expected: "AA", label: "Compact preview caret after native Redo")
+        try await removeFromContextMenu(0, in: host, model: model, clickBadge: true)
+        try check(model.selectionText == "AA" && model.fragments.first?.span == spans[1],
+                  "Removing the emptied highlight retains the later fragment with identical text")
+        let oldEditor = try await focusPreview(in: host, showing: "AA")
+        oldEditor.setSelectedRange(NSRange(location: 0, length: 1))
+        model.commitFragment(spans[0], additive: false)
+        let beforeStaleCopy = clipboard.changeCount
+        oldEditor.copy(nil)
+        try check(clipboard.changeCount == beforeStaleCopy || clipboard.string(forType: .string) == "WAY",
+                  "A stale preview cannot copy a substring from the previous highlight")
+        _ = try await focusPreview(in: host, showing: "WAY")
+        model.commitFragment(spans[1], additive: false)
+        oldEditor.insertText("stale", replacementRange: NSRange(location: 0, length: 1))
+        try check(model.selectionText == "KEY", "A stale editor cannot overwrite a replacement selection")
+        let sharedEditor = try await focusPreview(in: host, showing: "KEY")
+        model.editCopyPreview("an edit from the other view")
+        sharedEditor.insertText("old", replacementRange: NSRange(location: 0, length: 1))
+        try check(model.selectionText == "an edit from the other view",
+                  "A stale editor cannot overwrite a newer edit to the same fragments")
         try await FullViewChecks.transcript(model: model, clipboard: clipboard, panel: panel, host: host)
     }
 }
