@@ -82,6 +82,12 @@ enum HistoryChecks {
             model.editFragment(model.fragments[1].id, text: "Key")
             let originalIDs = model.fragments.map(\.id)
             let originalCrops = model.fragments.map(\.cropRect)
+            model.clearAllFragments()
+            try expect(try store.selection(for: first).fragments.isEmpty, "Clear All persists the empty selection")
+            model.undoClearFragments()
+            let restored = try store.selection(for: first).fragments
+            try expect(restored.map(\.id) == originalIDs && restored.map(\.text) == ["WAY", "Key"] &&
+                       restored.map(\.span) == [way, key], "Undo saves the edited fragments and original ranges in order")
 
             try copyImage(variant(pixels, number: 1))
             try await wait("background capture while editing") { model.historyEntries.count == 2 }
@@ -256,8 +262,12 @@ extension HistoryChecks {
         try await Task.sleep(for: .milliseconds(450))
         try expect(!model.automaticCollection && model.historyEntries.map(\.id) == keep,
                    "Paused collection ignores copied images even with the panel open")
+        model.clearAllFragments()
+        try expect(model.canUndoClearFragments, "The current image can undo a clear even after history eviction")
         model.paste([NSItemProvider(item: original as NSData, typeIdentifier: UTType.png.identifier)])
         try await wait("manual paste while paused") { model.canCopyAll && model.activeHistoryID == model.historyEntries.first?.id && model.activeHistoryID != keep.first }
+        model.undoClearFragments()
+        try expect(!model.canUndoClearFragments && model.fragments.isEmpty, "Opening another history entry expires the previous image’s Undo")
         try expect(!model.automaticCollection && model.historyEntries.count == 2, "Manual Paste Image still works while collection is paused")
         let pausedIDs = model.historyEntries.map(\.id)
         await model.finishHistory()

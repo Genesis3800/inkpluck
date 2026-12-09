@@ -53,7 +53,7 @@ struct FullImageView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                if model.hasSelection {
+                if model.hasTextOnlySelection {
                     Button("Clear selection", action: model.clearSelection).buttonStyle(.borderless)
                 }
                 Spacer()

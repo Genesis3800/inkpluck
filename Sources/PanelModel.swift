@@ -84,6 +84,7 @@ final class PanelModel {
     private(set) var result: Result?
     private(set) var notice: String?
     private(set) var fragments: [SelectedFragment] = []
+    private var clearedFragments: [SelectedFragment] = []
     var selection = ""
     private(set) var nativeRanges: [NSRange] = []
     private(set) var mode: ResultViewMode = .verify
@@ -191,6 +192,7 @@ final class PanelModel {
                         activeHistoryID = nil
                         result = nil
                         mode = .verify
+                        clearedFragments = []
                         clearSelection()
                         clearNotice()
                     }
@@ -256,6 +258,12 @@ final class PanelModel {
         (mode == .verify && !fragments.isEmpty) || !selection.isEmpty
     }
 
+    var hasTextOnlySelection: Bool {
+        !selection.isEmpty && (mode == .transcript || fragments.isEmpty)
+    }
+
+    var canUndoClearFragments: Bool { !clearedFragments.isEmpty }
+
     var canCopySelection: Bool {
         guard case .idle = phase, result != nil else { return false }
         if mode == .verify && !fragments.isEmpty {
@@ -282,6 +290,21 @@ final class PanelModel {
         selection = ""
         nativeRanges = []
         if mode == .verify { fragments.removeAll() }
+        saveDraft()
+    }
+
+    func clearAllFragments() {
+        guard case .idle = phase, mode == .verify, !fragments.isEmpty else { return }
+        clearNotice()
+        clearedFragments = fragments
+        clearSelection()
+    }
+
+    func undoClearFragments() {
+        guard case .idle = phase, mode == .verify, canUndoClearFragments else { return }
+        clearNotice()
+        fragments = clearedFragments
+        clearedFragments = []
         saveDraft()
     }
 
@@ -314,6 +337,7 @@ final class PanelModel {
         let additions = ranges.compactMap { map.span(in: $0) }.compactMap { SelectedFragment($0, in: result.pixels) }
         guard !additions.isEmpty else { return }
         clearNotice()
+        clearedFragments = []
         savedImageRanges = nil
         selection = ""
         nativeRanges = []
@@ -433,6 +457,7 @@ final class PanelModel {
                 geometryTask?.cancel()
                 geometryTask = nil
                 let draft = id.flatMap { history?.draft(for: $0) } ?? SavedSelection()
+                clearedFragments = []
                 mode = draft.mode
                 selection = draft.nativeText
                 nativeRanges = draft.trustedRanges(in: analysis.transcript)

@@ -85,7 +85,7 @@ private struct ReviewPane: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if model.hasSelection {
+                if model.hasTextOnlySelection {
                     Button("Clear selection", action: model.clearSelection)
                         .buttonStyle(.borderless)
                         .font(.caption)
@@ -271,7 +271,7 @@ struct PanelContent: View {
                                 if let openFullView { FullViewButton(action: openFullView) }
                             }
                         }
-                        if !model.fragments.isEmpty {
+                        if !model.fragments.isEmpty || model.canUndoClearFragments {
                             Divider()
                             let sourceScale = zoom.map { CGFloat($0.percent) / 100 }
                                 ?? min(width / CGFloat(result.pixels.width), height / CGFloat(result.pixels.height))

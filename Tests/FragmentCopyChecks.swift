@@ -66,6 +66,24 @@ func copyShortcut(in window: NSWindow, clipboard: NSPasteboard, expected: String
               "\(label) ⌘C writes exactly \(expected) to the private clipboard")
 }
 
+@MainActor
+func pressButton(_ id: String, in host: NSView) async throws {
+    func find(in element: AnyObject) -> AnyObject? {
+        if element.accessibilityRole?() == .button, element.accessibilityIdentifier?() == id { return element }
+        for child in element.accessibilityChildren?() ?? [] {
+            if let match = find(in: child as AnyObject) { return match }
+        }
+        return nil
+    }
+    try await waitUntil(id) {
+        host.layoutSubtreeIfNeeded()
+        return find(in: host) != nil
+    }
+    guard find(in: host)?.accessibilityPerformPress?() == true else {
+        throw CheckFailure("Could not press \(id).")
+    }
+}
+
 @main
 struct FragmentCopyChecks {
     @MainActor static func main() {
@@ -96,7 +114,7 @@ struct FragmentCopyChecks {
         let model = PanelModel(pasteboard: clipboard)
         let panel = NSPanel(contentRect: NSRect(x: -16000, y: -16000, width: 428, height: 240),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        let host = NSHostingView(rootView: PanelView(model: model))
+        let host = NSHostingView(rootView: PanelView(model: model).environment(\.accessibilityEnabled, true))
         panel.contentView = host
         panel.isReleasedWhenClosed = false
         panel.orderBack(nil)
@@ -147,7 +165,7 @@ struct FragmentCopyChecks {
         model.copy(all: true)
         try check(clipboard.string(forType: .string) == result.analysis.transcript,
                   "Copy All keeps the complete original transcript")
-        try await FullViewChecks.run(model: model, clipboard: clipboard, result: result)
+        try await FullViewChecks.run(model: model, clipboard: clipboard, result: result, compactHost: host)
         let editedKeyID = model.fragments[1].id
         model.dismissed()
         model.opened()
@@ -179,8 +197,12 @@ struct FragmentCopyChecks {
         fitPanel()
         try await drag(in: restoredSurface, image: result.image, from: CGPoint(x: 197, y: 69), to: CGPoint(x: 82, y: 69))
         try await waitUntil("replacement drag") { model.fragments.map(\.text) == ["KEY"] }
-        model.clearSelection()
+        model.clearAllFragments()
         try check(!model.canCopySelection && model.canCopyAll, "Clearing selection still allows Copy All")
+        model.commitFragment(keypad, additive: false)
+        model.undoClearFragments()
+        try check(!model.canUndoClearFragments && model.selectionText == "KEYPAD",
+                  "A new selection supersedes Undo for the previous Clear All")
         try await FullViewChecks.transcript(model: model, clipboard: clipboard, panel: panel, host: host)
     }
 }

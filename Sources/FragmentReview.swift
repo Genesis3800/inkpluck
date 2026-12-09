@@ -9,31 +9,46 @@ struct FragmentReview: View {
 
     var body: some View {
         let fragments = model.fragments
-        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: min(2, fragments.count))
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Text("Selections").font(.headline).foregroundStyle(.primary)
+                Text("Selections (\(fragments.count))").font(.headline).foregroundStyle(.primary)
                 Spacer()
-                Label("Magnified source", systemImage: "plus.magnifyingglass").font(.caption)
-            }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 8) {
-                        ForEach(fragments.enumerated(), id: \.element.id) { index, fragment in
-                            FragmentCard(fragment: fragment, number: index + 1, sourceScale: sourceScale,
-                                         editing: editing, edit: { model.editFragment(fragment.id, text: $0) },
-                                         remove: { model.removeFragment(fragment.id) })
-                        }
+                if fragments.isEmpty {
+                    Button("Undo", action: model.undoClearFragments)
+                        .keyboardShortcut("z", modifiers: .command)
+                        .accessibilityIdentifier("undoClearFragments")
+                        .help("Restore the cleared selections and their edits")
+                } else {
+                    Button("Clear All") {
+                        editing.wrappedValue = nil
+                        model.clearAllFragments()
                     }
-                    .padding(2)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardsHeight = $0 }
-                }
-                .onChange(of: fragments.count) { before, after in
-                    if after > max(before, 2), let id = fragments.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+                    .accessibilityIdentifier("clearAllFragments")
+                    .help("Clear all selections on this image")
                 }
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(height: min(maxHeight, cardsHeight))
+            .buttonStyle(.borderless)
+            if !fragments.isEmpty {
+                let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: min(2, fragments.count))
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 8) {
+                            ForEach(fragments.enumerated(), id: \.element.id) { index, fragment in
+                                FragmentCard(fragment: fragment, number: index + 1, sourceScale: sourceScale,
+                                             editing: editing, edit: { model.editFragment(fragment.id, text: $0) },
+                                             remove: { model.removeFragment(fragment.id) })
+                            }
+                        }
+                        .padding(2)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardsHeight = $0 }
+                    }
+                    .onChange(of: fragments.count) { before, after in
+                        if after > max(before, 2), let id = fragments.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(maxHeight, cardsHeight))
+            }
         }
     }
 }
