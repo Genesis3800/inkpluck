@@ -1,0 +1,29 @@
+#!/bin/bash
+# Create the signed disk image for the website and Sparkle from an Xcode export.
+set -euo pipefail
+
+if [[ $# -ne 4 ]]; then
+    echo "Usage: $0 exported/Inkpluck.app output.dmg TEAM_ID developer-id-application-identity" >&2
+    exit 2
+fi
+app=$1
+output=$2
+team=$3
+identity=$4
+if [[ $output != *.dmg || -e $output || -L $output ]]; then
+    echo "Choose a new .dmg output path." >&2
+    exit 1
+fi
+
+"$(dirname "$0")/check-release" "$app" --team-id "$team"
+work=$(mktemp -d "$(dirname "$output")/.inkpluck-dmg.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/volume"
+ditto "$app" "$work/volume/Inkpluck.app"
+ln -s /Applications "$work/volume/Applications"
+hdiutil create -srcfolder "$work/volume" -volname Inkpluck -fs APFS -format UDZO -o "$work/Inkpluck.dmg"
+codesign --timestamp --sign "$identity" --identifier local.pictexter.PicTexter.dmg "$work/Inkpluck.dmg"
+codesign --verify --strict -R="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"" "$work/Inkpluck.dmg"
+hdiutil verify "$work/Inkpluck.dmg"
+ln "$work/Inkpluck.dmg" "$output"
+echo "Signed disk image ready for notarization: $output"

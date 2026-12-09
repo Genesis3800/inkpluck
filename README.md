@@ -17,3 +17,5 @@ xcodebuild -scheme Inkpluck -configuration Release -derivedDataPath build build
 ```
 
 In Finder, move `build/Build/Products/Release/Inkpluck.app` to Applications. Open Inkpluck and click the bird in the menu bar.
+
+Update a source build with `git pull` and rebuild.

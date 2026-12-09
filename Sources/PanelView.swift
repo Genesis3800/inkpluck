@@ -4,6 +4,7 @@ import SwiftUI
 
 struct PanelView: View {
     let model: PanelModel
+    var updates: (any UpdateChecking)?
     var openSettings: (SettingsPane) -> Void = { _ in }
     var openFullView: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
@@ -25,12 +26,22 @@ struct PanelView: View {
                 Divider()
             }
             VStack(spacing: 0) {
-                PanelToolbar(model: model, textInputFocused: searching || previewFocused,
+                PanelToolbar(model: model, updates: updates, textInputFocused: searching || previewFocused,
                              openSettings: { showSettings(.general) }, openFullView: {
                                  openFullView()
                                  dismiss()
                              })
                 Divider()
+                if let updates, updates.didJustUpdate {
+                    HStack {
+                        Label("Inkpluck was updated.", systemImage: "checkmark.circle")
+                        Spacer()
+                        Button("Back to Editor", action: updates.acknowledgeUpdate)
+                            .buttonStyle(.link)
+                    }
+                    .font(.callout)
+                    .padding(.horizontal, 14).padding(.vertical, 6)
+                }
                 PanelContent(model: model)
                 Divider()
                 CopyFooter(model: model, previewFocused: $previewFocused)
@@ -69,9 +80,13 @@ struct PanelView: View {
 
 private struct PanelToolbar: View {
     let model: PanelModel
+    let updates: (any UpdateChecking)?
+    @Environment(\.dismiss) private var dismiss
     let textInputFocused: Bool
     let openSettings: () -> Void
     let openFullView: () -> Void
+    @State private var showingOffer = false
+    @State private var showingSourceNotice = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -90,6 +105,46 @@ private struct PanelToolbar: View {
             }
             .disabled(model.result == nil)
             .help("Open this image in a resizable Inkpluck window")
+            if let updates, let version = updates.availableVersion {
+                Button { showingOffer = true } label: {
+                    Label("Update available", systemImage: "arrow.down.circle")
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.plain)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(.tint)
+                .help("Inkpluck \(version) is available")
+                .popover(isPresented: $showingOffer, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 10) {
+                            Image(nsImage: NSApplication.shared.applicationIconImage)
+                                .resizable().frame(width: 36, height: 36).accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Inkpluck \(version) is available").font(.headline)
+                                if let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                                    Text("You’re using \(current).").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        Text("Your current edit will be saved before Inkpluck relaunches.")
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Spacer()
+                            Button("Later") { showingOffer = false }
+                                .keyboardShortcut(.cancelAction)
+                            Button("Install and Relaunch") {
+                                showingOffer = false
+                                dismiss()
+                                updates.installOfferedUpdate()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .controlSize(.regular)
+                    .padding(16).frame(width: 300)
+                    .background(PanelPalette.window)
+                }
+            }
             Menu {
                 if model.canCopyAll {
                     Button(model.mode == .transcript ? "Show Image" : "Show Transcript") {
@@ -97,6 +152,15 @@ private struct PanelToolbar: View {
                     }
                     Divider()
                 }
+                Button("Check for Updates…") {
+                    if let updates {
+                        dismiss()
+                        updates.check()
+                    } else {
+                        showingSourceNotice = true
+                    }
+                }
+                .disabled(updates?.canCheck == false && updates?.availableVersion == nil)
                 Button("Settings…", action: openSettings)
                     .keyboardShortcut(",", modifiers: .command)
                 Button("Quit Inkpluck") { NSApp.terminate(nil) }
@@ -113,6 +177,11 @@ private struct PanelToolbar: View {
         .controlSize(.small)
         .padding(.horizontal, 14)
         .frame(height: 46)
+        .alert("This build is updated from source", isPresented: $showingSourceNotice) {
+            Button("OK") { }
+        } message: {
+            Text("To update this copy of Inkpluck, pull the latest code from GitHub and rebuild the app.")
+        }
     }
 }
 

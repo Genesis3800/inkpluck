@@ -1,6 +1,19 @@
 import AppKit
 import Observation
 
+enum UpdateCheckpointError: LocalizedError {
+    case changingHistory, missingImage
+
+    var errorDescription: String? {
+        switch self {
+        case .changingHistory:
+            "History is being updated. Try installing again in a moment."
+        case .missingImage:
+            "This image isn’t in history. Copy your edited text and clear the selection before installing."
+        }
+    }
+}
+
 /// Saves clipboard changes independently of which screenshot the panel is displaying.
 @MainActor
 @Observable
@@ -42,6 +55,7 @@ final class ImageHistory {
 
     private enum Command: Sendable {
         case capture(Capture)
+        case drain(CheckedContinuation<Void, Never>)
         case change(HistoryChangePlan, HistoryClipboardVersion, clipboardWasDelivered: Bool, HistoryMoment, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case pause(Bool, HistoryClipboardVersion, UUID, CheckedContinuation<Void, any Error>)
     }
@@ -62,7 +76,7 @@ final class ImageHistory {
         self.access = pasteboard.accessBehavior
     }
 
-    func start(entriesChanged: @escaping () -> Void) {
+    func start(restoringAfterUpdate: Bool = false, entriesChanged: @escaping () -> Void) {
         guard writer == nil else { return }
         let (stream, input) = AsyncStream<Command>.makeStream()
         let (updates, output) = AsyncStream<Update>.makeStream()
@@ -73,6 +87,8 @@ final class ImageHistory {
             catch { output.yield(.failure("Couldn’t load image history. \(error.localizedDescription)")) }
             for await command in stream {
                 switch command {
+                case .drain(let completion):
+                    completion.resume()
                 case .capture(let capture):
                     var id: UUID?
                     do {
@@ -141,7 +157,9 @@ final class ImageHistory {
                         monitor?.checkNow()
                     }
                     completion.resume()
-                case .failure(let message): notice = message
+                case .failure(let message):
+                    notice = message
+                    if !isReady { entriesChanged() }
                 }
             }
         }
@@ -172,6 +190,7 @@ final class ImageHistory {
             notice = "Couldn’t load capture preferences. \(error.localizedDescription)"
         }
         monitor = watcher
+        watcher.suspendedForUpdate = restoringAfterUpdate
         watcher.start()
     }
 
@@ -264,6 +283,23 @@ final class ImageHistory {
     }
 
     func checkClipboard() { monitor?.checkNow() }
+    func pauseCaptureForUpdate() async {
+        // Finish anything that could evict the edited row before making the final checkpoint.
+        monitor?.checkNow()
+        monitor?.suspendedForUpdate = true
+        await withCheckedContinuation { completion in
+            guard let commands, case .enqueued = commands.yield(.drain(completion)) else {
+                completion.resume()
+                return
+            }
+        }
+    }
+
+    func resumeCaptureAfterUpdate() {
+        monitor?.suspendedForUpdate = false
+        monitor?.checkNow()
+    }
+
     func requestAccess() { monitor?.requestAccess() }
 
     func stopCapturing() -> Task<Void, Never>? {
@@ -310,12 +346,20 @@ final class ImageHistory {
     }
 
     private func persist(_ draft: SavedSelection, for id: UUID) {
-        do {
-            if let size = try store.saveSelection(draft, for: id) {
-                editedSizes[id] = size
-                if sizes[id] != nil { updateSize(size.bytes, for: id) }
-            }
-        } catch { notice = "Couldn’t save the selection. \(error.localizedDescription)" }
+        do { _ = try writeDraft(draft, for: id) }
+        catch { notice = "Couldn’t save the selection. \(error.localizedDescription)" }
+    }
+
+    private func writeDraft(_ draft: SavedSelection, for id: UUID, makeActive: Bool = false) throws -> Bool {
+        guard let size = try store.saveSelection(draft, for: id, makeActive: makeActive) else { return false }
+        editedSizes[id] = size
+        if sizes[id] != nil { updateSize(size.bytes, for: id) }
+        return true
+    }
+
+    func checkpointForUpdate(_ draft: SavedSelection, for id: UUID) throws {
+        guard storageChangesInFlight == 0 else { throw UpdateCheckpointError.changingHistory }
+        guard try writeDraft(draft, for: id, makeActive: true) else { throw UpdateCheckpointError.missingImage }
     }
 
     private func flushDeferredDrafts() {

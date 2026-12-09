@@ -7,7 +7,7 @@ struct InkpluckApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            PanelView(model: delegate.model, openSettings: delegate.openSettings, openFullView: delegate.openFullView)
+            PanelView(model: delegate.model, updates: delegate.updates, openSettings: delegate.openSettings, openFullView: delegate.openFullView)
         } label: {
             Image("InkpluckMenuBar", label: Text("Inkpluck"))
         }
@@ -18,7 +18,13 @@ struct InkpluckApp: App {
 @MainActor
 private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
     let model = PanelModel(historyStore: HistoryStore())
-    private lazy var settings = SettingsWindowPresenter(model: model)
+    #if DEBUG || INKPLUCK_DIRECT_DOWNLOAD
+    let updates = InkpluckUpdates()
+    #else
+    // An ad-hoc hardened release cannot load a framework signed by another team.
+    let updates: (any UpdateChecking)? = nil
+    #endif
+    private lazy var settings = SettingsWindowPresenter(model: model, updates: updates)
     private lazy var fullView = FullViewPresenter(model: model)
     private var finishingHistory = false
 
@@ -27,7 +33,13 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
     func openSettings(_ pane: SettingsPane) { settings.show(pane) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        model.startHistory()
+        model.startHistory(restoringAfterUpdate: updates?.didJustUpdate == true)
+        #if DEBUG || INKPLUCK_DIRECT_DOWNLOAD
+        updates?.prepareForRelaunch = model.prepareForUpdateRelaunch
+        updates?.finishEditingForRelaunch = model.finishEditingForUpdate
+        updates?.resumeAfterFailedRelaunch = model.resumeAfterFailedUpdate
+        updates?.start()
+        #endif
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

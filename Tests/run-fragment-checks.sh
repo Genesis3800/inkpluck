@@ -5,7 +5,10 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 sources=()
 for source in Sources/*.swift; do
-    if [[ "$source" != "Sources/InkpluckApp.swift" ]]; then sources+=("$source"); fi
+    case "$source" in
+        Sources/InkpluckApp.swift|Sources/InkpluckUpdates.swift) continue ;;
+    esac
+    sources+=("$source")
 done
 xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
     -target arm64-apple-macos26.0 -parse-as-library \

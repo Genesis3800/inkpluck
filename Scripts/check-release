@@ -2,11 +2,14 @@
 """Check a built Inkpluck Release app before packaging it."""
 
 import argparse
+import base64
+import binascii
 import plistlib
 import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def codesign(*args):
@@ -18,6 +21,31 @@ def codesign(*args):
     return result
 
 
+def check_executable(path, requirement, require_timestamp):
+    codesign("--verify", "--strict", "--all-architectures", "-R=" + requirement, path)
+    details = codesign("--display", "--verbose=4", path).stderr.decode()
+    flags = re.search(r"^CodeDirectory .* flags=0x[0-9a-fA-F]+\(([^)]*)\)", details, re.M)
+    if not flags or "runtime" not in flags[1].split(","):
+        sys.exit(f"Missing Hardened Runtime: {path}")
+    if require_timestamp and not re.search(r"^Timestamp=(?!none$)\S.+$", details, re.M | re.I):
+        sys.exit(f"Missing secure timestamp: {path}")
+
+
+def check_update_channel(info, official):
+    feed = info.get("SUFeedURL", "")
+    key = info.get("SUPublicEDKey", "")
+    if not official and not feed and not key:
+        return
+    url = urlsplit(feed)
+    if url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None:
+        sys.exit("Set INKPLUCK_UPDATE_FEED_URL to the public HTTPS appcast URL.")
+    try:
+        if len(base64.b64decode(key, validate=True)) != 32:
+            raise ValueError
+    except (binascii.Error, ValueError):
+        sys.exit("Set INKPLUCK_UPDATE_PUBLIC_KEY to the base64-encoded Ed25519 public key.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
@@ -25,30 +53,54 @@ def main():
     args = parser.parse_args()
     app = args.app.resolve()
     bundle_id = "local.pictexter.PicTexter"
-    requirement = f'identifier "{bundle_id}"'
+    team_requirement = ""
     if args.team_id is not None:
         if not re.fullmatch(r"[A-Z0-9]{10}", args.team_id):
             parser.error("--team-id must be a ten-character Apple Developer Team ID")
         # Apple Developer ID intermediate and Developer ID Application leaf certificates.
-        requirement += (
-            " and anchor apple generic"
+        team_requirement = (
+            "anchor apple generic"
             " and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
             " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
             f' and certificate leaf[subject.OU] = "{args.team_id}"'
         )
 
+    contents = app / "Contents"
+    requirement = f'identifier "{bundle_id}"'
+    if team_requirement:
+        requirement += " and " + team_requirement
     codesign("--verify", "--deep", "--strict", "--all-architectures", app)
-    codesign("--verify", "--strict", "--all-architectures", "-R=" + requirement, app)
-    with (app / "Contents/Info.plist").open("rb") as info:
-        if plistlib.load(info).get("CFBundleIdentifier") != bundle_id:
-            sys.exit("The bundle identifier differs from the one used for existing history.")
+    check_executable(app, requirement, bool(team_requirement))
+    with (contents / "Info.plist").open("rb") as file:
+        info = plistlib.load(file)
+    if info.get("CFBundleIdentifier") != bundle_id:
+        sys.exit("The bundle identifier differs from the one used for existing history.")
+    for key in ("SURequireSignedFeed", "SUVerifyUpdateBeforeExtraction",
+                "SUEnableInstallerLauncherService", "SUEnableDownloaderService"):
+        if info.get(key) is not True:
+            sys.exit(f"Missing updater setting: {key}")
+    if info.get("SUAllowsAutomaticUpdates") is not False:
+        sys.exit("An update installation must be user initiated.")
+    check_update_channel(info, bool(team_requirement))
 
-    details = codesign("--display", "--verbose=4", app).stderr.decode()
-    flags = re.search(r"^CodeDirectory .* flags=0x[0-9a-fA-F]+\(([^)]*)\)", details, re.M)
-    if not flags or "runtime" not in flags[1].split(","):
-        sys.exit("The signed executable is missing Hardened Runtime.")
-    if args.team_id and not re.search(r"^Timestamp=(?!none$)\S.+$", details, re.M | re.I):
-        sys.exit("The Developer ID signature is missing a secure timestamp.")
+    binary = contents / "MacOS" / info["CFBundleExecutable"]
+    linked = subprocess.check_output(["xcrun", "otool", "-L", binary], text=True)
+    has_updater = "@rpath/Sparkle.framework/" in linked
+    if (team_requirement or info.get("SUFeedURL")) and not has_updater:
+        sys.exit("Enable INKPLUCK_DISTRIBUTION=INKPLUCK_DIRECT_DOWNLOAD for an update-enabled Release.")
+    if has_updater and b"Signature=adhoc" in codesign("--display", "--verbose=4", app).stderr:
+        sys.exit("Ad-hoc hardened releases cannot load the signed Sparkle framework.")
+
+    framework = contents / "Frameworks/Sparkle.framework"
+    current = framework / "Versions/Current"
+    if not (contents / "Resources/Sparkle-LICENSE.txt").is_file():
+        sys.exit("Missing Sparkle third-party notices.")
+    for path in (framework, current / "Autoupdate", current / "Updater.app",
+                 current / "XPCServices/Installer.xpc", current / "XPCServices/Downloader.xpc"):
+        if not path.exists():
+            sys.exit(f"Missing Sparkle component: {path}")
+        if team_requirement:
+            check_executable(path, team_requirement, True)
 
     signed = codesign("--display", "--entitlements", "-", "--xml", app)
     permissions = plistlib.loads(signed.stdout) if signed.stdout else {}
@@ -57,6 +109,11 @@ def main():
             sys.exit(f"Missing signed entitlement: {key}")
     if permissions.get("com.apple.security.get-task-allow", False) is not False:
         sys.exit("The release grants debugger access.")
+    if permissions.get("com.apple.security.network.client", False) is not False:
+        sys.exit("Unexpected network access on the main app.")
+    services = permissions.get("com.apple.security.temporary-exception.mach-lookup.global-name", [])
+    if set(services) != {f"{bundle_id}-spki", f"{bundle_id}-spks"}:
+        sys.exit("Invalid sandbox service exceptions for Sparkle.")
     print("Developer ID signature and release checks passed." if args.team_id
           else "Local release checks passed. Developer ID and notarization were not assessed.")
 

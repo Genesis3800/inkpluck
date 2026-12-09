@@ -80,6 +80,7 @@ enum HistoryChecks {
             model.commitFragment(way, additive: false)
             model.commitFragment(key, additive: true)
             model.editCopyPreview("WAY · Key")
+            try model.prepareForUpdateRelaunch()
             let originalIDs = model.fragments.map(\.id)
             let originalSpans = model.fragments.map(\.span)
             model.clearAllFragments()
@@ -157,6 +158,12 @@ enum HistoryChecks {
         try expect(model.activeHistoryID == first && model.selectionText == "WAY · Key" && model.fragments[0].span == firstSpan,
                    "An evicted image remains editable while it is open")
         model.editCopyPreview("WayKEY")
+        do {
+            try model.prepareForUpdateRelaunch()
+            throw HistoryFailure("An update could discard the edited preview of an evicted image")
+        } catch UpdateCheckpointError.missingImage {
+            try expect(model.selectionText == "WayKEY", "Update installation preserves an unsaved, evicted selection in the editor")
+        }
         try copyImage(variant(pixels, number: 22))
         await model.finishHistory()
         let snapshot = try await store.snapshot()
@@ -220,6 +227,7 @@ extension HistoryChecks {
         try await checkDeletionFailure(pixels, directory: directory.appending(path: "protected"))
         try await checkLegacySelections(pixels, directory: directory.appending(path: "legacy-selections"))
         try await checkClearOldest(pixels, directory: directory.appending(path: "clear-oldest"))
+        try await checkUpdateRelaunch(pixels, directory: directory.appending(path: "update-relaunch"))
         try await checkEditsDuringCleanup(pixels, directory: directory.appending(path: "edit-during-cleanup"))
         try await checkMaximum(pixels, directory: directory.appending(path: "oversized"))
         let model = PanelModel(pasteboard: board, historyStore: store)
@@ -332,6 +340,47 @@ extension HistoryChecks {
         let enlarged = try await store.snapshot()
         try expect(cleared.historyEntries.count == 22 && enlarged.entries.count == 22 && enlarged.settings.limit == 27,
                    "A custom limit above 20 is honored by both the sidebar and the persisted archive")
+    }
+
+    private static func checkUpdateRelaunch(_ pixels: CGImage, directory: URL) async throws {
+        for pendingBeforeCheckpoint in [true, false] {
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            let store = HistoryStore(directory: directory.appending(path: pendingBeforeCheckpoint ? "pending" : "restart"))
+            guard let entry = try await store.insert(pixels) else { throw HistoryFailure("Missing update fixture") }
+            let model = PanelModel(pasteboard: board, historyStore: store)
+            model.opened()
+            try await wait("update fixture") { model.result?.fragmentMap != nil }
+            await model.requestImageLimit(1)
+            guard model.imageLimit == 1, let word = model.result?.fragmentMap?.word(at: CGPoint(x: 230, y: 269)) else {
+                throw HistoryFailure("Missing update word or limit")
+            }
+            model.commitFragment(word, additive: false)
+            model.editCopyPreview("keep this edit")
+            let incoming = try variant(pixels, number: 1)
+            if pendingBeforeCheckpoint {
+                board.setData(incoming, forType: .png)
+                do {
+                    try await model.finishEditingForUpdate()
+                    throw HistoryFailure("Update accepted a draft evicted by a queued capture")
+                } catch UpdateCheckpointError.missingImage {
+                    try expect(model.selectionText == "keep this edit", "A last-minute eviction cancels relaunch and keeps the editor")
+                }
+                await model.finishHistory()
+            } else {
+                try await model.finishEditingForUpdate()
+                board.setData(incoming, forType: .png)
+                await model.finishHistory()
+                let relaunched = PanelModel(pasteboard: board, historyStore: store)
+                relaunched.startHistory(restoringAfterUpdate: true)
+                try await wait("updated editor and deferred clipboard") {
+                    relaunched.canCopySelection && relaunched.historyEntries.first?.id != entry.id
+                }
+                try expect(relaunched.activeHistoryID == entry.id && relaunched.selectionText == "keep this edit" &&
+                           relaunched.historyEntries.count == 1, "Update restores the draft before a new clipboard image rotates history")
+                await relaunched.finishHistory()
+            }
+        }
     }
 
     private static func checkClearOldest(_ pixels: CGImage, directory: URL) async throws {

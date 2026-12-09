@@ -71,6 +71,8 @@ final class PanelModel {
     private let pasteboard: NSPasteboard
     @ObservationIgnored private var panelVisible = false
     @ObservationIgnored private var fullViewOpen = false
+    @ObservationIgnored private var restoringAfterUpdate = false
+    @ObservationIgnored private var finishingUpdate = false
     @ObservationIgnored private var clearingHistory = false
     @ObservationIgnored private var settingsSession = UUID()
     @ObservationIgnored private var work: Task<Void, Never>?
@@ -102,11 +104,35 @@ final class PanelModel {
         history?.access == .default || history?.access == .alwaysAllow
     }
 
-    func startHistory() {
-        history?.start { [weak self] in self?.showInitialHistory() }
+    func startHistory(restoringAfterUpdate: Bool = false) {
+        if restoringAfterUpdate { self.restoringAfterUpdate = true }
+        history?.start(restoringAfterUpdate: restoringAfterUpdate) { [weak self] in self?.showInitialHistory() }
     }
 
     func finishHistory() async { await history?.finish() }
+    func prepareForUpdateRelaunch() throws {
+        guard !isChangingHistory, work == nil else { throw UpdateCheckpointError.changingHistory }
+        guard !fragments.isEmpty || !selection.isEmpty else { return }
+        guard let history, let id = activeHistoryID else { throw UpdateCheckpointError.missingImage }
+        try history.checkpointForUpdate(currentDraft, for: id)
+    }
+
+    func finishEditingForUpdate() async throws {
+        finishingUpdate = true
+        await history?.pauseCaptureForUpdate()
+        do { try prepareForUpdateRelaunch() }
+        catch {
+            resumeAfterFailedUpdate()
+            throw error
+        }
+    }
+
+    func resumeAfterFailedUpdate() {
+        guard finishingUpdate else { return }
+        finishingUpdate = false
+        history?.resumeCaptureAfterUpdate()
+    }
+
     func stopHistoryCapture() -> Task<Void, Never>? { history?.stopCapturing() }
     func requestHistoryAccess() { history?.requestAccess() }
 
@@ -143,7 +169,7 @@ final class PanelModel {
     }
 
     private func requestChange(_ plan: HistoryChangePlan) async {
-        guard historySettingsReady, !isChangingHistory else { return }
+        guard historySettingsReady, !isChangingHistory, !finishingUpdate else { return }
         settingsError = nil
         if !plan.affectedIDs.isEmpty {
             storageConfirmation = StorageConfirmation(plan: plan)
@@ -158,7 +184,7 @@ final class PanelModel {
     }
 
     func confirmStorageChange() async {
-        guard let confirmation = storageConfirmation, !isChangingHistory else { return }
+        guard let confirmation = storageConfirmation, !isChangingHistory, !finishingUpdate else { return }
         storageConfirmation = nil
         await applyStorageChange(confirmation.plan)
     }
@@ -215,13 +241,20 @@ final class PanelModel {
     }
 
     private func showInitialHistory() {
-        guard panelVisible || fullViewOpen, !clearingHistory, result == nil, work == nil, let history else { return }
+        guard panelVisible || fullViewOpen || restoringAfterUpdate, !clearingHistory, result == nil, work == nil, let history else { return }
         let previous = history.entries.first { $0.id == history.preferredID && $0.thumbnail != nil }
         if let entry = previous ?? history.entries.first(where: { $0.thumbnail != nil }) { selectHistory(entry.id) }
+        else if history.isReady || history.notice != nil { finishUpdateRestoration() }
+    }
+
+    private func finishUpdateRestoration() {
+        guard restoringAfterUpdate else { return }
+        restoringAfterUpdate = false
+        history?.resumeCaptureAfterUpdate()
     }
 
     func selectHistory(_ id: UUID) {
-        guard let history, history.entries.contains(where: { $0.id == id }) else { return }
+        guard !finishingUpdate, let history, history.entries.contains(where: { $0.id == id }) else { return }
         if activeHistoryID == id, result != nil {
             invalidateWork()
             return
@@ -414,6 +447,7 @@ final class PanelModel {
     }
 
     func paste(_ providers: [NSItemProvider]) {
+        guard !finishingUpdate else { return }
         startHistory()
         let date = Date()
         let submittedAt = HistoryMoment.now
@@ -441,7 +475,7 @@ final class PanelModel {
     }
 
     private func cancelWorkIfHidden() {
-        guard !panelVisible, !fullViewOpen else { return }
+        guard !panelVisible, !fullViewOpen, !restoringAfterUpdate else { return }
         invalidateWork()
         geometryTask?.cancel()
         geometryTask = nil
@@ -471,6 +505,7 @@ final class PanelModel {
         clearNotice()
         guard ImageAnalyzer.isSupported else {
             notice = "Live Text is unavailable on this Mac."
+            finishUpdateRestoration()
             return
         }
         phase = .reading
@@ -486,6 +521,7 @@ final class PanelModel {
                     loadingHistoryID = nil
                     historySearch?.prioritizeEditor(false)
                     if let automaticVersion { lastClipboardVersion = automaticVersion }
+                    finishUpdateRestoration()
                 }
             }
             do {

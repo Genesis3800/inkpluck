@@ -20,6 +20,7 @@ final class ClipboardMonitor {
     private(set) var deliveredVersion: Int?
     private var checking = false
     var paused = false
+    var suspendedForUpdate = false
     var ignoredVersion: HistoryClipboardVersion?
 
     init(
@@ -52,7 +53,7 @@ final class ClipboardMonitor {
     }
 
     func checkNow() {
-        guard !checking else { return }
+        guard !checking, !suspendedForUpdate else { return }
         checking = true
         defer { checking = false }
         let access = accessBehavior(pasteboard)

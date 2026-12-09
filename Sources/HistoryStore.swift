@@ -370,7 +370,7 @@ final class HistoryStore: Sendable {
     }
 
     @discardableResult
-    func saveSelection(_ draft: SavedSelection, for id: UUID) throws -> DraftSize? {
+    func saveSelection(_ draft: SavedSelection, for id: UUID, makeActive: Bool = false) throws -> DraftSize? {
         let data = try JSONEncoder().encode(draft)
         return try withIndexLock { fd in
             guard try contains(id) else { return nil }
@@ -382,6 +382,13 @@ final class HistoryStore: Sendable {
                 throw POSIXError(written < 0 ? POSIXErrorCode(rawValue: errno) ?? .EIO : .EIO)
             }
             try data.write(to: draftURL(id), options: .atomic)
+            if makeActive {
+                var index = try readIndex()
+                if index.activeID != id {
+                    index.activeID = id
+                    try writeIndex(index)
+                }
+            }
             return DraftSize(bytes: try byteCount(for: id), savedAt: .now)
         }
     }

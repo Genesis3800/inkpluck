@@ -1,10 +1,23 @@
 import AppKit
 import SwiftUI
 
+@MainActor
+protocol UpdateChecking: AnyObject {
+    var canCheck: Bool { get }
+    var availableVersion: String? { get }
+    var didJustUpdate: Bool { get }
+    var automaticChecks: Bool { get }
+    func setAutomaticChecks(_ enabled: Bool)
+    func check()
+    func installOfferedUpdate()
+    func acknowledgeUpdate()
+}
+
 struct InkpluckSettingsView: View {
     let model: PanelModel
     let loginItem: LoginItem
     let navigation: SettingsNavigation
+    var updates: (any UpdateChecking)?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -17,7 +30,7 @@ struct InkpluckSettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     switch navigation.pane {
-                    case .general: GeneralSettingsView(model: model, loginItem: loginItem)
+                    case .general: GeneralSettingsView(model: model, loginItem: loginItem, updates: updates)
                     case .storage: StorageSettingsView(model: model)
                     }
                     if let error = model.settingsError {
@@ -67,6 +80,7 @@ struct InkpluckSettingsView: View {
 private struct GeneralSettingsView: View {
     let model: PanelModel
     let loginItem: LoginItem
+    let updates: (any UpdateChecking)?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -114,6 +128,20 @@ private struct GeneralSettingsView: View {
                     .buttonStyle(.link)
                     .help("Choose Allow for Inkpluck in Paste from Other Apps.")
             }
+            Divider()
+            Toggle(isOn: Binding(get: { updates?.automaticChecks ?? false },
+                                 set: { updates?.setAutomaticChecks($0) })) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Automatically check for updates").fontWeight(.medium)
+                    Text(updates == nil ? "This build is updated by rebuilding from source." :
+                            "Check daily while Inkpluck is running. You choose when to install.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch)
+            .accessibilityLabel("Automatically check for updates")
+            .disabled(updates == nil)
         }
         .modifier(SettingsGroup())
     }
