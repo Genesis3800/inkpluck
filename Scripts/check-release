@@ -2,11 +2,14 @@
 """Check a built Inkpluck Release app before packaging it."""
 
 import argparse
+import base64
+import binascii
 import plistlib
 import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def codesign(*args):
@@ -30,20 +33,38 @@ def main():
         if not re.fullmatch(r"[A-Z0-9]{10}", args.team_id):
             parser.error("--team-id must be a ten-character Apple Developer Team ID")
         # Apple Developer ID intermediate and Developer ID Application leaf certificates.
-        requirement += (
-            " and anchor apple generic"
+        developer_id = (
+            "anchor apple generic"
             " and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
             " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
             f' and certificate leaf[subject.OU] = "{args.team_id}"'
         )
+        requirement += " and " + developer_id
 
     codesign("--verify", "--deep", "--strict", "--all-architectures", app)
     codesign("--verify", "--strict", "--all-architectures", "-R=" + requirement, app)
     with (app / "Contents/Info.plist").open("rb") as info:
-        if plistlib.load(info).get("CFBundleIdentifier") != bundle_id:
+        metadata = plistlib.load(info)
+        if metadata.get("CFBundleIdentifier") != bundle_id:
             sys.exit("The bundle identifier differs from the one used for existing history.")
 
     details = codesign("--display", "--verbose=4", app).stderr.decode()
+    binary = app / "Contents/MacOS" / metadata["CFBundleExecutable"]
+    linked = subprocess.check_output(["xcrun", "otool", "-L", binary], text=True)
+    has_updater = "@rpath/Sparkle.framework/" in linked
+    if "Signature=adhoc" in details and has_updater:
+        sys.exit("An ad-hoc Hardened Runtime build cannot load Sparkle.")
+    if args.team_id:
+        feed = urlsplit(metadata.get("SUFeedURL", ""))
+        try:
+            key = base64.b64decode(metadata.get("SUPublicEDKey", ""), validate=True)
+        except (ValueError, binascii.Error):
+            key = b""
+        if not has_updater or feed.scheme != "https" or not feed.hostname or len(key) != 32:
+            sys.exit("The direct-download release needs Sparkle, an HTTPS feed, and its public signing key.")
+        framework = app / "Contents/Frameworks/Sparkle.framework/Versions/Current"
+        for component in (".", "Autoupdate", "Updater.app", "XPCServices/Installer.xpc", "XPCServices/Downloader.xpc"):
+            codesign("--verify", "--strict", "--all-architectures", "-R=" + developer_id, (framework / component).resolve())
     flags = re.search(r"^CodeDirectory .* flags=0x[0-9a-fA-F]+\(([^)]*)\)", details, re.M)
     if not flags or "runtime" not in flags[1].split(","):
         sys.exit("The signed executable is missing Hardened Runtime.")

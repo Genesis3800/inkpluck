@@ -7,7 +7,7 @@ struct InkpluckApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            PanelView(model: delegate.model, openSettings: delegate.openSettings, openFullView: delegate.openFullView)
+            PanelView(model: delegate.model, updates: delegate.updates, openSettings: delegate.openSettings, openFullView: delegate.openFullView)
         } label: {
             Image("InkpluckMenuBar", label: Text("Inkpluck"))
         }
@@ -18,7 +18,8 @@ struct InkpluckApp: App {
 @MainActor
 private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
     let model = PanelModel(historyStore: HistoryStore())
-    private lazy var settings = SettingsWindowPresenter(model: model)
+    let updates = makeInkpluckUpdater()
+    private lazy var settings = SettingsWindowPresenter(model: model, updates: updates)
     private lazy var fullView = FullViewPresenter(model: model)
     private var finishingHistory = false
 
@@ -28,6 +29,7 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.startHistory()
+        updates?.start()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

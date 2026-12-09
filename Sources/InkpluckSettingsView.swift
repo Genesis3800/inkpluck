@@ -1,10 +1,21 @@
 import AppKit
 import SwiftUI
 
+@MainActor
+protocol UpdateChecking: AnyObject {
+    func start()
+    var canCheck: Bool { get }
+    var updateAvailable: Bool { get }
+    var automaticChecks: Bool { get }
+    func setAutomaticChecks(_ enabled: Bool)
+    func check()
+}
+
 struct InkpluckSettingsView: View {
     let model: PanelModel
     let loginItem: LoginItem
     let navigation: SettingsNavigation
+    var updates: (any UpdateChecking)?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -17,7 +28,7 @@ struct InkpluckSettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     switch navigation.pane {
-                    case .general: GeneralSettingsView(model: model, loginItem: loginItem)
+                    case .general: GeneralSettingsView(model: model, loginItem: loginItem, updates: updates)
                     case .storage: StorageSettingsView(model: model)
                     }
                     if let error = model.settingsError {
@@ -67,6 +78,7 @@ struct InkpluckSettingsView: View {
 private struct GeneralSettingsView: View {
     let model: PanelModel
     let loginItem: LoginItem
+    let updates: (any UpdateChecking)?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -96,6 +108,13 @@ private struct GeneralSettingsView: View {
             }
             if let error = loginItem.errorMessage { Text(verbatim: error).font(.callout).foregroundStyle(.red) }
             Divider()
+            if let updates {
+                Toggle("Automatically check for updates", isOn: Binding(
+                    get: { updates.automaticChecks }, set: { updates.setAutomaticChecks($0) }
+                ))
+                .toggleStyle(.switch)
+                Divider()
+            }
             Toggle(isOn: Binding(get: { model.automaticCollection }, set: { enabled in
                 Task { await model.setAutomaticCollection(enabled) }
             })) {

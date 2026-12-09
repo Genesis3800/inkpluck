@@ -4,6 +4,7 @@ import SwiftUI
 
 struct PanelView: View {
     let model: PanelModel
+    var updates: (any UpdateChecking)?
     var openSettings: (SettingsPane) -> Void = { _ in }
     var openFullView: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
@@ -25,7 +26,7 @@ struct PanelView: View {
                 Divider()
             }
             VStack(spacing: 0) {
-                PanelToolbar(model: model, textInputFocused: searching || previewFocused,
+                PanelToolbar(model: model, updates: updates, textInputFocused: searching || previewFocused,
                              openSettings: { showSettings(.general) }, openFullView: {
                                  openFullView()
                                  dismiss()
@@ -69,6 +70,8 @@ struct PanelView: View {
 
 private struct PanelToolbar: View {
     let model: PanelModel
+    let updates: (any UpdateChecking)?
+    @Environment(\.dismiss) private var dismiss
     let textInputFocused: Bool
     let openSettings: () -> Void
     let openFullView: () -> Void
@@ -90,12 +93,30 @@ private struct PanelToolbar: View {
             }
             .disabled(model.result == nil)
             .help("Open this image in a resizable Inkpluck window")
+            if let updates, updates.updateAvailable {
+                Button {
+                    dismiss()
+                    updates.check()
+                } label: {
+                    Label("Update available", systemImage: "arrow.down.circle")
+                }
+                .labelStyle(.iconOnly)
+                .help("Update available")
+                .disabled(!updates.canCheck)
+            }
             Menu {
                 if model.canCopyAll {
                     Button(model.mode == .transcript ? "Show Image" : "Show Transcript") {
                         model.changeMode(model.mode == .transcript ? .verify : .transcript)
                     }
                     Divider()
+                }
+                if let updates {
+                    Button("Check for Updates…") {
+                        dismiss()
+                        updates.check()
+                    }
+                    .disabled(!updates.canCheck)
                 }
                 Button("Settings…", action: openSettings)
                     .keyboardShortcut(",", modifiers: .command)

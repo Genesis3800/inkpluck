@@ -16,12 +16,14 @@ final class SettingsNavigation {
 final class SettingsWindowPresenter: NSObject, NSWindowDelegate {
     private let model: PanelModel
     private let loginItem: LoginItem
+    private let updates: (any UpdateChecking)?
     private let navigation = SettingsNavigation()
     private var window: NSWindow?
 
-    init(model: PanelModel, loginItem: LoginItem = LoginItem()) {
+    init(model: PanelModel, loginItem: LoginItem = LoginItem(), updates: (any UpdateChecking)? = nil) {
         self.model = model
         self.loginItem = loginItem
+        self.updates = updates
     }
 
     func show(_ pane: SettingsPane) {
@@ -47,7 +49,7 @@ final class SettingsWindowPresenter: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.contentView = NSHostingView(rootView: InkpluckSettingsView(model: model, loginItem: loginItem,
-                                                                          navigation: navigation))
+                                                                          navigation: navigation, updates: updates))
         window.setContentSize(size)
         window.contentMinSize = CGSize(width: min(365, size.width), height: min(290, size.height))
         window.delegate = self

@@ -7,6 +7,7 @@
 
 /* Begin PBXBuildFile section */
 		07DB31010000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 07DB31010000000000000002 /* Assets.xcassets */; };
+		834EF9780000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 834EF9780000000000000002 /* Sparkle */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -20,7 +21,7 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		07DB31010000000000000006 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		07DB31010000000000000006 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (834EF9780000000000000001 /* Sparkle in Frameworks */,); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -47,6 +48,7 @@
 			dependencies = ();
 			fileSystemSynchronizedGroups = (07DB31010000000000000005 /* Sources */,);
 			name = Inkpluck;
+			packageProductDependencies = (834EF9780000000000000002 /* Sparkle */,);
 			productName = Inkpluck;
 			productReference = 07DB31010000000000000004 /* Inkpluck.app */;
 			productType = "com.apple.product-type.application";
@@ -67,6 +69,7 @@
 			knownRegions = (en, Base,);
 			mainGroup = 07DB31010000000000000007;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (834EF9780000000000000003 /* Sparkle */,);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 07DB31010000000000000009 /* Products */;
 			projectDirPath = "";
@@ -82,6 +85,14 @@
 /* Begin PBXSourcesBuildPhase section */
 		07DB3101000000000000000B /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		834EF9780000000000000003 /* Sparkle */ = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/sparkle-project/Sparkle"; requirement = {kind = exactVersion; version = 2.10.1; }; };
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		834EF9780000000000000002 /* Sparkle */ = {isa = XCSwiftPackageProductDependency; package = 834EF9780000000000000003 /* Sparkle */; productName = Sparkle; };
+/* End XCSwiftPackageProductDependency section */
 
 /* Begin XCBuildConfiguration section */
 		07DB31010000000000000012 /* Debug */ = {
@@ -105,6 +116,7 @@
 				ARCHS = arm64;
 				CLANG_ENABLE_MODULES = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				OTHER_LDFLAGS = "$(inherited) -Wl,-dead_strip_dylibs";
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				SDKROOT = macosx;
 				SWIFT_COMPILATION_MODE = wholemodule;
@@ -123,6 +135,8 @@
 				CURRENT_PROJECT_VERSION = 16;
 				ENABLE_APP_SANDBOX = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Configuration/Updates.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				INFOPLIST_KEY_CFBundleDisplayName = Inkpluck;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_LSUIElement = YES;
@@ -145,6 +159,8 @@
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Configuration/Updates.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				INFOPLIST_KEY_CFBundleDisplayName = Inkpluck;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_LSUIElement = YES;
