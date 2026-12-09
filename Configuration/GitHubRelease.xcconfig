@@ -1,0 +1,5 @@
+// Pass this configuration when archiving Inkpluck for direct distribution.
+INKPLUCK_DISTRIBUTION = INKPLUCK_DIRECT_DOWNLOAD
+// The empty expansion prevents xcconfig from treating the URL as a line comment.
+INKPLUCK_UPDATE_FEED_URL = https:/$()/github.com/Genesis3800/inkpluck/releases/latest/download/appcast.xml
+INKPLUCK_UPDATE_PUBLIC_KEY = UPjEd1B9/RY2M3hZp0dgs4B7ftWRhOaf+UW2XMmaDao=
