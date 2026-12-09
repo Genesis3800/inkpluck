@@ -4,7 +4,7 @@
 
 # Inkpluck
 
-Search your screenshot history by its text. Select text on an image, edit the combined preview, and copy it in selection order.
+Search screenshots by their text. Select and edit text in any order, join wrapped lines into paragraphs, or copy table rows into a spreadsheet. Recognition runs on your Mac.
 
 > [!NOTE]
 > Requires **macOS 26 or later on Apple silicon**.

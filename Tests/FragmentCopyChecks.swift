@@ -13,8 +13,8 @@ func check(_ condition: Bool, _ message: String) throws {
 }
 
 @MainActor
-func waitUntil(_ label: String, _ predicate: () -> Bool) async throws {
-    let deadline = ContinuousClock.now + .seconds(30)
+func waitUntil(_ label: String, timeout: Duration = .seconds(30), _ predicate: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + timeout
     while !predicate() {
         guard ContinuousClock.now < deadline else { throw CheckFailure("Timed out waiting for \(label).") }
         try await Task.sleep(for: .milliseconds(20))
@@ -164,7 +164,11 @@ struct FragmentCopyChecks {
         NSApplication.shared.setActivationPolicy(.prohibited)
         Task { @MainActor in
             do {
-                if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "appearance" {
+                if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "document" {
+                    try await TableChecks.run()
+                    try await ParagraphChecks.run()
+                    try await DocumentInteractionChecks.run()
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "appearance" {
                     try await AppearanceChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "search" {
                     try await SearchChecks.run(fixture: URL(fileURLWithPath: CommandLine.arguments[1]),

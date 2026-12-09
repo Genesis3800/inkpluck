@@ -43,6 +43,7 @@ struct SavedSelection: Codable, Sendable {
     var preservesImageText: Bool?
     // Preserve original OCR text and ranges for verification, even when the user edits the preview.
     var nativePreview: String?
+    var tableSelection: TableSelection?
 
     /// A range can remain in bounds after recognition changes but point to different words.
     /// VisionKit inserts separators between disjoint ranges in its selectedText representation.

@@ -44,14 +44,18 @@ struct PanelView: View {
                 }
                 PanelContent(model: model)
                 Divider()
-                CopyFooter(model: model, previewFocused: $previewFocused)
+                CopyFooter(model: model, previewFocused: $previewFocused, searching: searching)
             }
         }
         .frame(width: width, height: height, alignment: .topLeading)
         .background(PanelPalette.window)
         .onPasteCommand(of: searching || previewFocused ? [] : ImageImport.acceptedTypes, perform: model.paste)
         .background {
-            PanelVisibility(changed: setOpen, openSettings: { showSettings(.general) })
+            PanelVisibility(changed: setOpen, openSettings: { showSettings(.general) }, copyTableAtCaret: {
+                guard previewFocused, model.canCopyTable else { return false }
+                model.copyTable()
+                return true
+            })
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
         .onDisappear { setOpen(false) }
@@ -190,10 +194,12 @@ private struct PanelToolbar: View {
 private struct PanelVisibility: NSViewRepresentable {
     let changed: (Bool) -> Void
     let openSettings: () -> Void
+    let copyTableAtCaret: () -> Bool
 
     final class Probe: NSView {
         var changed: ((Bool) -> Void)?
         var openSettings: (() -> Void)?
+        var copyTableAtCaret: (() -> Bool)?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -230,7 +236,9 @@ private struct PanelVisibility: NSViewRepresentable {
                 return super.performKeyEquivalent(with: event)
             }
             switch event.charactersIgnoringModifiers?.lowercased() {
-            case "c": editor.copy(nil)
+            case "c":
+                if editor.selectedRange().length == 0 && copyTableAtCaret?() == true { return true }
+                editor.copy(nil)
             case "v": editor.paste(nil)
             case "x": editor.cut(nil)
             case "a": editor.selectAll(nil)
@@ -244,17 +252,20 @@ private struct PanelVisibility: NSViewRepresentable {
         let probe = Probe()
         probe.changed = changed
         probe.openSettings = openSettings
+        probe.copyTableAtCaret = copyTableAtCaret
         return probe
     }
 
     func updateNSView(_ probe: Probe, context: Context) {
         probe.changed = changed
         probe.openSettings = openSettings
+        probe.copyTableAtCaret = copyTableAtCaret
     }
 
     static func dismantleNSView(_ probe: Probe, coordinator: ()) {
         probe.changed = nil
         probe.openSettings = nil
+        probe.copyTableAtCaret = nil
         probe.removeWindowObservers()
     }
 }
@@ -285,10 +296,14 @@ struct PanelContent: View {
                     } else {
                         SelectionCanvas(image: result.image, fragmentMap: result.fragmentMap,
                                         fragments: model.fragments,
+                                        beginTextInteraction: model.beginTextInteraction,
                                         commitFragment: { model.commitFragment($0, additive: $1) },
                                         removeFragment: model.removeFragment,
                                         copyFragments: { model.copy(all: false) },
-                                        unmappedAddition: model.reportUnmappedAddition, zoom: zoom)
+                                        unmappedAddition: model.reportUnmappedAddition,
+                                        rowSelection: model.isSelectingRows ? CanvasRowSelection(tables: model.tables,
+                                            tableID: model.tableSelection?.tableID, rows: model.tableSelection?.rows ?? [],
+                                            commit: model.commitRows) : nil, zoom: zoom)
                     }
                 } else {
                     VStack(spacing: 7) {
@@ -313,17 +328,29 @@ struct PanelContent: View {
 struct CopyFooter: View {
     let model: PanelModel
     @Binding var previewFocused: Bool
+    var searching = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Copy Preview").font(.headline)
                 Spacer()
-                if model.canUndoClearFragments && !model.hasSelection {
+                if model.isSelectingRows, model.canCopyTable {
+                    Toggle("Include headers", isOn: Binding(get: { model.includesTableHeaders },
+                                                           set: model.setIncludesTableHeaders))
+                        .toggleStyle(.checkbox)
+                        .accessibilityIdentifier("includeTableHeaders")
+                }
+                if model.mode == .verify && !model.tables.isEmpty {
+                    Button(model.isSelectingRows ? "Select Text" : "Select Rows", action: model.toggleRowSelection)
+                        .accessibilityIdentifier("selectTableRows")
+                        .help(model.isSelectingRows ? "Return to text selection" : "Select whole rows from a detected table")
+                }
+                if !model.isSelectingRows, model.canUndoClearFragments && !model.hasSelection {
                     Button("Undo", action: model.undoClearFragments)
                         .accessibilityIdentifier("undoClearFragments")
                         .help("Restore the cleared selections and your edited preview (⌘Z)")
-                } else {
+                } else if !model.isSelectingRows {
                     Button("Clear All", action: model.clearAllFragments)
                         .disabled(!model.hasSelection)
                         .accessibilityIdentifier("clearAllFragments")
@@ -331,24 +358,49 @@ struct CopyFooter: View {
                 }
             }
             .buttonStyle(.borderless)
-            CopyPreviewField(model: model, focused: $previewFocused)
+            if model.isSelectingRows {
+                TableCopyPreview(model: model, focused: $previewFocused)
+            } else {
+                CopyPreviewField(model: model, focused: $previewFocused)
+            }
             HStack(spacing: 8) {
                 HStack(spacing: 0) {
-                    SelectionStatus(model: model)
-                        .font(.caption).foregroundStyle(PanelPalette.secondaryText)
+                    if !model.isSelectingRows && model.canUndoJoinedLines {
+                        Button("Undo", action: model.undoJoinedLines)
+                            .accessibilityIdentifier("undoJoinWrappedLines")
+                            .help("Restore the original line breaks (⌘Z)")
+                    } else if !model.isSelectingRows && model.canJoinWrappedLines {
+                        Button("Join Wrapped Lines", action: model.joinWrappedLines)
+                            .accessibilityIdentifier("joinWrappedLines")
+                            .help("Join wrapped text and preserve separate paragraphs")
+                    } else {
+                        SelectionStatus(model: model)
+                            .font(.caption).foregroundStyle(PanelPalette.secondaryText)
+                    }
                     Spacer(minLength: 0)
                 }
-                Button("Copy All") { model.copy(all: true) }
-                    .disabled(!model.canCopyAll)
-                    .help("Copy the entire original transcript")
-                Button { model.copy(all: false) } label: {
-                    Label("Copy Selection", systemImage: "doc.on.doc")
+                if model.isSelectingRows {
+                    Button(action: model.copyTable) {
+                        Label("Copy Table", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("copyTable")
+                    .disabled(!model.canCopyTable)
+                    .keyboardShortcut(searching || previewFocused ? nil : KeyboardShortcut("c", modifiers: .command))
+                } else {
+                    Button("Copy All") { model.copy(all: true) }
+                        .disabled(!model.canCopyAll)
+                        .help("Copy the entire original transcript")
+                    Button { model.copy(all: false) } label: {
+                        Label("Copy Selection", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.canCopySelection)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!model.canCopySelection)
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
+        .onChange(of: model.isSelectingRows) { previewFocused = false }
     }
 }
 
@@ -360,7 +412,9 @@ private struct SelectionStatus: View {
             if let notice = model.notice {
                 Text(verbatim: notice).lineLimit(2).help(notice)
             } else if let result = model.result, model.mode == .verify, case .idle = model.phase {
-                if result.preparingFragments {
+                if model.isSelectingRows {
+                    TableRowMenu(model: model)
+                } else if result.preparingFragments {
                     Text("Preparing selection…")
                 } else if !model.canCopyAll {
                     Text("No text found")

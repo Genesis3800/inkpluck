@@ -7,10 +7,12 @@ struct SelectionCanvas: NSViewRepresentable {
     let image: NSImage
     var fragmentMap: FragmentMap?
     var fragments: [SelectedFragment] = []
+    var beginTextInteraction: () -> Void = {}
     var commitFragment: (FragmentSpan, Bool) -> Void = { _, _ in }
     var removeFragment: (UUID) -> Void = { _ in }
     var copyFragments: () -> Void = {}
     var unmappedAddition: () -> Void = {}
+    var rowSelection: CanvasRowSelection?
     var zoom: CanvasZoom?
 
     func makeNSView(context: Context) -> SelectionScrollView {
@@ -23,10 +25,12 @@ struct SelectionCanvas: NSViewRepresentable {
 
     static func dismantleNSView(_ view: SelectionScrollView, coordinator: ()) {
         view.fragments.cancelGesture()
+        view.fragments.beginTextInteraction = {}
         view.fragments.commitFragment = { _, _ in }
         view.fragments.removeFragment = { _ in }
         view.fragments.copyFragments = {}
         view.fragments.unmappedAddition = {}
+        view.fragments.rowSelection = nil
     }
 }
 
@@ -111,17 +115,26 @@ final class SelectionScrollView: NSScrollView {
         }
         fragments.sourceSize = canvas.image.size
         fragments.map = canvas.fragmentMap
-        let highlights = canvas.fragments.map { FragmentHighlight(id: $0.id, span: $0.span) }
+        let changingTool = (fragments.rowSelection == nil) != (canvas.rowSelection == nil)
+        if changingTool { fragments.cancelGesture() }
+        fragments.rowSelection = canvas.rowSelection
+        let highlights = canvas.rowSelection == nil ? canvas.fragments.map { FragmentHighlight(id: $0.id, span: $0.span) } : []
+        if changingTool {
+            screenshot.setAccessibilityHelp(canvas.rowSelection == nil ? "Drag to select text, or Command-drag to add another selection." :
+                                               "Drag across rows to select them. Command-drag to add rows.")
+        }
         if fragments.highlights != highlights {
             fragments.highlights = highlights
             screenshot.setAccessibilityCustomActions(fragments.removalActions())
         }
+        fragments.beginTextInteraction = canvas.beginTextInteraction
         fragments.commitFragment = canvas.commitFragment
         fragments.removeFragment = canvas.removeFragment
         fragments.copyFragments = canvas.copyFragments
         fragments.unmappedAddition = canvas.unmappedAddition
         if expanded && framing == .opening {
-            openingTarget = highlights.first?.span.boxes.first ?? canvas.fragmentMap?.firstTextBounds
+            openingTarget = canvas.rowSelection?.tables.first(where: { $0.id == canvas.rowSelection?.tableID })?.rowBounds.first
+                ?? highlights.first?.span.boxes.first ?? canvas.fragmentMap?.firstTextBounds
         }
         needsLayout = true
     }

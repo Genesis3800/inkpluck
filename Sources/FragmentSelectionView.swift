@@ -5,6 +5,13 @@ struct FragmentHighlight: Equatable {
     let span: FragmentSpan
 }
 
+struct CanvasRowSelection {
+    let tables: [DocumentTable]
+    let tableID: String?
+    let rows: Set<Int>
+    let commit: (String, ClosedRange<Int>, Bool) -> Void
+}
+
 /// Draws and hit-tests precise character selections in source-image coordinates.
 @MainActor
 final class FragmentSelectionView: NSView {
@@ -14,9 +21,13 @@ final class FragmentSelectionView: NSView {
         didSet { needsDisplay = true }
     }
     var unmappedAddition: () -> Void = {}
+    var beginTextInteraction: () -> Void = {}
     var commitFragment: (FragmentSpan, Bool) -> Void = { _, _ in }
     var removeFragment: (UUID) -> Void = { _ in }
     var copyFragments: () -> Void = {}
+    var rowSelection: CanvasRowSelection? {
+        didSet { if oldValue != nil || rowSelection != nil { needsDisplay = true } }
+    }
 
     private struct Drag {
         let start: CGPoint
@@ -27,6 +38,14 @@ final class FragmentSelectionView: NSView {
         var span: FragmentSpan?
     }
     private var drag: Drag?
+    private struct RowDrag {
+        let tableID: String
+        let anchor: Int
+        var end: Int
+        let additive: Bool
+        var range: ClosedRange<Int> { min(anchor, end)...max(anchor, end) }
+    }
+    private var rowDrag: RowDrag?
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -57,20 +76,40 @@ final class FragmentSelectionView: NSView {
     override func mouseDown(with event: NSEvent) {
         let start = convert(event.locationInWindow, from: nil)
         guard imageRect.contains(start) else { return }
+        if let rowSelection {
+            let point = pixels(at: start)
+            guard let table = rowSelection.tables.first(where: { $0.bounds.contains(point) }),
+                  let row = nearestRow(in: table, to: point.y) else { return }
+            let additive = event.modifierFlags.contains(.command)
+            guard !additive || rowSelection.rows.isEmpty || rowSelection.tableID == table.id else { return }
+            window?.makeFirstResponder(self)
+            rowDrag = RowDrag(tableID: table.id, anchor: row, end: row, additive: additive)
+            needsDisplay = true
+            return
+        }
         guard let anchor = map?.caret(at: pixels(at: start), nearest: false) else {
             if event.modifierFlags.contains(.command), !highlights.isEmpty { unmappedAddition() }
             return
         }
+        beginTextInteraction()
         window?.makeFirstResponder(self)
         drag = Drag(start: start, anchor: anchor, appending: event.modifierFlags.contains(.command))
     }
 
     override func mouseDragged(with event: NSEvent) {
-        if drag != nil { autoscroll(with: event) }
+        if drag != nil || rowDrag != nil { autoscroll(with: event) }
         updateDrag(with: event)
     }
 
     private func updateDrag(with event: NSEvent) {
+        if let rowDrag, let table = rowSelection?.tables.first(where: { $0.id == rowDrag.tableID }) {
+            let y = pixels(at: convert(event.locationInWindow, from: nil)).y
+            if let row = nearestRow(in: table, to: y), row != rowDrag.end {
+                self.rowDrag?.end = row
+                needsDisplay = true
+            }
+            return
+        }
         guard var current = drag, let map, !imageRect.isEmpty else { return }
         let point = convert(event.locationInWindow, from: nil)
         let end = map.caret(at: pixels(at: point), nearest: true)
@@ -93,6 +132,11 @@ final class FragmentSelectionView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         updateDrag(with: event)
+        if let rowDrag {
+            cancelGesture()
+            rowSelection?.commit(rowDrag.tableID, rowDrag.range, rowDrag.additive)
+            return
+        }
         guard let current = drag else { return }
         cancelGesture()
         let selected = current.moved ? current.span : map?.word(at: pixels(at: current.start))
@@ -101,12 +145,13 @@ final class FragmentSelectionView: NSView {
 
     func cancelGesture() {
         drag = nil
+        rowDrag = nil
         needsDisplay = true
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .option, .shift, .control])
-        if window?.firstResponder === self, !highlights.isEmpty,
+        if window?.firstResponder === self, hasCopyTarget,
            modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
             copyFragments()
             return true
@@ -115,18 +160,29 @@ final class FragmentSelectionView: NSView {
     }
 
     @objc func copy(_ sender: Any?) {
-        if !highlights.isEmpty { copyFragments() }
+        if hasCopyTarget { copyFragments() }
+    }
+
+    private var hasCopyTarget: Bool {
+        if let rowSelection { return !rowSelection.rows.isEmpty }
+        return !highlights.isEmpty
+    }
+
+    private func nearestRow(in table: DocumentTable, to y: CGFloat) -> Int? {
+        if let row = table.rowBounds.firstIndex(where: { $0.minY <= y && y < $0.maxY }) { return row }
+        return y < table.bounds.midY ? table.rowBounds.indices.first : table.rowBounds.indices.last
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard !highlights.isEmpty else { return nil }
+        guard hasCopyTarget else { return nil }
         let menu = NSMenu()
         if let highlight = highlight(at: convert(event.locationInWindow, from: nil)) {
             let remove = menu.addItem(withTitle: "Remove Fragment", action: #selector(removeTarget(_:)), keyEquivalent: "")
             remove.representedObject = highlight.id
             remove.target = self
         }
-        let item = menu.addItem(withTitle: "Copy Selection", action: #selector(copy(_:)), keyEquivalent: "")
+        let item = menu.addItem(withTitle: rowSelection == nil ? "Copy Selection" : "Copy Table",
+                                action: #selector(copy(_:)), keyEquivalent: "")
         item.target = self
         return menu
     }
@@ -178,6 +234,10 @@ final class FragmentSelectionView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let rect = imageRect
         guard !rect.isEmpty else { return }
+        if let rowSelection {
+            drawRows(rowSelection, image: rect)
+            return
+        }
         let unit = self.unit
         var visible = highlights.map(\.span)
         if let current = drag, current.moved {
@@ -198,6 +258,31 @@ final class FragmentSelectionView: NSView {
         for (index, span) in visible.enumerated() {
             if let first = span.boxes.first {
                 drawNumber(index + 1, beside: region(for: first, image: rect), unit: unit)
+            }
+        }
+    }
+
+    private func drawRows(_ selection: CanvasRowSelection, image: CGRect) {
+        for table in selection.tables {
+            let outline = NSBezierPath(rect: region(for: table.bounds, image: image))
+            outline.lineWidth = unit
+            NSColor.controlAccentColor.withAlphaComponent(0.65).setStroke()
+            outline.stroke()
+            var rows = table.id == selection.tableID ? IndexSet(selection.rows) : []
+            if let rowDrag {
+                if !rowDrag.additive || rowDrag.tableID != selection.tableID { rows = [] }
+                if table.id == rowDrag.tableID { rows.insert(integersIn: rowDrag.range) }
+            }
+            for range in rows.rangeView {
+                let selected = range.clamped(to: table.rowBounds.indices)
+                guard !selected.isEmpty else { continue }
+                let bounds = table.rowBounds[selected].reduce(CGRect.null) { $0.union($1) }
+                let shape = NSBezierPath(rect: region(for: bounds, image: image))
+                shape.lineWidth = 2 * unit
+                NSColor.controlAccentColor.withAlphaComponent(0.2).setFill()
+                shape.fill()
+                NSColor.controlAccentColor.setStroke()
+                shape.stroke()
             }
         }
     }

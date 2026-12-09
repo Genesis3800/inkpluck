@@ -30,6 +30,11 @@ final class FullViewPresenter: NSObject, NSWindowDelegate {
         window.collectionBehavior.insert(.fullScreenPrimary)
         window.isReleasedWhenClosed = false
         window.isRestorable = false
+        window.copyTableAtCaret = { [weak model] in
+            guard let model, model.canCopyTable else { return false }
+            model.copyTable()
+            return true
+        }
         window.contentView = NSHostingView(rootView: FullImageView(model: model))
         window.setContentSize(size)
         window.contentMinSize = CGSize(width: min(480, size.width), height: min(480, size.height))
@@ -55,7 +60,11 @@ struct FullImageView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("Inkpluck — Full View").font(.headline).lineLimit(1)
+                ViewThatFits(in: .horizontal) {
+                    Text("Inkpluck — Full View").fixedSize()
+                    Text("Full View").fixedSize()
+                }
+                .font(.headline)
                 Spacer(minLength: 2)
                 if model.mode == .verify, model.result != nil {
                     ControlGroup {

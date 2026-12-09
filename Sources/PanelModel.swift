@@ -41,6 +41,7 @@ final class PanelModel {
         let pixels: CGImage
         let analysis: ImageAnalysis
         var geometry: Geometry
+        var document: DocumentLayout?
 
         var preparingFragments: Bool {
             if case .pending = geometry { return true }
@@ -57,7 +58,9 @@ final class PanelModel {
     private(set) var result: Result?
     private(set) var notice: String?
     private(set) var fragments: [SelectedFragment] = []
+    private(set) var tableSelection: TableSelection?
     private var clearedSelection: SavedSelection?
+    private var previewBeforeJoining: [String]?
     private(set) var selection = ""
     private var nativePreview: String?
     private(set) var nativeRanges: [NSRange] = []
@@ -69,6 +72,7 @@ final class PanelModel {
 
     private let history: ImageHistory?
     private let pasteboard: NSPasteboard
+    private let recognizeDocument: @Sendable (CGImage) async throws -> DocumentLayout
     @ObservationIgnored private var panelVisible = false
     @ObservationIgnored private var fullViewOpen = false
     @ObservationIgnored private var restoringAfterUpdate = false
@@ -78,12 +82,15 @@ final class PanelModel {
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var loadingHistoryID: UUID?
     @ObservationIgnored private var geometryTask: Task<Void, Never>?
+    @ObservationIgnored private var documentTask: Task<Void, Never>?
     @ObservationIgnored private var lastClipboardVersion: Int?
     @ObservationIgnored private var savedImageRanges: [NSRange]?
     @ObservationIgnored private var confirmation: Task<Void, Never>?
 
-    init(pasteboard: NSPasteboard = .general, historyStore: HistoryStore? = nil) {
+    init(pasteboard: NSPasteboard = .general, historyStore: HistoryStore? = nil,
+         recognizeDocument: @escaping @Sendable (CGImage) async throws -> DocumentLayout = DocumentLayout.recognize(in:)) {
         self.pasteboard = pasteboard
+        self.recognizeDocument = recognizeDocument
         self.history = historyStore.map { ImageHistory(store: $0, pasteboard: pasteboard) }
     }
 
@@ -112,7 +119,7 @@ final class PanelModel {
     func finishHistory() async { await history?.finish() }
     func prepareForUpdateRelaunch() throws {
         guard !isChangingHistory, work == nil else { throw UpdateCheckpointError.changingHistory }
-        guard !fragments.isEmpty || !selection.isEmpty else { return }
+        guard !fragments.isEmpty || !selection.isEmpty || tableSelection?.rows.isEmpty == false else { return }
         guard let history, let id = activeHistoryID else { throw UpdateCheckpointError.missingImage }
         try history.checkpointForUpdate(currentDraft, for: id)
     }
@@ -235,6 +242,9 @@ final class PanelModel {
         guard clearAll || activeHistoryID.map(removed.contains) == true else { return }
         geometryTask?.cancel()
         geometryTask = nil
+        documentTask?.cancel()
+        documentTask = nil
+        tableSelection = nil
         activeHistoryID = nil
         result = nil
         mode = .verify
@@ -306,6 +316,7 @@ final class PanelModel {
 
     var canCopySelection: Bool {
         guard case .idle = phase, result != nil else { return false }
+        if isSelectingRows { return canCopyTable }
         if mode == .verify && !fragments.isEmpty {
             return fragments.contains { !$0.text.isEmpty }
         }
@@ -355,16 +366,25 @@ final class PanelModel {
 
     private var currentDraft: SavedSelection {
         SavedSelection(fragments: fragments, nativeText: selection, nativeRanges: savedImageRanges ?? nativeRanges,
-                       mode: mode, preservesImageText: savedImageRanges == nil ? nil : true, nativePreview: nativePreview)
+                       mode: mode, preservesImageText: savedImageRanges == nil ? nil : true, nativePreview: nativePreview,
+                       tableSelection: tableSelection)
     }
 
     private func saveDraft() {
+        previewBeforeJoining = nil
         guard let history, let id = activeHistoryID else { return }
         history.save(currentDraft, for: id)
     }
 
+    func beginTextInteraction() {
+        // A restored table is still being located. The user's new text work takes priority.
+        guard case .idle = phase, mode == .verify, result?.document == nil, tableSelection?.isActive == true else { return }
+        tableSelection?.isActive = false
+        saveDraft()
+    }
+
     func commitFragment(_ span: FragmentSpan, additive: Bool) {
-        guard case .idle = phase, mode == .verify, let result, let map = result.fragmentMap else { return }
+        guard case .idle = phase, mode == .verify, !isSelectingRows, let result, let map = result.fragmentMap else { return }
         if additive && savedImageRanges != nil {
             clearNotice()
             notice = "The saved text has no image highlight. Open its transcript, or drag without ⌘ to replace it."
@@ -383,6 +403,7 @@ final class PanelModel {
         if next < span.range.upperBound { ranges.append(next..<span.range.upperBound) }
         let additions = ranges.compactMap { map.span(in: $0) }.map(SelectedFragment.init)
         guard !additions.isEmpty else { return }
+        beginTextInteraction()
         clearNotice()
         clearedSelection = nil
         savedImageRanges = nil
@@ -395,6 +416,7 @@ final class PanelModel {
 
     func editCopyPreview(_ text: String, replacing range: NSRange? = nil) {
         guard case .idle = phase, hasSelection, !selectionText.utf8.elementsEqual(text.utf8) else { return }
+        beginTextInteraction()
         clearNotice()
         if mode == .verify && !fragments.isEmpty {
             fragments.replacePreview(with: text, replacing: range)
@@ -407,6 +429,40 @@ final class PanelModel {
     // The editor's undo manager needs the contributions as well as the joined string.
     var previewParts: [String] {
         mode == .verify && !fragments.isEmpty ? fragments.map(\.text) : [selectionText]
+    }
+
+    var canUndoJoinedLines: Bool { previewBeforeJoining != nil && canEditCopyPreview }
+
+    private var joinedPreviewParts: [String]? {
+        guard canEditCopyPreview, !isSelectingRows, let document = result?.document else { return nil }
+        let formatting = document.formatting
+        if mode == .verify && !fragments.isEmpty {
+            var changed = false
+            let parts = fragments.map { fragment in
+                guard let formatted = formatting.formatted(source: fragment.span.text, preview: fragment.text,
+                                                           boxes: fragment.span.boxes) else { return fragment.text }
+                changed = true
+                return formatted
+            }
+            return changed ? parts : nil
+        }
+        guard nativeRanges.count == 1,
+              let formatted = formatting.formatted(source: selection, preview: selectionText) else { return nil }
+        return [formatted]
+    }
+
+    var canJoinWrappedLines: Bool { joinedPreviewParts != nil }
+
+    func joinWrappedLines() {
+        guard let parts = joinedPreviewParts else { return }
+        let previous = previewParts
+        restorePreviewParts(parts)
+        previewBeforeJoining = previous
+    }
+
+    func undoJoinedLines() {
+        guard canUndoJoinedLines, let previous = previewBeforeJoining else { return }
+        restorePreviewParts(previous)
     }
 
     func restorePreviewParts(_ parts: [String]) {
@@ -482,6 +538,8 @@ final class PanelModel {
         invalidateWork()
         geometryTask?.cancel()
         geometryTask = nil
+        documentTask?.cancel()
+        documentTask = nil
         clearNotice()
     }
 
@@ -538,10 +596,14 @@ final class PanelModel {
                 if let id { historySearch?.offerOriginal(analysis.transcript, for: id) }
                 geometryTask?.cancel()
                 geometryTask = nil
+                documentTask?.cancel()
+                documentTask = nil
                 let draft = id.flatMap { history?.draft(for: $0) } ?? SavedSelection()
                 clearedSelection = nil
+                previewBeforeJoining = nil
                 mode = draft.mode
                 fragments = draft.fragments
+                tableSelection = draft.tableSelection
                 restoreNativeText(draft, transcript: analysis.transcript)
                 activeHistoryID = id
                 if let id { history?.activate(id) }
@@ -572,6 +634,7 @@ final class PanelModel {
 
     // Copy All and the transcript are usable while character coordinates are still being computed.
     private func prepareFragmentsIfNeeded() {
+        prepareDocumentIfNeeded()
         guard geometryTask == nil, let result, result.preparingFragments else { return }
         let pixels = result.pixels
         let transcript = result.analysis.transcript
@@ -581,6 +644,19 @@ final class PanelModel {
             self.result?.geometry = .ready(map?.isEmpty == false ? map : nil)
             self.geometryTask = nil
             if self.restoreImageRangesIfPossible() { self.saveDraft() }
+            self.prepareDocumentIfNeeded()
+        }
+    }
+
+    // Only the displayed image needs document structure. Give ordinary text selection first use of Vision.
+    private func prepareDocumentIfNeeded() {
+        guard documentTask == nil, let result, !result.preparingFragments, result.document == nil else { return }
+        let pixels = result.pixels
+        documentTask = Task(name: "Read screenshot document structure", priority: .utility) { [weak self, recognizeDocument] in
+            let document = try? await recognizeDocument(pixels)
+            guard !Task.isCancelled, let self, self.result?.pixels === pixels else { return }
+            self.result?.document = document ?? DocumentLayout()
+            self.documentTask = nil
         }
     }
 
@@ -606,6 +682,7 @@ final class PanelModel {
 
     func copy(all: Bool) {
         guard case .idle = phase, let result else { return }
+        if !all && isSelectingRows { copyTable(); return }
         let string = all ? result.analysis.transcript : selectionText
         writeToPasteboard(string, confirmation: all ? "Copied all text." : "Copied selection.")
     }
@@ -615,11 +692,14 @@ final class PanelModel {
         writeToPasteboard(string, confirmation: "Copied selection.")
     }
 
-    private func writeToPasteboard(_ string: String, confirmation message: String) {
-        guard !string.isEmpty else { return }
+    private func writeToPasteboard(_ string: String, confirmation message: String, tabular: Bool = false) {
+        guard !string.isEmpty || tabular else { return }
         clearNotice()
+        let item = NSPasteboardItem()
+        item.setString(string, forType: .string)
+        if tabular { item.setString(string, forType: .tabularText) }
         pasteboard.clearContents()
-        guard pasteboard.setString(string, forType: .string) else {
+        guard pasteboard.writeObjects([item]) else {
             notice = "Couldn’t write to the clipboard. Try copying again."
             return
         }
@@ -630,6 +710,74 @@ final class PanelModel {
             guard !Task.isCancelled else { return }
             self?.notice = nil
         }
+    }
+}
+
+extension PanelModel {
+    var tables: [DocumentTable] { result?.document?.tables ?? [] }
+    var selectedTable: DocumentTable? { tables.first { $0.id == tableSelection?.tableID } }
+    var isSelectingRows: Bool { mode == .verify && tableSelection?.isActive == true && selectedTable != nil }
+    var includesTableHeaders: Bool { tableSelection?.includesHeaders ?? true }
+    var previewRowIndices: [Int] {
+        guard let selectedTable else { return [] }
+        return tableSelection?.previewRows(in: selectedTable) ?? []
+    }
+    var canCopyTable: Bool {
+        guard case .idle = phase, isSelectingRows else { return false }
+        return !previewRowIndices.isEmpty
+    }
+
+    func toggleRowSelection() {
+        guard case .idle = phase, mode == .verify, let first = tables.first else { return }
+        clearNotice()
+        if selectedTable == nil { tableSelection = TableSelection(tableID: first.id) }
+        else { tableSelection?.isActive.toggle() }
+        saveDraft()
+    }
+
+    func commitRows(tableID: String, rows: ClosedRange<Int>, additive: Bool) {
+        guard case .idle = phase, isSelectingRows, let current = tableSelection,
+              let table = tables.first(where: { $0.id == tableID }),
+              table.rows.indices.contains(rows.lowerBound), table.rows.indices.contains(rows.upperBound) else { return }
+        // Rows from unrelated tables may have entirely different column meanings.
+        guard current.tableID == tableID || !additive || current.rows.isEmpty else { return }
+        var next = current.tableID == tableID ? current : TableSelection(tableID: tableID)
+        if additive { next.rows.formUnion(rows) } else { next.rows = Set(rows) }
+        clearNotice()
+        tableSelection = next
+        saveDraft()
+    }
+
+    func setIncludesTableHeaders(_ enabled: Bool) {
+        guard isSelectingRows, includesTableHeaders != enabled else { return }
+        tableSelection?.includesHeaders = enabled
+        saveDraft()
+    }
+
+    func setTableRow(_ row: Int, in tableID: String, selected: Bool) {
+        if selected {
+            commitRows(tableID: tableID, rows: row...row, additive: tableSelection?.tableID == tableID)
+        } else if isSelectingRows, tableSelection?.tableID == tableID, tableSelection?.rows.contains(row) == true {
+            tableSelection?.rows.remove(row)
+            clearNotice()
+            saveDraft()
+        }
+    }
+
+    func tableCellText(row: Int, column: Int) -> String {
+        guard let selectedTable, let tableSelection else { return "" }
+        return tableSelection.text(in: selectedTable, row: row, column: column)
+    }
+
+    func editTableCell(row: Int, column: Int, text: String) {
+        guard case .idle = phase, isSelectingRows, let selectedTable else { return }
+        tableSelection?.setText(text, in: selectedTable, row: row, column: column)
+        saveDraft()
+    }
+
+    func copyTable() {
+        guard canCopyTable, let selectedTable, let tableSelection else { return }
+        writeToPasteboard(tableSelection.tsv(in: selectedTable), confirmation: "Copied table.", tabular: true)
     }
 }
 

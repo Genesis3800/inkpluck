@@ -18,7 +18,7 @@ struct CopyPreviewField: View {
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
-        .frame(height: 42)
+        .frame(height: 60)
         .background(PanelPalette.field, in: RoundedRectangle(cornerRadius: 6))
         .overlay {
             RoundedRectangle(cornerRadius: 6)
@@ -173,7 +173,10 @@ private final class PreviewTextView: NSTextView {
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted { focusChanged?(true) }
+        if accepted {
+            if isEditable && hasCurrentSource() { model?.beginTextInteraction() }
+            focusChanged?(true)
+        }
         return accepted
     }
 
@@ -214,6 +217,13 @@ private final class PreviewTextView: NSTextView {
                 return super.performKeyEquivalent(with: event)
             }
             model.undoClearFragments()
+            return true
+        }
+        if flags == .command && key == "z", let model, model.canUndoJoinedLines {
+            if let editor = window.firstResponder as? NSTextView, editor !== self && editor.isEditable {
+                return super.performKeyEquivalent(with: event)
+            }
+            model.undoJoinedLines()
             return true
         }
         guard isEditable, window.firstResponder === self, hasCurrentSource() else { return super.performKeyEquivalent(with: event) }
