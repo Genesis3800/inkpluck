@@ -255,7 +255,9 @@ def stage_draft(existing, tag, sha, files):
         if draft["target_commitish"] != sha:
             require(draft["draft"] and not draft["prerelease"] and draft["tag_name"] == tag and not draft["assets"],
                     "Only an empty draft can be retargeted to a new commit.")
-            draft = api(endpoint, "-X", "PATCH", "-f", f"target_commitish={sha}")
+            # GitHub may substitute its internal untagged-* name when a draft edit omits tag_name.
+            draft = api(endpoint, "-X", "PATCH", "-f", f"tag_name={tag}", "-f", f"target_commitish={sha}",
+                        "-F", "draft=true")
     endpoint = f"releases/{draft_at(draft, tag, sha)['id']}"
     expected = {f.name: "sha256:" + digest(f) for f in files}
     for file in files:

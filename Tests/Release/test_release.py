@@ -55,6 +55,14 @@ class ReleaseChecks(unittest.TestCase):
                 release.stage_draft(existing, "v0.8.1", "new", [])
             api.assert_called_once_with("releases/42")
 
+    def test_retarget_preserves_proposed_tag_on_github(self):
+        old = record()
+        new = dict(old, target_commitish="new", html_url="draft-url")
+        with patch.object(release, "verify_target"), patch.object(release, "api", side_effect=[old, new, new]) as api:
+            self.assertEqual(release.stage_draft(old, "v0.8.1", "new", []), "draft-url")
+        api.assert_any_call("releases/42", "-X", "PATCH", "-f", "tag_name=v0.8.1",
+                            "-f", "target_commitish=new", "-F", "draft=true")
+
     def test_notary_retry_reuses_submission_and_detects_changed_payload(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
