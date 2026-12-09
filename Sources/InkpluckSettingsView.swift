@@ -1,15 +1,21 @@
 import AppKit
 import SwiftUI
 
+struct UpdateOffer: Equatable, Identifiable {
+    let build: String
+    let displayVersion: String
+    var id: String { build }
+}
+
 @MainActor
 protocol UpdateChecking: AnyObject {
     var canCheck: Bool { get }
-    var availableVersion: String? { get }
+    var availableUpdate: UpdateOffer? { get }
     var didJustUpdate: Bool { get }
     var automaticChecks: Bool { get }
     func setAutomaticChecks(_ enabled: Bool)
     func check()
-    func installOfferedUpdate()
+    func installOfferedUpdate(build: String)
     func acknowledgeUpdate()
 }
 

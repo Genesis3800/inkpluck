@@ -228,6 +228,7 @@ extension HistoryChecks {
         try await checkLegacySelections(pixels, directory: directory.appending(path: "legacy-selections"))
         try await checkClearOldest(pixels, directory: directory.appending(path: "clear-oldest"))
         try await checkUpdateRelaunch(pixels, directory: directory.appending(path: "update-relaunch"))
+        try await checkClearDuringUpdateRestoration(pixels, directory: directory.appending(path: "clear-during-update"))
         try await checkEditsDuringCleanup(pixels, directory: directory.appending(path: "edit-during-cleanup"))
         try await checkMaximum(pixels, directory: directory.appending(path: "oversized"))
         let model = PanelModel(pasteboard: board, historyStore: store)
@@ -343,10 +344,22 @@ extension HistoryChecks {
     }
 
     private static func checkUpdateRelaunch(_ pixels: CGImage, directory: URL) async throws {
-        for pendingBeforeCheckpoint in [true, false] {
+        enum ClipboardTiming: String, CaseIterable {
+            case enqueued, unpolled, afterSuspension
+        }
+
+        let incoming = try variant(pixels, number: 1)
+        let incomingImage = try await ImageImport.decode(.bytes(incoming))
+        for timing in ClipboardTiming.allCases {
             let board = NSPasteboard.withUniqueName()
             defer { board.releaseGlobally() }
-            let store = HistoryStore(directory: directory.appending(path: pendingBeforeCheckpoint ? "pending" : "restart"))
+            func copyImage(_ data: Data) throws {
+                board.clearContents()
+                guard board.setData(data, forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
+            }
+
+            let archive = directory.appending(path: timing.rawValue)
+            let store = HistoryStore(directory: archive)
             guard let entry = try await store.insert(pixels) else { throw HistoryFailure("Missing update fixture") }
             let model = PanelModel(pasteboard: board, historyStore: store)
             model.opened()
@@ -357,30 +370,85 @@ extension HistoryChecks {
             }
             model.commitFragment(word, additive: false)
             model.editCopyPreview("keep this edit")
-            let incoming = try variant(pixels, number: 1)
-            if pendingBeforeCheckpoint {
-                board.setData(incoming, forType: .png)
+            if timing != .afterSuspension { try copyImage(incoming) }
+            if timing == .enqueued {
+                model.opened() // Runs the clipboard check synchronously and queues the capture.
                 do {
                     try await model.finishEditingForUpdate()
                     throw HistoryFailure("Update accepted a draft evicted by a queued capture")
                 } catch UpdateCheckpointError.missingImage {
-                    try expect(model.selectionText == "keep this edit", "A last-minute eviction cancels relaunch and keeps the editor")
+                    try expect(model.activeHistoryID == entry.id && model.selectionText == "keep this edit",
+                               "Eviction by an enqueued capture cancels relaunch and keeps the editor")
                 }
                 await model.finishHistory()
-            } else {
-                try await model.finishEditingForUpdate()
-                board.setData(incoming, forType: .png)
-                await model.finishHistory()
-                let relaunched = PanelModel(pasteboard: board, historyStore: store)
-                relaunched.startHistory(restoringAfterUpdate: true)
-                try await wait("updated editor and deferred clipboard") {
-                    relaunched.canCopySelection && relaunched.historyEntries.first?.id != entry.id
+                continue
+            }
+
+            try await model.finishEditingForUpdate()
+            if timing == .afterSuspension {
+                try copyImage(variant(pixels, number: 2))
+                try copyImage(incoming)
+            }
+            await model.finishHistory()
+
+            let updatedStore = HistoryStore(directory: archive)
+            let checkpoint = try await updatedStore.snapshot()
+            let copiedWhen = timing == .unpolled ? "before suspension" : "after suspension"
+            try expect(checkpoint.activeID == entry.id && checkpoint.entries.map(\.id) == [entry.id],
+                       "The old app preserves the checkpoint with an unread image copied \(copiedWhen)")
+
+            let relaunched = PanelModel(pasteboard: board, historyStore: updatedStore)
+            relaunched.startHistory(restoringAfterUpdate: true)
+            try await wait("updated editor and clipboard copied \(copiedWhen)") {
+                relaunched.canCopySelection && relaunched.historyEntries.contains { $0.id != entry.id }
+            }
+            let captured = try await updatedStore.insert(incomingImage, at: .distantPast, promoteExisting: false)
+            try expect(relaunched.activeHistoryID == entry.id && relaunched.selectionText == "keep this edit" &&
+                       relaunched.historyEntries.count == 1 && relaunched.historyEntries.first?.id == captured?.id,
+                       "Update restores the draft before capturing the latest image copied \(copiedWhen)")
+            await relaunched.finishHistory()
+        }
+    }
+
+    private static func checkClearDuringUpdateRestoration(_ pixels: CGImage, directory: URL) async throws {
+        #if compiler(>=6.4)
+        guard #available(macOS 27.0, *) else { return }
+        let store = HistoryStore(directory: directory)
+        guard let entry = try await store.insert(pixels) else { throw HistoryFailure("Missing update fixture") }
+        try store.setActive(entry.id)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = PanelModel(pasteboard: board, historyStore: store)
+
+        // Start the clear as soon as its row is available, before the history callback starts OCR.
+        withObservationTracking(options: [.didSet]) {
+            _ = model.historySettingsReady
+        } onChange: { _ in
+            MainActor.assumeIsolated {
+                _ = Task.immediate(name: "Clear history before restoring editor") { @MainActor in
+                    await model.requestClearHistory()
+                    await model.confirmStorageChange()
                 }
-                try expect(relaunched.activeHistoryID == entry.id && relaunched.selectionText == "keep this edit" &&
-                           relaunched.historyEntries.count == 1, "Update restores the draft before a new clipboard image rotates history")
-                await relaunched.finishHistory()
             }
         }
+        model.startHistory(restoringAfterUpdate: true)
+        try await wait("clear during update restoration") {
+            model.historySettingsReady && model.historyEntries.isEmpty && !model.isChangingHistory
+        }
+        guard model.result == nil, model.activeHistoryID == nil else {
+            throw HistoryFailure("Clearing during update restoration left the editor open")
+        }
+
+        board.clearContents()
+        guard board.setData(try variant(pixels, number: 1), forType: .png) else {
+            throw HistoryFailure("Private clipboard unavailable")
+        }
+        // The normal quit flush polls immediately. The editor stays closed throughout the check.
+        await model.finishHistory()
+        let saved = try await store.snapshot()
+        try expect(saved.entries.count == 1 && saved.entries.first?.id != entry.id,
+                   "Clearing history during update restoration resumes clipboard capture")
+        #endif
     }
 
     private static func checkClearOldest(_ pixels: CGImage, directory: URL) async throws {

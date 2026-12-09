@@ -36,6 +36,45 @@ class ReleaseChecks(unittest.TestCase):
             with self.subTest(version=version, existing=existing), self.assertRaises(release.ReleaseError):
                 release.release_plan(version, existing, 17)
 
+    def test_populated_draft_reuses_cached_assets_after_main_advances(self):
+        original_sha, main_sha = "a" * 40, "b" * 40
+        draft = dict(record(build=17), target_commitish=original_sha)
+        github = {"commits/main": {"sha": main_sha}, "releases?per_page=100": [[draft]],
+                  f"compare/{original_sha}...{main_sha}?per_page=1": {"merge_base_commit": {"sha": original_sha}}}
+
+        def snapshot(sha, source):
+            self.assertEqual(sha, original_sha)
+            project = source / "Inkpluck.xcodeproj"
+            project.mkdir(parents=True)
+            (project / "project.pbxproj").write_text("CURRENT_PROJECT_VERSION = 17;")
+            config = source / "Configuration"
+            config.mkdir()
+            (config / "GitHubRelease.xcconfig").write_text("INKPLUCK_UPDATE_PUBLIC_KEY = test-key\n")
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            channel = base / "v0.8.1" / original_sha / "17" / "assets"
+            channel.mkdir(parents=True)
+            with patch.object(release, "api", side_effect=lambda endpoint, *options: github[endpoint]), \
+                    patch.object(release, "verify_target") as target, patch.object(release, "snapshot", side_effect=snapshot), \
+                    patch.object(release, "signing_identity", return_value=("test-signer", "test-team")), \
+                    patch.object(release, "run"), patch.object(release, "output", return_value="test-key"), \
+                    patch.object(release, "verify_channel"), patch.object(release, "archive_and_package") as archive, \
+                    patch.object(release, "stage_draft", return_value="draft-url") as stage:
+                release.prepare("0.8.1", False, base)
+            target.assert_called_once_with("v0.8.1", original_sha)
+            archive.assert_not_called()
+            stage.assert_called_once_with(draft, "v0.8.1", original_sha,
+                                          [channel / "Inkpluck-17.dmg", channel / "appcast.xml"])
+
+    def test_refuses_draft_commit_outside_main_history(self):
+        original_sha, main_sha = "a" * 40, "b" * 40
+        draft = dict(record(build=17), target_commitish=original_sha)
+        with patch.object(release, "api", return_value={"merge_base_commit": {"sha": "c" * 40}}) as api, \
+                self.assertRaisesRegex(release.ReleaseError, "outside GitHub main's history"):
+            release.release_commit(main_sha, draft)
+        api.assert_called_once_with(f"compare/{original_sha}...{main_sha}?per_page=1")
+
     def test_refuses_conflicting_asset_before_upload(self):
         with tempfile.TemporaryDirectory() as directory:
             files = [Path(directory) / name for name in ["Inkpluck-17.dmg", "appcast.xml"]]
@@ -48,6 +87,41 @@ class ReleaseChecks(unittest.TestCase):
                 release.stage_draft(existing, "v0.8.1", "old", files)
             run.assert_not_called()
 
+    def test_resume_uploads_only_the_missing_asset_to_the_verified_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dmg, feed = [Path(directory) / name for name in ("Inkpluck-17.dmg", "appcast.xml")]
+            dmg.write_bytes(b"installer")
+            feed.write_bytes(b"feed")
+            installer = dict(name=dmg.name, digest="sha256:" + release.digest(dmg), state="uploaded")
+            appcast = dict(name=feed.name, digest="sha256:" + release.digest(feed), state="uploaded")
+            partial = dict(record(), assets=[installer])
+            complete = dict(partial, assets=[installer, appcast], html_url="draft-url")
+            with patch.object(release, "verify_target"), patch.object(release, "run") as run, \
+                    patch.object(release, "api", side_effect=[partial, complete]) as api:
+                self.assertEqual(release.stage_draft(partial, "v0.8.1", "old", [dmg, feed]), "draft-url")
+            self.assertEqual([entry.args for entry in api.call_args_list], [("releases/42",), ("releases/42",)])
+            run.assert_called_once_with(
+                "gh", "api", "--hostname", "github.com",
+                "https://uploads.github.com/repos/Genesis3800/inkpluck/releases/42/assets?name=appcast.xml",
+                "-X", "POST", "--input", feed, "-H", "Content-Type: application/xml", "--silent",
+            )
+
+    def test_refuses_wrong_id_or_tag_before_upload(self):
+        existing = record()
+        for current in (dict(existing, id=43), dict(existing, tag_name="v0.8.2")):
+            with self.subTest(current=current), patch.object(release, "verify_target"), \
+                    patch.object(release, "api", return_value=current) as api, patch.object(release, "run") as run, \
+                    self.assertRaises(release.ReleaseError):
+                release.stage_draft(existing, "v0.8.1", "old", [])
+            api.assert_called_once_with("releases/42")
+            run.assert_not_called()
+
+    def test_explains_interrupted_empty_upload_without_changing_the_draft(self):
+        draft = record()
+        draft["assets"] = [dict(name="appcast.xml", state="starter", size=0, digest=None)]
+        with self.assertRaisesRegex(release.ReleaseError, "Remove that empty asset"):
+            release.verified_assets(draft, {"appcast.xml": "sha256:expected"})
+
     def test_refuses_to_retarget_public_or_populated_release(self):
         for existing in [record(draft=False), record(build=17)]:
             with patch.object(release, "verify_target"), patch.object(release, "api", return_value=existing) as api, \
@@ -58,10 +132,10 @@ class ReleaseChecks(unittest.TestCase):
     def test_retarget_preserves_proposed_tag_on_github(self):
         old = record()
         new = dict(old, target_commitish="new", html_url="draft-url")
-        with patch.object(release, "verify_target"), patch.object(release, "api", side_effect=[old, new, new]) as api:
+        with patch.object(release, "verify_target"), patch.object(release, "api", side_effect=[old, new]) as api:
             self.assertEqual(release.stage_draft(old, "v0.8.1", "new", []), "draft-url")
         api.assert_any_call("releases/42", "-X", "PATCH", "-f", "tag_name=v0.8.1",
-                            "-f", "target_commitish=new", "-F", "draft=true")
+                            "-f", "target_commitish=new")
 
     def test_notary_retry_reuses_submission_and_detects_changed_payload(self):
         with tempfile.TemporaryDirectory() as directory:

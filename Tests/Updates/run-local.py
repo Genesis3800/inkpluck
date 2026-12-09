@@ -28,8 +28,14 @@ class FeedHandler(http.server.SimpleHTTPRequestHandler):
             if self.server.mode == "failure" and self.server.feed_requests == 1:
                 self.send_error(503)
                 return
-            if self.server.mode in ("withdrawn", "failure") and self.server.feed_requests > 1:
+            if self.server.mode == "invalid-feed" and self.server.feed_requests == 1:
+                self.path = "/damaged.xml"
+            elif self.server.mode == "checks-off" or (
+                self.server.mode in ("withdrawn", "failure", "invalid-feed") and self.server.feed_requests > 1
+            ):
                 self.path = "/withdrawn.xml"
+            elif self.server.mode == "replacement" and self.server.feed_requests > 1:
+                self.path = "/replacement.xml"
         elif self.path.endswith(".dmg"):
             self.server.downloads += 1
             if self.server.mode == "tampered":
@@ -50,6 +56,9 @@ def stage_project(stage):
     tested = tested.replace("updates?.start()", "Task { await UpdateTrial.run(model, updates) }")
     assert tested.count("UpdateTrial.") == 2, "Update the smoke-test entry points"
     entry.write_text(tested)
+    # Expose Sparkle's real scheduling state only in the disposable test app.
+    with (stage / "Sources/InkpluckUpdates.swift").open("a") as source:
+        source.write("\nextension InkpluckUpdates { var trialUpdater: SPUUpdater { updater } }\n")
     shutil.copy2(ROOT / "Tests/Updates/UpdateTrial.swift", stage / "Sources")
     fixture = base64.b64encode((ROOT / "Tests/Fixtures/three-words.png").read_bytes()).decode()
     (stage / "Sources/TrialFixture.swift").write_text(f'let trialFixture = "{fixture}"\n')
@@ -105,8 +114,9 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
             run("hdiutil", "create", "-quiet", "-volname", "Inkpluck Trial", "-format", "UDZO",
                 "-srcfolder", image_root, feed / f"Inkpluck-{build}.dmg")
         signer = tools_at(packages)
-        for version, name in [(18, "appcast.xml"), (17, "withdrawn.xml")]:
-            image = feed / f"Inkpluck-{version}.dmg"
+        # The replacement changes only the advertised version. The trial declines it before downloading.
+        for version, name, archive_build in [(18, "appcast.xml", 18), (17, "withdrawn.xml", 17), (19, "replacement.xml", 18)]:
+            image = feed / f"Inkpluck-{archive_build}.dmg"
             signature = run(signer, "--ed-key-file", seed, "-p", image,
                             capture_output=True, text=True).stdout.strip()
             namespace = "http://www.andymatuschak.org/xml-namespaces/sparkle"
@@ -124,6 +134,8 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
             ET.ElementTree(root).write(appcast, encoding="utf-8", xml_declaration=True)
             run(signer, "--ed-key-file", seed, appcast)
             run(signer, "--verify", "--ed-key-file", seed, appcast)
+        appcast = (feed / "appcast.xml").read_bytes()
+        (feed / "damaged.xml").write_bytes(appcast.replace(b"Inkpluck local test", b"Inkpluck local TEST", 1))
         damaged = bytearray((feed / "Inkpluck-18.dmg").read_bytes())
         damaged[0] ^= 1
         (feed / "damaged.dmg").write_bytes(damaged)
@@ -132,16 +144,27 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
 
 
 def trial(mode, scratch, install, feed):
-    trial_id = mode + "-" + uuid.uuid4().hex
-    app = install / APP
     mount = scratch / "mount"
     mount.mkdir(exist_ok=True)
     run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, feed / "Inkpluck-17.dmg",
         stdout=subprocess.DEVNULL)
     try:
+        if mode == "disk-image":
+            launch_trial(mode, mount / APP)
+            return
+        app = install / APP
         run("ditto", mount / APP, app)
     finally:
-        run("hdiutil", "detach", mount, stdout=subprocess.DEVNULL)
+        try:
+            if mode == "disk-image":
+                stop_trial(mount / APP)
+        finally:
+            run("hdiutil", "detach", mount, stdout=subprocess.DEVNULL)
+    launch_trial(mode, app)
+
+
+def launch_trial(mode, app):
+    trial_id = mode + "-" + uuid.uuid4().hex
     run("open", "-g", "-n", app, "--args", "--trial", trial_id)
     data = Path.home() / "Library/Containers" / BUNDLE_ID / "Data/Library/Application Support/SparkleTrial"
     log = data / (trial_id + ".log")
@@ -156,7 +179,7 @@ def trial(mode, scratch, install, feed):
             raise RuntimeError(f"{mode} trial failed")
         if "PASS\n" in report:
             with (app / "Contents/Info.plist").open("rb") as file:
-                assert plistlib.load(file)["CFBundleVersion"] == ("17" if mode in ("failure", "withdrawn", "tampered") else "18")
+                assert plistlib.load(file)["CFBundleVersion"] == ("18" if mode in ("manual", "automatic") else "17")
             run("codesign", "--verify", "--deep", "--strict", app)
             return
         time.sleep(0.25)
@@ -164,11 +187,12 @@ def trial(mode, scratch, install, feed):
 
 
 def stop_trial(app):
-    binary = str(app / "Contents/MacOS" / APP[:-4])
+    binary = app / "Contents/MacOS" / APP[:-4]
+    executable_paths = {str(binary), str(binary.resolve())}
 
     def processes():
         rows = run("ps", "-axww", "-o", "pid=,comm=", capture_output=True, text=True).stdout.splitlines()
-        return [int(pid) for pid, path in (row.strip().split(maxsplit=1) for row in rows) if path == binary]
+        return [int(pid) for pid, path in (row.strip().split(maxsplit=1) for row in rows) if path in executable_paths]
 
     for sig in [None, signal.SIGTERM, signal.SIGKILL]:
         for pid in processes() if sig else []:
@@ -183,7 +207,7 @@ def stop_trial(app):
             time.sleep(0.1)
         else:
             return
-    raise RuntimeError("Could not stop test app " + binary)
+    raise RuntimeError(f"Could not stop test app {binary}")
 
 
 def main():
@@ -214,22 +238,29 @@ def run_trials(scratch):
             make_builds(scratch, feed, base)
             apps = Path.home() / "Applications"
             apps.mkdir(exist_ok=True)
-            for mode in ["manual", "automatic", "failure", "withdrawn", "tampered"]:
+            for mode in ["manual", "automatic", "failure", "withdrawn", "tampered", "invalid-feed",
+                         "disk-image", "replacement", "checks-off"]:
                 server.mode = mode
                 server.feed_requests = 0
                 server.downloads = 0
+                if mode == "disk-image":
+                    trial(mode, scratch, None, feed)
+                    assert server.feed_requests == server.downloads == 0, mode
+                    continue
                 with tempfile.TemporaryDirectory(prefix="Inkpluck update trial ", dir=apps) as install:
                     try:
                         trial(mode, scratch, Path(install), feed)
-                        if mode in ("failure", "withdrawn"):
-                            assert server.feed_requests >= 2 and server.downloads == 0, mode
-                        if mode == "tampered":
-                            assert server.downloads == 1
                     finally:
                         stop_trial(Path(install) / APP)
+                if mode in ("failure", "withdrawn", "invalid-feed", "replacement"):
+                    assert server.feed_requests >= 2 and server.downloads == 0, mode
+                if mode in ("manual", "automatic", "tampered"):
+                    assert server.downloads == 1, mode
+                if mode == "checks-off":
+                    assert server.feed_requests == 1 and server.downloads == 0, mode
         finally:
             server.shutdown()
-    print("Passed both signed Sparkle DMG upgrades, latest-version, retry, withdrawal and damaged-archive checks.", flush=True)
+    print("Passed both signed Sparkle DMG upgrades and all updater edge-case trials.", flush=True)
 
 
 if __name__ == "__main__":

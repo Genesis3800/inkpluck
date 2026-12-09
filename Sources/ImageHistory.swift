@@ -284,8 +284,8 @@ final class ImageHistory {
 
     func checkClipboard() { monitor?.checkNow() }
     func pauseCaptureForUpdate() async {
-        // Finish anything that could evict the edited row before making the final checkpoint.
-        monitor?.checkNow()
+        // Leave unread clipboard images for the relaunched app. Drain captures already queued
+        // before checkpointing the edited row.
         monitor?.suspendedForUpdate = true
         await withCheckedContinuation { completion in
             guard let commands, case .enqueued = commands.yield(.drain(completion)) else {

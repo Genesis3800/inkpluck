@@ -85,7 +85,7 @@ private struct PanelToolbar: View {
     let textInputFocused: Bool
     let openSettings: () -> Void
     let openFullView: () -> Void
-    @State private var showingOffer = false
+    @State private var presentedOffer: UpdateOffer?
     @State private var showingSourceNotice = false
 
     var body: some View {
@@ -105,22 +105,22 @@ private struct PanelToolbar: View {
             }
             .disabled(model.result == nil)
             .help("Open this image in a resizable Inkpluck window")
-            if let updates, let version = updates.availableVersion {
-                Button { showingOffer = true } label: {
+            if let updates, let offer = presentedOffer ?? updates.availableUpdate {
+                Button { presentedOffer = offer } label: {
                     Label("Update available", systemImage: "arrow.down.circle")
                 }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.plain)
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(.tint)
-                .help("Inkpluck \(version) is available")
-                .popover(isPresented: $showingOffer, arrowEdge: .bottom) {
+                .help("Inkpluck \(offer.displayVersion) is available")
+                .popover(item: $presentedOffer, arrowEdge: .bottom) { displayedOffer in
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 10) {
                             Image(nsImage: NSApplication.shared.applicationIconImage)
                                 .resizable().frame(width: 36, height: 36).accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Inkpluck \(version) is available").font(.headline)
+                                Text("Inkpluck \(displayedOffer.displayVersion) is available").font(.headline)
                                 if let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
                                     Text("You’re using \(current).").font(.caption).foregroundStyle(.secondary)
                                 }
@@ -130,12 +130,12 @@ private struct PanelToolbar: View {
                             .fixedSize(horizontal: false, vertical: true)
                         HStack {
                             Spacer()
-                            Button("Later") { showingOffer = false }
+                            Button("Later") { presentedOffer = nil }
                                 .keyboardShortcut(.cancelAction)
                             Button("Install and Relaunch") {
-                                showingOffer = false
+                                presentedOffer = nil
                                 dismiss()
-                                updates.installOfferedUpdate()
+                                updates.installOfferedUpdate(build: displayedOffer.build)
                             }
                             .buttonStyle(.borderedProminent)
                         }
@@ -160,7 +160,7 @@ private struct PanelToolbar: View {
                         showingSourceNotice = true
                     }
                 }
-                .disabled(updates?.canCheck == false && updates?.availableVersion == nil)
+                .disabled(updates?.canCheck == false && updates?.availableUpdate == nil)
                 Button("Settings…", action: openSettings)
                     .keyboardShortcut(",", modifiers: .command)
                 Button("Quit Inkpluck") { NSApp.terminate(nil) }

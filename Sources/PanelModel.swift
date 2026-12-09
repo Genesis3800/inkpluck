@@ -228,7 +228,10 @@ final class PanelModel {
     }
 
     private func discardRemovedImages(_ removed: Set<UUID>, clearAll: Bool) {
-        if clearAll || loadingHistoryID.map(removed.contains) == true { invalidateWork() }
+        if clearAll || loadingHistoryID.map(removed.contains) == true {
+            invalidateWork()
+            finishUpdateRestoration()
+        }
         guard clearAll || activeHistoryID.map(removed.contains) == true else { return }
         geometryTask?.cancel()
         geometryTask = nil

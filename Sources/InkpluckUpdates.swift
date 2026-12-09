@@ -7,7 +7,7 @@ import Sparkle
 final class InkpluckUpdates: UpdateChecking {
     private(set) var canCheck = false
     private(set) var automaticChecks = false
-    private(set) var availableVersion: String?
+    fileprivate(set) var availableUpdate: UpdateOffer?
     private(set) var didJustUpdate: Bool
 
     @ObservationIgnored var prepareForRelaunch: (() throws -> Void)?
@@ -45,6 +45,8 @@ final class InkpluckUpdates: UpdateChecking {
 
     func start() {
         guard observations.isEmpty && startupError == nil else { return }
+        // An old Sparkle preference can otherwise override the feed embedded in this build.
+        _ = updater.clearFeedURLFromUserDefaults()
         do {
             try updater.start()
         } catch {
@@ -57,6 +59,9 @@ final class InkpluckUpdates: UpdateChecking {
             updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor in self?.refresh() }
             },
+            updater.observe(\.sessionInProgress, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor in self?.refresh() }
+            },
             updater.observe(\.automaticallyChecksForUpdates, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor in self?.refresh() }
             }
@@ -67,6 +72,11 @@ final class InkpluckUpdates: UpdateChecking {
     private func refresh() {
         canCheck = updater.canCheckForUpdates
         automaticChecks = updater.automaticallyChecksForUpdates
+        // Sparkle also opens brief scheduling sessions which do not finish an update cycle.
+        if canCheck, !updater.sessionInProgress, let next = queuedRequest {
+            queuedRequest = nil
+            request(next)
+        }
     }
 
     func setAutomaticChecks(_ enabled: Bool) {
@@ -83,13 +93,12 @@ final class InkpluckUpdates: UpdateChecking {
         }
     }
 
-    func installOfferedUpdate() {
-        guard let build = driver.offeredBuild else { return }
+    func installOfferedUpdate(build: String) {
         request(.install(build))
     }
 
     private func request(_ request: UserRequest) {
-        if updater.sessionInProgress && (availableVersion != nil || !updater.canCheckForUpdates) {
+        if updater.sessionInProgress && (availableUpdate != nil || !updater.canCheckForUpdates) {
             // The user can click the arrow as Sparkle is finishing a scheduled check.
             queuedRequest = request
             return
@@ -99,16 +108,13 @@ final class InkpluckUpdates: UpdateChecking {
     }
 
     fileprivate func finishCycle(retry: Bool) {
-        let next = retry ? .check : queuedRequest
-        queuedRequest = nil
-        if let next { request(next) }
+        if retry { queuedRequest = .check }
+        refresh()
     }
 
     func acknowledgeUpdate() {
         didJustUpdate = false
     }
-
-    fileprivate func offer(_ version: String?) { availableVersion = version }
 
     fileprivate func willInstall(build: String) {
         UserDefaults.standard.set(build, forKey: Self.expectedBuildKey)
@@ -121,7 +127,6 @@ final class InkpluckUpdates: UpdateChecking {
 private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUUpdaterDelegate {
     weak var owner: InkpluckUpdates?
     private var retryAfterError = false
-    fileprivate private(set) var offeredBuild: String?
     fileprivate var requestedBuild: String?
     private var authorizedBuild: String?
     private var finishingEditor = false
@@ -158,11 +163,17 @@ private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUU
     }
 
     private func setOffer(_ item: SUAppcastItem?) {
-        offeredBuild = item?.versionString
-        owner?.offer(item?.displayVersionString)
+        owner?.availableUpdate = item.map { UpdateOffer(build: $0.versionString, displayVersion: $0.displayVersionString) }
     }
 
     func updaterDidNotFindUpdate(_ updater: SPUUpdater) { setOffer(nil) }
+
+    func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+        // The user can turn off automatic checks after Sparkle schedules its timer.
+        if updateCheck == .updatesInBackground, !updater.automaticallyChecksForUpdates {
+            throw CocoaError(.userCancelled)
+        }
+    }
 
     private func confirmInstall(of item: SUAppcastItem) -> Bool {
         let alert = NSAlert()
@@ -240,10 +251,18 @@ private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUU
 
     override func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
         resumeEditor()
+        let details = error as NSError
+        let locationErrors: [SUError] = [.runningFromDiskImageError, .runningTranslocated]
+        if details.domain == SUSparkleErrorDomain, locationErrors.contains(where: { Int($0.rawValue) == details.code }) {
+            // Retrying from the same read-only location cannot work. Sparkle explains how to move the app.
+            super.showUpdaterError(error, acknowledgement: acknowledgement)
+            return
+        }
         super.dismissUpdateInstallation()
         let alert = NSAlert()
         alert.messageText = authorizedBuild == nil ? "Couldn’t check for updates" : "Couldn’t install the update"
-        alert.informativeText = error.localizedDescription
+        alert.informativeText = [details.localizedDescription, details.localizedRecoverySuggestion]
+            .compactMap { $0 }.joined(separator: "\n\n")
         alert.addButton(withTitle: "Try Again")
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         NSApp.activate()
