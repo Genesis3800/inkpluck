@@ -210,6 +210,10 @@ extension HistoryChecks {
                     total += Int64(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
                 }
             }
+            let database = directory.appending(path: "search-v1.sqlite")
+            if FileManager.default.fileExists(atPath: database.path) {
+                total += Int64(try database.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            }
             return total
         }
 
@@ -234,7 +238,10 @@ extension HistoryChecks {
             model.opened()
             try await wait("copied image") { model.historyEntries.count == count }
         }
-        try expect(model.storageBytes == diskUsage(), "Storage usage matches the saved originals, thumbnails, and edits on disk")
+        try await wait("search storage accounting") {
+            model.historySearch?.indexedCount == model.historyEntries.count && model.storageBytes == (try? diskUsage())
+        }
+        try expect(model.storageBytes == diskUsage(), "Storage usage matches the saved originals, thumbnails, edits, and OCR index on disk")
 
         await model.requestImageLimit(2)
         try expect(model.storageConfirmation?.removedCount == 3 && model.imageLimit == 27,
@@ -254,6 +261,7 @@ extension HistoryChecks {
         try expect(model.imageLimit == 2 && model.historyEntries.map(\.id) == keep &&
                    model.activeHistoryID == old.id && model.selectionText == "edited",
                    "Confirmed trim retains the newest images and the open editor with its edits")
+        try await wait("size after trim") { model.storageBytes == (try? diskUsage()) }
         try expect(model.storageBytes == diskUsage(), "Trimming releases the removed images’ disk usage")
 
         await model.setAutomaticCollection(false)
@@ -300,6 +308,7 @@ extension HistoryChecks {
         await reopened.confirmStorageChange()
         try expect(reopened.historyEntries.isEmpty && reopened.result == nil && !reopened.canCopyAll && board.changeCount == boardVersion,
                    "Confirmed Clear empties history and closes the editor while preserving the clipboard")
+        try await wait("clear search storage") { reopened.storageBytes == 0 }
         try expect(reopened.storageBytes == 0 && diskUsage() == 0, "Clearing removes saved images, thumbnails, and edits from disk")
         await reopened.finishHistory()
 
@@ -323,7 +332,7 @@ extension HistoryChecks {
                    "A custom limit above 20 is honored by both the sidebar and the persisted archive")
     }
 
-    private static func checkMaximum(_ pixels: CGImage, directory: URL) async throws {
+    static func seedArchive(_ pixels: CGImage, directory: URL, count: Int, limit: Int) async throws -> [UUID] {
         let store = HistoryStore(directory: directory)
         guard let seed = try await store.insert(pixels, at: .distantPast) else { throw HistoryFailure("Missing legacy image") }
         let index = directory.appending(path: "index.json")
@@ -331,19 +340,30 @@ extension HistoryChecks {
         var records = archive["entries"] as! [[String: Any]]
         let files = FileManager.default
         let seedFolder = directory.appending(path: "entry-\(seed.id)")
-        // Build a legacy 501-entry archive cheaply using immutable fixture payloads.
-        for number in 1...500 {
+        // Share immutable fixture pixels so large history tests stay inexpensive.
+        var ids = [seed.id]
+        for number in 1..<count {
             let id = UUID()
             let folder = directory.appending(path: "entry-\(id)")
             try files.createDirectory(at: folder, withIntermediateDirectories: false)
             for name in ["image.png", "thumbnail.png"] {
                 try files.linkItem(at: seedFolder.appending(path: name), to: folder.appending(path: name))
             }
+            ids.append(id)
             records.append(["id": id.uuidString, "date": Double(number), "fingerprint": "fixture-\(number)"])
         }
         archive["entries"] = Array(records.reversed())
-        archive["preferences"] = ["limit": 1000, "isPaused": false]
+        archive["preferences"] = ["limit": limit, "isPaused": false]
         try JSONSerialization.data(withJSONObject: archive).write(to: index, options: .atomic)
+        return ids
+    }
+
+    private static func checkMaximum(_ pixels: CGImage, directory: URL) async throws {
+        let ids = try await seedArchive(pixels, directory: directory, count: 501, limit: 1000)
+        let seedID = ids[0]
+        let index = directory.appending(path: "index.json")
+        let seedFolder = directory.appending(path: "entry-\(seedID)")
+        let store = HistoryStore(directory: directory)
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: store)
@@ -373,7 +393,7 @@ extension HistoryChecks {
         board.clearContents()
         let source = try Data(contentsOf: seedFolder.appending(path: "image.png"))
         guard board.setData(source, forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
-        try await wait("legacy duplicate promotion") { model.historyEntries.first?.id == seed.id }
+        try await wait("legacy duplicate promotion") { model.historyEntries.first?.id == seedID }
         try expect(model.historyEntries.count == 501, "Promoting a duplicate preserves all legacy rows in the sidebar")
         await model.requestImageLimit(499)
         try expect(model.storageConfirmation?.removedCount == 2, "Trimming 501 images to 499 previews two removals")

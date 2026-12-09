@@ -13,6 +13,7 @@ final class ImageHistory {
     private(set) var isPaused = false
     private(set) var usedBytes: Int64 = 0
     private(set) var isReady = false
+    let search: HistorySearch
 
     private let store: HistoryStore
     private let pasteboard: NSPasteboard
@@ -53,6 +54,7 @@ final class ImageHistory {
 
     init(store: HistoryStore, pasteboard: NSPasteboard) {
         self.store = store
+        self.search = HistorySearch(store: store)
         self.pasteboard = pasteboard
         self.access = pasteboard.accessBehavior
     }
@@ -111,15 +113,21 @@ final class ImageHistory {
                 case .initial(let index):
                     publish(index)
                     entriesChanged()
+                    await search.refreshStorageUsage()
                 case .inserted(let entry):
                     merge(entry)
                     entriesChanged()
+                    await search.refreshStorageUsage()
                 case .changed(let index, let outcome, let completion):
                     publish(index)
+                    search.reloadIndex()
                     entriesChanged()
+                    await search.refreshStorageUsage()
                     completion.resume(returning: outcome)
                 case .changeFailed(let index, let error, let completion):
                     if let index { publish(index); entriesChanged() }
+                    search.reloadIndex()
+                    await search.refreshStorageUsage()
                     completion.resume(throwing: error)
                 case .paused(let settings, let request, let completion):
                     if pauseRequest == request {
@@ -166,6 +174,7 @@ final class ImageHistory {
 
     private func publish(_ snapshot: HistoryStore.Snapshot) {
         entries = snapshot.entries
+        search.updateEntries(entries.map(\.id))
         preferredID = snapshot.activeID
         limit = snapshot.settings.limit
         isPaused = snapshot.settings.isPaused
@@ -204,6 +213,7 @@ final class ImageHistory {
             editedSizes.removeValue(forKey: evicted)
             if preferredID == evicted { preferredID = nil }
         }
+        search.updateEntries(entries.map(\.id))
     }
 
     func plan(_ change: HistoryChange) -> HistoryChangePlan { change.plan(for: entries.map(\.id)) }
@@ -245,6 +255,7 @@ final class ImageHistory {
     func requestAccess() { monitor?.requestAccess() }
 
     func stopCapturing() -> Task<Void, Never>? {
+        search.stop()
         if let monitor {
             monitor.checkNow()
             monitor.stop()

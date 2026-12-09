@@ -170,6 +170,7 @@ final class HistoryStore: Sendable {
     }
     private let membership = Mutex<(version: FileVersion, ids: Set<UUID>)?>(nil)
     private var indexURL: URL { directory.appending(path: "index.json") }
+    private var transcripts: TranscriptIndex { TranscriptIndex(directory: directory) }
 
     init(directory: URL? = nil) {
         // Preserve the original on-disk location for installs made under the PicTexter name.
@@ -313,6 +314,32 @@ final class HistoryStore: Sendable {
         return try Self.readImage(entryDirectory(id).appending(path: "image.png"))
     }
 
+    func indexedTranscriptIDs() throws -> Set<UUID> {
+        try transcripts.indexedIDs { FileManager.default.fileExists(atPath: entryDirectory($0).path) }
+    }
+
+    func searchTranscriptIDs(_ normalizedQuery: String) throws -> Set<UUID> {
+        try transcripts.matches(normalizedQuery)
+    }
+
+    func saveTranscript(_ original: String, for id: UUID) throws -> Bool {
+        try saveNormalizedTranscript(TranscriptIndex.normalize(original), for: id) != .removed
+    }
+
+    func saveNormalizedTranscript(_ normalized: String, for id: UUID) throws -> TranscriptIndex.WriteResult {
+        guard try withIndexLock({ try contains(id) }) else { return .removed }
+        // Release the editor's history lock before SQLite I/O. Verify membership again via the
+        // immutable entry directory under the search lock, shared with trim/Clear History.
+        return try transcripts.save(normalized, id: id) {
+            FileManager.default.fileExists(atPath: entryDirectory(id).path)
+        }
+    }
+
+    func transcriptIndexFile() throws -> (bytes: Int64, inode: UInt64?) {
+        let info = try fileInfo(atPath: transcripts.url.path)
+        return (info?.st_size ?? 0, info?.st_ino)
+    }
+
     func selection(for id: UUID) throws -> SavedSelection {
         try withIndexLock {
             let file = draftURL(id)
@@ -356,11 +383,7 @@ final class HistoryStore: Sendable {
     }
 
     private func indexVersion() throws -> FileVersion? {
-        var info = stat()
-        guard stat(indexURL.path, &info) == 0 else {
-            if errno == ENOENT { return nil }
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
+        guard let info = try fileInfo(atPath: indexURL.path) else { return nil }
         return FileVersion(inode: info.st_ino, seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
     }
 
@@ -436,11 +459,15 @@ final class HistoryStore: Sendable {
             index.pendingRemoval = RemovalIntent(ids: ids, settingsAfterRemoval: settings,
                                                  clearing: clearing, addedID: addedID)
             try writeIndex(index)
-            for id in ids {
-                let folder = entryDirectory(id)
-                if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
+            try transcripts.removing(ids, clear: clearing) {
+                for id in ids {
+                    let folder = entryDirectory(id)
+                    if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
+                }
             }
             index.pendingRemoval = nil
+        } else if clearing {
+            try transcripts.removing([], clear: true) {}
         }
         index.preferences = settings
         index.entries.removeAll { ids.contains($0.id) }
@@ -467,12 +494,16 @@ final class HistoryStore: Sendable {
     private func fileSize(_ url: URL) throws -> Int64 { try fileSize(atPath: url.path) }
 
     private func fileSize(atPath path: String) throws -> Int64 {
+        try fileInfo(atPath: path)?.st_size ?? 0
+    }
+
+    private func fileInfo(atPath path: String) throws -> stat? {
         var info = stat()
         guard stat(path, &info) == 0 else {
-            if errno == ENOENT { return 0 }
+            if errno == ENOENT { return nil }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        return info.st_size
+        return info
     }
 
     private func byteCount(for id: UUID) throws -> Int64 {

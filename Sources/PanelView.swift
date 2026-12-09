@@ -2,6 +2,11 @@ import Accessibility
 import AppKit
 import SwiftUI
 
+enum PanelInput: Hashable {
+    case historySearch
+    case fragment(UUID)
+}
+
 struct PanelView: View {
     let model: PanelModel
     var openSettings: (SettingsPane) -> Void = { _ in }
@@ -9,7 +14,8 @@ struct PanelView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var panelOpen = false
     @State private var screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1024, height: 768)
-    @FocusState private var editingFragment: UUID?
+    @State private var historyStripHeight: CGFloat = 150
+    @FocusState private var editing: PanelInput?
 
     var body: some View {
         let available = screenSize.width - 16
@@ -19,12 +25,15 @@ struct PanelView: View {
         let layout = useStrip ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         layout {
             if model.hasHistory {
-                HistorySidebar(model: model, horizontal: useStrip, manageHistory: { showSettings(.storage) })
+                HistorySidebar(model: model, horizontal: useStrip, editing: $editing, manageHistory: { showSettings(.storage) })
                     .frame(width: useStrip ? reviewWidth : sidebarWidth)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        if useStrip { historyStripHeight = height }
+                    }
                 Divider()
             }
-            ReviewPane(model: model, width: reviewWidth, screenHeight: screenSize.height - (useStrip ? 112 : 0),
-                       editing: $editingFragment, openSettings: { showSettings(.general) },
+            ReviewPane(model: model, width: reviewWidth, screenHeight: screenSize.height - (useStrip ? historyStripHeight : 0),
+                       editing: $editing, openSettings: { showSettings(.general) },
                        openFullView: {
                            openFullView()
                            dismiss()
@@ -32,13 +41,13 @@ struct PanelView: View {
                 .frame(width: reviewWidth)
         }
         .fixedSize(horizontal: false, vertical: true)
-        .onPasteCommand(of: editingFragment == nil ? ImageImport.acceptedTypes : [], perform: model.paste)
+        .onPasteCommand(of: editing == nil ? ImageImport.acceptedTypes : [], perform: model.paste)
         .background {
             PanelVisibility(changed: setOpen, openSettings: { showSettings(.general) })
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
-        .onChange(of: model.mode) { _, _ in editingFragment = nil }
-        .onChange(of: model.activeHistoryID) { _, _ in editingFragment = nil }
+        .onChange(of: model.mode) { _, _ in if case .fragment = editing { editing = nil } }
+        .onChange(of: model.activeHistoryID) { _, _ in if case .fragment = editing { editing = nil } }
         .onDisappear { setOpen(false) }
     }
 
@@ -57,7 +66,7 @@ struct PanelView: View {
             }
             model.opened()
         } else {
-            editingFragment = nil
+            editing = nil
             model.dismissed()
         }
     }
@@ -67,7 +76,7 @@ private struct ReviewPane: View {
     let model: PanelModel
     let width: CGFloat
     let screenHeight: CGFloat
-    let editing: FocusState<UUID?>.Binding
+    let editing: FocusState<PanelInput?>.Binding
     let openSettings: () -> Void
     let openFullView: () -> Void
 
@@ -127,7 +136,7 @@ private struct ReviewPane: View {
 
 struct CopyFooter: View {
     let model: PanelModel
-    let editing: FocusState<UUID?>.Binding
+    let editing: FocusState<PanelInput?>.Binding
 
     var body: some View {
         HStack(spacing: 10) {
@@ -228,7 +237,7 @@ struct PanelContent: View {
     let mode: ResultViewMode
     let width: CGFloat
     let screenHeight: CGFloat
-    let editing: FocusState<UUID?>.Binding
+    let editing: FocusState<PanelInput?>.Binding
     var openFullView: (() -> Void)?
     var zoom: CanvasZoom?
 

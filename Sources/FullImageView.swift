@@ -48,7 +48,7 @@ final class FullViewPresenter: NSObject, NSWindowDelegate {
 struct FullImageView: View {
     let model: PanelModel
     @State private var zoom = CanvasZoom()
-    @FocusState private var editing: UUID?
+    @FocusState private var editing: PanelInput?
 
     var body: some View {
         VStack(spacing: 0) {

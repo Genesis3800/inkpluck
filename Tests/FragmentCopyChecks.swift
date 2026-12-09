@@ -90,7 +90,10 @@ struct FragmentCopyChecks {
         NSApplication.shared.setActivationPolicy(.prohibited)
         Task { @MainActor in
             do {
-                if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "settings" {
+                if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "search" {
+                    try await SearchChecks.run(fixture: URL(fileURLWithPath: CommandLine.arguments[1]),
+                                               directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "settings" {
                     try await HistoryChecks.settings(fixture: CommandLine.arguments[1],
                                                      directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4 {

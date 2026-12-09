@@ -4,7 +4,7 @@
 
 # Inkpluck
 
-Select text in screenshots, check it against magnified crops, and copy edited fragments in the order you selected them.
+Search your screenshot history by its text. Select fragments, check them against magnified crops, and copy your edits in selection order.
 
 ## Build and install
 

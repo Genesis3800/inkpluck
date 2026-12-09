@@ -1,0 +1,188 @@
+import Darwin
+import Foundation
+import SQLite3
+
+/// A rebuildable, on-device cache of original OCR. Keep queries off the history lock used by editors.
+struct TranscriptIndex: Sendable {
+    enum WriteResult { case inserted, existing, removed }
+
+    struct CacheReset: LocalizedError {
+        var errorDescription: String? { "The screenshot search index needs to be rebuilt." }
+    }
+
+    let directory: URL
+    var url: URL { directory.appending(path: "search-v1.sqlite") }
+
+    static func normalize(_ text: String) -> String {
+        text.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+            .precomposedStringWithCanonicalMapping
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    func indexedIDs(keeping exists: (UUID) -> Bool) throws -> Set<UUID> {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
+        return try withLock {
+            guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+            let indexed = try readIDs(query: nil)
+            // An older Inkpluck can remove images without knowing about the search cache.
+            let orphans = indexed.filter { !exists($0) }
+            if !orphans.isEmpty { try removeRows(orphans, clear: orphans.count == indexed.count) }
+            return indexed.subtracting(orphans)
+        }
+    }
+
+    func matches(_ query: String) throws -> Set<UUID> {
+        guard !query.isEmpty, FileManager.default.fileExists(atPath: directory.path) else { return [] }
+        return try withLock {
+            guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+            return try readIDs(query: query)
+        }
+    }
+
+    private func readIDs(query: String?) throws -> Set<UUID> {
+        do { return try Database(url).ids(query: query) }
+        catch let error as Database.Failure where error.isCorrupt {
+            try discardDatabase()
+            throw CacheReset()
+        }
+    }
+
+    func save(_ text: String, id: UUID, ifPresent: () -> Bool) throws -> WriteResult {
+        try withLock {
+            guard ifPresent() else { return .removed }
+            do { return try Database(url).insert(text, id: id) }
+            catch let error as Database.Failure where error.isCorrupt {
+                try discardDatabase()
+                throw CacheReset()
+            }
+        }
+    }
+
+    /// Serialize cache deletion and removal of the corresponding image directories with OCR commits.
+    func removing(_ ids: Set<UUID>, clear: Bool, removeImages: () throws -> Void) throws {
+        try withLock {
+            try removeRows(ids, clear: clear)
+            try removeImages()
+        }
+    }
+
+    private func removeRows(_ ids: Set<UUID>, clear: Bool) throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        if clear {
+            try discardDatabase()
+        } else {
+            do { try Database(url).remove(ids) }
+            catch let error as Database.Failure where error.isCorrupt { try discardDatabase() }
+        }
+    }
+
+    private func discardDatabase() throws {
+        // All connections are scoped to one operation and use SQLite's rollback journal.
+        for path in [url.path + "-journal", url.path] where FileManager.default.fileExists(atPath: path) {
+            try FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    private func withLock<T>(_ body: () throws -> T) throws -> T {
+        let lock = open(directory.appending(path: ".search-lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(lock) }
+        while flock(lock, LOCK_EX) != 0 {
+            if errno != EINTR { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        return try body()
+    }
+
+    private final class Database {
+        struct Failure: Error {
+            let code: Int32
+            var isCorrupt: Bool { code == SQLITE_CORRUPT || code == SQLITE_NOTADB }
+        }
+
+        private let handle: OpaquePointer
+
+        init(_ url: URL) throws {
+            let new = !FileManager.default.fileExists(atPath: url.path)
+            var opened: OpaquePointer?
+            let status = sqlite3_open_v2(url.path, &opened, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nil)
+            guard status == SQLITE_OK, let opened else {
+                sqlite3_close(opened)
+                throw Failure(code: status)
+            }
+            handle = opened
+            // FULL auto-vacuum gives disk space back on eviction; secure_delete also clears free cells.
+            // CREATE IF NOT EXISTS recovers a file left empty by an interrupted first save.
+            if new { try execute("PRAGMA page_size=1024; PRAGMA auto_vacuum=FULL") }
+            try execute("PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS transcript (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+        }
+
+        deinit { sqlite3_close(handle) }
+
+        private func execute(_ sql: String) throws {
+            let result = sqlite3_exec(handle, sql, nil, nil, nil)
+            guard result == SQLITE_OK else { throw Failure(code: result) }
+        }
+
+        private func withStatement<T>(_ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
+            var statement: OpaquePointer?
+            let result = sqlite3_prepare_v2(handle, sql, -1, &statement, nil)
+            guard result == SQLITE_OK, let statement else { throw Failure(code: result) }
+            defer { sqlite3_finalize(statement) }
+            return try body(statement)
+        }
+
+        private func bind(_ value: String, at index: Int32, to statement: OpaquePointer) throws {
+            let result = sqlite3_bind_text64(statement, index, value, UInt64(value.utf8.count),
+                                             unsafeBitCast(-1, to: sqlite3_destructor_type.self), UInt8(SQLITE_UTF8))
+            guard result == SQLITE_OK else { throw Failure(code: result) }
+        }
+
+        private func finish(_ statement: OpaquePointer) throws {
+            let result = sqlite3_step(statement)
+            guard result == SQLITE_DONE else { throw Failure(code: result) }
+        }
+
+        func insert(_ text: String, id: UUID) throws -> WriteResult {
+            try withStatement("INSERT INTO transcript (id, body) VALUES (?, ?) ON CONFLICT(id) DO NOTHING") { statement in
+                try bind(id.uuidString, at: 1, to: statement)
+                try bind(text, at: 2, to: statement)
+                try finish(statement)
+                return sqlite3_changes(handle) == 1 ? .inserted : .existing
+            }
+        }
+
+        func ids(query: String?) throws -> Set<UUID> {
+            // Both inputs are normalized UTF-8. A literal byte search avoids counting Unicode
+            // character positions that the sidebar never uses.
+            if query != nil { try execute("PRAGMA mmap_size=16777216") }
+            let sql = query == nil ? "SELECT id FROM transcript"
+                : "SELECT id FROM transcript WHERE instr(CAST(body AS BLOB), CAST(? AS BLOB)) > 0"
+            return try withStatement(sql) { statement in
+                if let query { try bind(query, at: 1, to: statement) }
+                var ids: Set<UUID> = []
+                var result = sqlite3_step(statement)
+                while result == SQLITE_ROW {
+                    if let raw = sqlite3_column_text(statement, 0), let id = UUID(uuidString: String(cString: raw)) {
+                        ids.insert(id)
+                    }
+                    result = sqlite3_step(statement)
+                }
+                guard result == SQLITE_DONE else { throw Failure(code: result) }
+                return ids
+            }
+        }
+
+        func remove(_ ids: Set<UUID>) throws {
+            try execute("BEGIN IMMEDIATE")
+            // Closing this connection rolls back if any deletion fails.
+            try withStatement("DELETE FROM transcript WHERE id = ?") { statement in
+                for id in ids {
+                    sqlite3_reset(statement)
+                    try bind(id.uuidString, at: 1, to: statement)
+                    try finish(statement)
+                }
+            }
+            try execute("COMMIT")
+        }
+    }
+}

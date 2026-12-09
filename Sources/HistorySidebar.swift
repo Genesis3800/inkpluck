@@ -4,10 +4,11 @@ import SwiftUI
 struct HistorySidebar: View {
     let model: PanelModel
     let horizontal: Bool
+    let editing: FocusState<PanelInput?>.Binding
     var manageHistory: () -> Void = {}
 
     var body: some View {
-        let entries = model.historyEntries
+        let entries = model.filteredHistoryEntries
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 4) {
                 Text("Image history").font(.headline)
@@ -18,9 +19,15 @@ struct HistorySidebar: View {
                         .accessibilityLabel("\(entries.count) images")
                 }
             }
-            if entries.isEmpty {
+            if let search = model.historySearch {
+                HistorySearchField(search: search, editing: editing)
+                if search.isFiltering && !model.historyEntries.isEmpty {
+                    HistorySearchStatus(search: search, hasMatches: !entries.isEmpty)
+                }
+            }
+            if model.historyEntries.isEmpty {
                 Text("No images yet").font(.caption).foregroundStyle(.secondary)
-            } else {
+            } else if !entries.isEmpty {
                 ScrollViewReader { proxy in
                     ScrollView(horizontal ? .horizontal : .vertical) {
                         if horizontal {
@@ -31,12 +38,15 @@ struct HistorySidebar: View {
                     }
                     .scrollBounceBehavior(.basedOnSize)
                     .onAppear {
-                        if let active = model.activeHistoryID { proxy.scrollTo(active) }
+                        if model.historySearch?.isFiltering != true, let active = model.activeHistoryID {
+                            proxy.scrollTo(active)
+                        }
                     }
                     .onChange(of: model.activeHistoryID) { _, active in
                         if let active { proxy.scrollTo(active) }
                     }
                 }
+                .id(model.historySearch?.query)
                 .frame(height: horizontal ? 59 : nil)
             }
             if !horizontal { Spacer(minLength: 0) }
@@ -73,9 +83,70 @@ struct HistorySidebar: View {
     private func thumbnails(_ entries: [HistoryEntry]) -> some View {
         ForEach(entries.enumerated(), id: \.element.id) { index, entry in
             HistoryThumbnail(entry: entry, position: index + 1, horizontal: horizontal, selected: entry.id == model.activeHistoryID) {
+                editing.wrappedValue = nil
                 model.selectHistory(entry.id)
             }
         }
+    }
+}
+
+private struct HistorySearchField: View {
+    @Bindable var search: HistorySearch
+    let editing: FocusState<PanelInput?>.Binding
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "magnifyingglass").accessibilityHidden(true)
+            TextField("Search", text: $search.query)
+                .textFieldStyle(.plain)
+                .autocorrectionDisabled()
+                .focused(editing, equals: .historySearch)
+                .accessibilityLabel("Search screenshots")
+                .accessibilityIdentifier("historySearchField")
+            if !search.query.isEmpty {
+                Button {
+                    search.query = ""
+                    editing.wrappedValue = .historySearch
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Clear search")
+                .accessibilityIdentifier("clearHistorySearch")
+                .help("Clear search")
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(.background, in: RoundedRectangle(cornerRadius: 6))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(editing.wrappedValue == .historySearch ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator))
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct HistorySearchStatus: View {
+    let search: HistorySearch
+    let hasMatches: Bool
+
+    var body: some View {
+        Group {
+            if let issue = search.errorMessage {
+                Text(verbatim: issue)
+            } else if search.indexedCount + search.failedCount < search.totalCount {
+                Text("Indexing \(search.indexedCount) of \(search.totalCount)…")
+            } else if search.isSearching {
+                Text("Searching…")
+            } else if search.failedCount > 0 {
+                Text("Search incomplete (\(search.failedCount) unavailable)")
+            } else if !hasMatches {
+                Text("No matches")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
     }
 }
 
@@ -126,6 +197,7 @@ private struct HistoryThumbnail: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Image \(position), copied \(entry.date.formatted(date: .abbreviated, time: .standard))")
+        .accessibilityIdentifier("historyImage-\(entry.id.uuidString)")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(entry.thumbnail == nil ? "Image preview unavailable" : entry.date.formatted(date: .complete, time: .standard))
     }

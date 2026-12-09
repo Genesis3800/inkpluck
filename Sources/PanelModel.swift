@@ -112,6 +112,12 @@ final class PanelModel {
 
     var hasHistory: Bool { history != nil }
     var historyEntries: [HistoryEntry] { history?.entries ?? [] }
+    var historySearch: HistorySearch? { history?.search }
+    var filteredHistoryEntries: [HistoryEntry] {
+        guard let history, history.search.isFiltering else { return historyEntries }
+        let hits = history.search.matches
+        return history.entries.filter { hits.contains($0.id) }
+    }
     var needsHistoryTrim: Bool { historyEntries.count > HistorySettings.imageLimits.upperBound }
     var historyNotice: String? {
         if let notice = history?.notice { return notice }
@@ -130,7 +136,10 @@ final class PanelModel {
     func requestHistoryAccess() { history?.requestAccess() }
 
     var imageLimit: Int { history?.limit ?? 20 }
-    var storageBytes: Int64? { historySettingsReady ? history?.usedBytes : nil }
+    var storageBytes: Int64? {
+        guard let history, history.isReady else { return nil }
+        return history.usedBytes + history.search.storageBytes
+    }
     var automaticCollection: Bool { !(history?.isPaused ?? false) }
     var historySettingsReady: Bool { history?.isReady == true }
 
@@ -418,6 +427,7 @@ final class PanelModel {
         work?.cancel()
         work = nil
         phase = .idle
+        historySearch?.prioritizeEditor(false)
     }
 
     private func clearNotice() {
@@ -437,6 +447,7 @@ final class PanelModel {
             return
         }
         phase = .reading
+        historySearch?.prioritizeEditor(true)
         work = Task(name: "Import and recognize image") { [weak self] in
             guard !Task.isCancelled, let self else { return }
             defer {
@@ -444,6 +455,7 @@ final class PanelModel {
                 if !Task.isCancelled {
                     phase = .idle
                     work = nil
+                    historySearch?.prioritizeEditor(false)
                     if let automaticVersion { lastClipboardVersion = automaticVersion }
                 }
             }
@@ -454,6 +466,7 @@ final class PanelModel {
                 phase = .recognizing(image)
                 let analysis = try await Self.recognize(pixels)
                 try Task.checkCancellation()
+                if let id { historySearch?.offerOriginal(analysis.transcript, for: id) }
                 geometryTask?.cancel()
                 geometryTask = nil
                 let draft = id.flatMap { history?.draft(for: $0) } ?? SavedSelection()
@@ -515,7 +528,7 @@ final class PanelModel {
     }
 
     // Transfer the fresh analysis once. The main actor owns it for the rest of its lifetime.
-    @concurrent private static func recognize(_ pixels: CGImage) async throws -> sending ImageAnalysis {
+    @concurrent static func recognize(_ pixels: CGImage) async throws -> sending ImageAnalysis {
         try Task.checkCancellation()
         return try await ImageAnalyzer().analyze(pixels, orientation: .up, configuration: .init(.text))
     }

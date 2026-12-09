@@ -4,7 +4,7 @@ struct FragmentReview: View {
     let model: PanelModel
     let sourceScale: CGFloat
     let maxHeight: CGFloat
-    let editing: FocusState<UUID?>.Binding
+    let editing: FocusState<PanelInput?>.Binding
     @State private var cardsHeight: CGFloat = 157
 
     var body: some View {
@@ -15,7 +15,7 @@ struct FragmentReview: View {
                 Spacer()
                 if fragments.isEmpty {
                     Button("Undo", action: model.undoClearFragments)
-                        .keyboardShortcut("z", modifiers: .command)
+                        .keyboardShortcut(editing.wrappedValue == nil ? KeyboardShortcut("z", modifiers: .command) : nil)
                         .accessibilityIdentifier("undoClearFragments")
                         .help("Restore the cleared selections and their edits")
                 } else {
@@ -34,8 +34,13 @@ struct FragmentReview: View {
                     ScrollView {
                         LazyVGrid(columns: columns, spacing: 8) {
                             ForEach(fragments.enumerated(), id: \.element.id) { index, fragment in
+                                // A field can resign focus before SwiftUI redraws the card with its last edit.
+                                let text = Binding(
+                                    get: { model.fragments.first { $0.id == fragment.id }?.text ?? fragment.text },
+                                    set: { model.editFragment(fragment.id, text: $0) }
+                                )
                                 FragmentCard(fragment: fragment, number: index + 1, sourceScale: sourceScale,
-                                             editing: editing, edit: { model.editFragment(fragment.id, text: $0) },
+                                             editing: editing, text: text,
                                              remove: { model.removeFragment(fragment.id) })
                             }
                         }
@@ -57,8 +62,8 @@ private struct FragmentCard: View {
     let fragment: SelectedFragment
     let number: Int
     let sourceScale: CGFloat
-    let editing: FocusState<UUID?>.Binding
-    let edit: @MainActor (String) -> Void
+    let editing: FocusState<PanelInput?>.Binding
+    let text: Binding<String>
     let remove: () -> Void
 
     var body: some View {
@@ -87,13 +92,13 @@ private struct FragmentCard: View {
             MagnifiedSource(fragment: fragment, sourceScale: sourceScale)
                 .accessibilityLabel("Source for selection \(number), \(fragment.span.text)")
             Text("Text to copy").font(.caption2)
-            TextField("Text to copy", text: Binding(get: { fragment.text }, set: edit), axis: .vertical)
+            TextField("Text to copy", text: text, axis: .vertical)
                 .font(.system(.body, design: .monospaced))
                 .foregroundStyle(.primary)
                 .autocorrectionDisabled()
                 .lineLimit(1...2)
                 .textFieldStyle(.roundedBorder)
-                .focused(editing, equals: fragment.id)
+                .focused(editing, equals: .fragment(fragment.id))
                 .accessibilityLabel("Text to copy for selection \(number)")
         }
         .padding(8)
