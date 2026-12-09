@@ -254,6 +254,8 @@ def run_trials(scratch):
                         stop_trial(Path(install) / APP)
                 if mode in ("failure", "withdrawn", "invalid-feed", "replacement"):
                     assert server.feed_requests >= 2 and server.downloads == 0, mode
+                if mode == "withdrawn":
+                    assert server.feed_requests >= 3
                 if mode in ("manual", "automatic", "tampered"):
                     assert server.downloads == 1, mode
                 if mode == "checks-off":

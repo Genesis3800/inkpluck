@@ -98,9 +98,13 @@ final class InkpluckUpdates: UpdateChecking {
     }
 
     private func request(_ request: UserRequest) {
-        if updater.sessionInProgress && (availableUpdate != nil || !updater.canCheckForUpdates) {
-            // The user can click the arrow as Sparkle is finishing a scheduled check.
-            queuedRequest = request
+        if updater.sessionInProgress {
+            // A manual check may focus Sparkle's existing dialog. An install always needs its own recheck.
+            if case .check = request, availableUpdate == nil, updater.canCheckForUpdates {
+                updater.checkForUpdates()
+            } else {
+                queuedRequest = request
+            }
             return
         }
         if case .install(let build) = request { driver.requestedBuild = build }

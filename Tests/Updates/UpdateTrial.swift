@@ -125,7 +125,7 @@ enum UpdateTrial {
                     }
                     try log("Scheduled check offered 0.8.18 without a modal prompt")
                     if withdrawn {
-                        expectCurrentVersion(updates)
+                        expectCurrentVersion(updates, withdrawnBuild: offer.build)
                     } else if replacement {
                         observeWindows(until: "new consent for a replacement release") {
                             guard let later = findButton("Later"), findButton("Install and Relaunch") != nil else { return false }
@@ -241,12 +241,21 @@ enum UpdateTrial {
         visibleViews.compactMap { $0 as? NSButton }.first { $0.title == title && $0.isEnabled }
     }
 
-    private static func expectCurrentVersion(_ updates: InkpluckUpdates) {
+    private static func expectCurrentVersion(_ updates: InkpluckUpdates, withdrawnBuild: String? = nil) {
+        var pendingClick = withdrawnBuild
         observeWindows(until: "current-version feedback") {
             guard let close = findButton("OK") else { return false }
             let labels = visibleViews.compactMap { ($0 as? NSTextField)?.stringValue }
             guard labels.contains(where: { $0.localizedCaseInsensitiveContains("up to date") }) else { return false }
             guard updates.availableUpdate == nil else { throw Failure("A stale update is still offered") }
+            if let build = pendingClick {
+                pendingClick = nil
+                // Submit a popover's saved build while Sparkle is still displaying another check's result.
+                updates.installOfferedUpdate(build: build)
+                try log("Queued a withdrawn offer during the current-version dialog")
+                close.performClick(nil)
+                return false
+            }
             try log("Manual feedback: " + labels.filter { !$0.isEmpty }.joined(separator: " | "))
             close.performClick(nil)
             try log("PASS")
