@@ -177,9 +177,16 @@ final class PanelModel {
             while true {
                 switch try await history.apply(proposal) {
                 case .applied:
-                    if clearingHistory { discardRemovedImages(proposal, historyIsEmpty: history.entries.isEmpty) }
+                    if clearingHistory {
+                        discardRemovedImages(proposal.affectedIDs, clearAll: proposal.change == .clear || history.entries.isEmpty)
+                    }
                     return
                 case .stale(let updated):
+                    if clearingHistory {
+                        // Another copy may have already removed some of the confirmed images.
+                        let removed = proposal.affectedIDs.subtracting(history.entries.lazy.map(\.id))
+                        discardRemovedImages(removed, clearAll: history.entries.isEmpty)
+                    }
                     guard session == settingsSession else { return }
                     if !updated.affectedIDs.isEmpty {
                         storageConfirmation = StorageConfirmation(plan: updated)
@@ -194,10 +201,9 @@ final class PanelModel {
         }
     }
 
-    private func discardRemovedImages(_ plan: HistoryChangePlan, historyIsEmpty: Bool) {
-        let clearAll = plan.change == .clear || historyIsEmpty
-        if clearAll || loadingHistoryID.map(plan.affectedIDs.contains) == true { invalidateWork() }
-        guard clearAll || activeHistoryID.map(plan.affectedIDs.contains) == true else { return }
+    private func discardRemovedImages(_ removed: Set<UUID>, clearAll: Bool) {
+        if clearAll || loadingHistoryID.map(removed.contains) == true { invalidateWork() }
+        guard clearAll || activeHistoryID.map(removed.contains) == true else { return }
         geometryTask?.cancel()
         geometryTask = nil
         activeHistoryID = nil

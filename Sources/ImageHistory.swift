@@ -24,6 +24,9 @@ final class ImageHistory {
     @ObservationIgnored private var sizes: [UUID: Int64] = [:]
     @ObservationIgnored private var editedSizes: [UUID: HistoryStore.DraftSize] = [:]
     @ObservationIgnored private var pauseRequest: UUID?
+    // During a storage change, Full View can keep editing while the writer holds the archive lock.
+    @ObservationIgnored private var storageChangesInFlight = 0
+    @ObservationIgnored private var deferredDrafts: [UUID: SavedSelection] = [:]
 
     private struct Capture: Sendable {
         enum Source: Sendable {
@@ -219,10 +222,15 @@ final class ImageHistory {
     func plan(_ change: HistoryChange) -> HistoryChangePlan { change.plan(for: entries.map(\.id)) }
 
     func apply(_ plan: HistoryChangePlan) async throws -> HistoryChangeOutcome {
-        let version = HistoryClipboardVersion(pasteboard)
+        storageChangesInFlight += 1
+        defer {
+            storageChangesInFlight -= 1
+            if storageChangesInFlight == 0 { flushDeferredDrafts() }
+        }
         // Queue any available batch before removal, then distinguish a delivered batch
         // from an owner that has claimed the pasteboard but not advertised its images yet.
         if case .clearOldest = plan.change { monitor?.checkNow() }
+        let version = HistoryClipboardVersion(pasteboard)
         let delivered = monitor?.deliveredVersion == version.version
         return try await withCheckedThrowingContinuation { completion in
             guard let commands, case .enqueued = commands.yield(.change(plan, version, clipboardWasDelivered: delivered, .now, completion)) else {
@@ -259,6 +267,7 @@ final class ImageHistory {
     func requestAccess() { monitor?.requestAccess() }
 
     func stopCapturing() -> Task<Void, Never>? {
+        flushDeferredDrafts()
         search.stop()
         if let monitor {
             monitor.checkNow()
@@ -287,6 +296,7 @@ final class ImageHistory {
     func image(for id: UUID) async throws -> CGImage { try await store.image(for: id) }
 
     func draft(for id: UUID) -> SavedSelection {
+        if let draft = deferredDrafts[id] { return draft }
         do { return try store.selection(for: id) }
         catch {
             notice = "Couldn’t restore the saved selection. \(error.localizedDescription)"
@@ -295,12 +305,22 @@ final class ImageHistory {
     }
 
     func save(_ draft: SavedSelection, for id: UUID) {
+        if storageChangesInFlight > 0 { deferredDrafts[id] = draft }
+        else { persist(draft, for: id) }
+    }
+
+    private func persist(_ draft: SavedSelection, for id: UUID) {
         do {
             if let size = try store.saveSelection(draft, for: id) {
                 editedSizes[id] = size
                 if sizes[id] != nil { updateSize(size.bytes, for: id) }
             }
         } catch { notice = "Couldn’t save the selection. \(error.localizedDescription)" }
+    }
+
+    private func flushDeferredDrafts() {
+        for (id, draft) in deferredDrafts { persist(draft, for: id) }
+        deferredDrafts.removeAll()
     }
 
     func activate(_ id: UUID?) {

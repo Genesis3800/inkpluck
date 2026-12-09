@@ -220,6 +220,7 @@ extension HistoryChecks {
         try await checkDeletionFailure(pixels, directory: directory.appending(path: "protected"))
         try await checkLegacySelections(pixels, directory: directory.appending(path: "legacy-selections"))
         try await checkClearOldest(pixels, directory: directory.appending(path: "clear-oldest"))
+        try await checkEditsDuringCleanup(pixels, directory: directory.appending(path: "edit-during-cleanup"))
         try await checkMaximum(pixels, directory: directory.appending(path: "oversized"))
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.opened()
@@ -406,6 +407,9 @@ extension HistoryChecks {
         try await wait("late clipboard image accepted after partial cleanup") {
             model.historyEntries.first?.id == first && model.historyEntries.first?.date != previousDate
         }
+        guard let nextOldest = model.historyEntries.last?.id else { throw HistoryFailure("Missing oldest image") }
+        model.selectHistory(nextOldest)
+        try await wait("opening image before external removal") { model.activeHistoryID == nextOldest && model.canCopyAll }
         await model.requestClearOldest(8)
         // Another running copy can remove an image while this confirmation sheet is open.
         let other = HistoryStore(directory: directory)
@@ -414,6 +418,8 @@ extension HistoryChecks {
         await model.confirmStorageChange()
         try expect(model.historyEntries.count == 7 && model.storageConfirmation?.removedCount == 7,
                    "A count that exceeds the remaining archive requires a new, smaller confirmation")
+        try expect(model.activeHistoryID == nil && model.result == nil && !model.canCopyAll,
+                   "An image already deleted by another copy closes while the revised confirmation is open")
         await model.confirmStorageChange()
         try expect(model.historyEntries.isEmpty && model.result == nil && model.imageLimit == 27 && board.changeCount == pendingVersion,
                    "Clearing exactly the remaining count empties the editor and archive and preserves the limit")
@@ -423,6 +429,50 @@ extension HistoryChecks {
         await reopened.finishHistory()
         try expect(try await store.snapshot().entries.isEmpty && store.indexedTranscriptIDs().isEmpty,
                    "Relaunch after clearing all by count cannot restore the old clipboard image or search results")
+
+        let externalDirectory = directory.appending(path: "external-clear")
+        let pair = try await seedArchive(pixels, directory: externalDirectory, count: 2, limit: 20)
+        let externalStore = HistoryStore(directory: externalDirectory)
+        try externalStore.setActive(pair[1])
+        let emptyBoard = NSPasteboard.withUniqueName()
+        defer { emptyBoard.releaseGlobally() }
+        let reviewing = PanelModel(pasteboard: emptyBoard, historyStore: externalStore)
+        reviewing.opened()
+        try await wait("opening the newer image before external clear") { reviewing.activeHistoryID == pair[1] && reviewing.canCopyAll }
+        await reviewing.requestClearOldest(1)
+        let all = HistoryChange.clear.plan(for: pair)
+        _ = try externalStore.apply(all, clipboard: HistoryClipboardVersion(emptyBoard), requestedAt: .now)
+        await reviewing.confirmStorageChange()
+        try expect(reviewing.historyEntries.isEmpty && reviewing.storageConfirmation == nil &&
+                   reviewing.activeHistoryID == nil && reviewing.result == nil && !reviewing.canCopyAll,
+                   "An externally emptied archive closes the editor even when the newer open image was outside the original request")
+        await reviewing.finishHistory()
+    }
+
+    private static func checkEditsDuringCleanup(_ pixels: CGImage, directory: URL) async throws {
+        let ids = try await seedArchive(pixels, directory: directory, count: 3, limit: 20)
+        let survivor = ids[2]
+        let store = HistoryStore(directory: directory)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let history = ImageHistory(store: store, pasteboard: board)
+        history.search.prioritizeEditor(true)
+        history.start {}
+        try await wait("loading history for concurrent edits") { history.isReady }
+        for quitting in [false, true] {
+            let previous = try store.selection(for: survivor).nativeText
+            let plan = history.plan(.clearOldest(1))
+            let cleanup = Task.immediate { try await history.apply(plan) }
+            let text = quitting ? "Saved at quit" : "Saved after cleanup"
+            history.save(SavedSelection(nativeText: "First edit"), for: survivor)
+            history.save(SavedSelection(nativeText: text), for: survivor)
+            try expect(history.draft(for: survivor).nativeText == text && (try store.selection(for: survivor)).nativeText == previous,
+                       "Edits are immediately available in memory while cleanup owns the writer")
+            if quitting { await history.finish() }
+            let outcome = try await cleanup.value
+            try expect(outcome == .applied && (try store.selection(for: survivor)).nativeText == text,
+                       quitting ? "Quitting during cleanup preserves the latest edit" : "Cleanup persists the latest surviving edit")
+        }
     }
 
     static func seedArchive(_ pixels: CGImage, directory: URL, count: Int, limit: Int) async throws -> [UUID] {
@@ -572,11 +622,21 @@ extension HistoryChecks {
         try expect(late == nil && fresh != nil, "Clear discards an older pending import and accepts a fresh copy after a clock correction")
         guard let fresh else { throw HistoryFailure("Missing fresh entry") }
         let thumbnail = directory.appending(path: "entry-\(fresh.id.uuidString)/thumbnail.png")
+        let original = thumbnail.deletingLastPathComponent().appending(path: "image.png")
+        let unchanged = try await store.snapshot()
+        guard let preview = fresh.thumbnail else { throw HistoryFailure("Missing live thumbnail") }
+        try expect(unchanged.entries.first?.thumbnail === preview,
+                   "Refreshing Storage reuses the displayed thumbnail while its file is unchanged")
+        let replacement = try Data(contentsOf: original)
+        try replacement.write(to: thumbnail, options: .atomic)
+        let updated = try await store.snapshot()
+        try expect(updated.entries.first?.thumbnail?.width == pixels.width && updated.entries.first?.thumbnail !== preview &&
+                   updated.usedBytes == Int64(2 * replacement.count),
+                   "Replacing a thumbnail reloads its pixels and current file size")
         try FileManager.default.removeItem(at: thumbnail)
         let repaired = try await store.snapshot()
         try expect(repaired.entries.first?.id == fresh.id && FileManager.default.fileExists(atPath: thumbnail.path),
                    "A missing thumbnail is rebuilt from the original without losing the history entry")
-        let original = thumbnail.deletingLastPathComponent().appending(path: "image.png")
         for file in [original, thumbnail] { try Data([0]).write(to: file) }
         let damaged = try await store.snapshot()
         guard let damagedEntry = damaged.entries.first else { throw HistoryFailure("Lost damaged entry") }

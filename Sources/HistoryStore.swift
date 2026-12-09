@@ -171,6 +171,11 @@ final class HistoryStore: Sendable {
         let inode: UInt64
         let seconds: Int
         let nanoseconds: Int
+        let size: Int64
+    }
+    private struct CachedThumbnail {
+        let version: FileVersion
+        weak var image: CGImage?
     }
     private struct ScannedImage {
         let preview: CGImage?
@@ -178,6 +183,8 @@ final class HistoryStore: Sendable {
         let draftPath: String
     }
     private let membership = Mutex<(version: FileVersion, ids: Set<UUID>)?>(nil)
+    // The sidebar owns the bitmap. Remember its file version so refreshing Storage can reuse it.
+    private let cachedThumbnails = Mutex<[UUID: CachedThumbnail]>([:])
     private var indexURL: URL { directory.appending(path: "index.json") }
     private var transcripts: TranscriptIndex { TranscriptIndex(directory: directory) }
 
@@ -190,12 +197,13 @@ final class HistoryStore: Sendable {
     func snapshot() async throws -> Snapshot {
         var (index, version, token) = try withIndexLock { fd in
             let index = try readIndex()
-            return (index, try indexVersion(), try draftToken(fd))
+            return (index, try fileVersion(of: indexURL), try draftToken(fd))
         }
 
         // Directory enumeration can be slow. Recheck candidates under the lock before
         // removing anything: a capture in another process may have just committed it.
         let known = Set(index.entries.map(\.id))
+        cachedThumbnails.withLock { $0 = $0.filter { known.contains($0.key) } }
         let orphans = try FileManager.default.contentsOfDirectory(atPath: directory.path).compactMap { name -> String? in
             guard name.hasPrefix("entry-"), let id = UUID(uuidString: String(name.dropFirst(6))), !known.contains(id)
             else { return nil }
@@ -235,7 +243,7 @@ final class HistoryStore: Sendable {
             }
             var entries = try readDraftSizes()
             let sampledAt = try withIndexLock { fd -> ContinuousClock.Instant? in
-                let currentVersion = try indexVersion()
+                let currentVersion = try fileVersion(of: indexURL)
                 let currentToken = try draftToken(fd)
                 guard currentVersion != version || currentToken != token else { return .now }
                 if currentVersion == version, retries >= 2 {
@@ -246,7 +254,7 @@ final class HistoryStore: Sendable {
                 }
                 if currentVersion != version {
                     index = try readIndex()
-                    version = try indexVersion() // Recovery can replace index.json.
+                    version = try fileVersion(of: indexURL) // Recovery can replace index.json.
                 }
                 token = currentToken
                 return nil
@@ -312,6 +320,9 @@ final class HistoryStore: Sendable {
                     try? files.removeItem(at: destination)
                 }
                 throw error
+            }
+            if let version = try? fileVersion(of: thumbnailURL(record.id)) {
+                cachedThumbnails.withLock { $0[record.id] = CachedThumbnail(version: version, image: thumbnail) }
             }
             return HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: try byteCount(for: record.id))
         }
@@ -382,7 +393,7 @@ final class HistoryStore: Sendable {
     // Index writes atomically replace its inode. Repeated keystrokes only stat the index
     // and the active entry's three files, even with thousands of saved images.
     private func contains(_ id: UUID) throws -> Bool {
-        guard let version = try indexVersion() else { return false }
+        guard let version = try fileVersion(of: indexURL) else { return false }
         return try membership.withLock { cache in
             if let cache, cache.version == version { return cache.ids.contains(id) }
             let ids = Set(try readIndex().entries.map(\.id))
@@ -391,9 +402,10 @@ final class HistoryStore: Sendable {
         }
     }
 
-    private func indexVersion() throws -> FileVersion? {
-        guard let info = try fileInfo(atPath: indexURL.path) else { return nil }
-        return FileVersion(inode: info.st_ino, seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
+    private func fileVersion(of url: URL) throws -> FileVersion? {
+        guard let info = try fileInfo(atPath: url.path) else { return nil }
+        return FileVersion(inode: info.st_ino, seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec,
+                           size: info.st_size)
     }
 
     // A token in the existing lock file detects edits by any running copy without
@@ -497,6 +509,11 @@ final class HistoryStore: Sendable {
         index.entries.removeAll { ids.contains($0.id) }
         if clearing || index.activeID.map(ids.contains) == true { index.activeID = nil }
         try writeIndex(index)
+        if !ids.isEmpty {
+            cachedThumbnails.withLock { cache in
+                for id in ids { cache.removeValue(forKey: id) }
+            }
+        }
     }
 
     private func ensureRemovable(_ folder: URL) throws {
@@ -540,7 +557,18 @@ final class HistoryStore: Sendable {
 
     private func storedThumbnail(for id: UUID, lockForRepair: Bool = false) throws -> CGImage {
         let target = thumbnailURL(id)
-        if FileManager.default.fileExists(atPath: target.path), let image = try? Self.readImage(target) { return image }
+        if let version = try? fileVersion(of: target) {
+            if let image = cachedThumbnails.withLock({ cache in
+                cache[id].flatMap { $0.version == version ? $0.image : nil }
+            }) { return image }
+            if let image = try? Self.readImage(target) {
+                // A concurrent atomic replacement must not label the old pixels with the new version.
+                if (try? fileVersion(of: target)) == version {
+                    cachedThumbnails.withLock { $0[id] = CachedThumbnail(version: version, image: image) }
+                }
+                return image
+            }
+        }
         let regenerated = try Self.thumbnail(of: entryDirectory(id).appending(path: "image.png"))
         // An unwritable thumbnail cache can still be displayed from the retained source.
         if lockForRepair {
