@@ -17,7 +17,7 @@ final class ClipboardMonitor {
     private var polling: Task<Void, Never>?
     private var previousAccess: NSPasteboard.AccessBehavior?
     private var examinedVersion: Int?
-    private var deliveredVersion: Int?
+    private(set) var deliveredVersion: Int?
     private var checking = false
     var paused = false
     var ignoredVersion: HistoryClipboardVersion?

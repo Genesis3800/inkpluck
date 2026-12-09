@@ -39,7 +39,7 @@ final class ImageHistory {
 
     private enum Command: Sendable {
         case capture(Capture)
-        case change(HistoryChangePlan, HistoryClipboardVersion, HistoryMoment, CheckedContinuation<HistoryChangeOutcome, any Error>)
+        case change(HistoryChangePlan, HistoryClipboardVersion, clipboardWasDelivered: Bool, HistoryMoment, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case pause(Bool, HistoryClipboardVersion, UUID, CheckedContinuation<Void, any Error>)
     }
 
@@ -94,9 +94,9 @@ final class ImageHistory {
                         output.yield(.failure("Couldn’t save the image in history. \(error.localizedDescription)"))
                     }
                     capture.completion?.resume(returning: id)
-                case .change(let plan, let clipboard, let date, let completion):
+                case .change(let plan, let clipboard, let delivered, let date, let completion):
                     do {
-                        let outcome = try store.apply(plan, clipboard: clipboard, requestedAt: date)
+                        let outcome = try store.apply(plan, clipboard: clipboard, clipboardWasDelivered: delivered, requestedAt: date)
                         output.yield(.changed(try await store.snapshot(), outcome, completion))
                     } catch { output.yield(.changeFailed(try? await store.snapshot(), error, completion)) }
                 case .pause(let paused, let clipboard, let request, let completion):
@@ -220,8 +220,12 @@ final class ImageHistory {
 
     func apply(_ plan: HistoryChangePlan) async throws -> HistoryChangeOutcome {
         let version = HistoryClipboardVersion(pasteboard)
+        // Queue any available batch before removal, then distinguish a delivered batch
+        // from an owner that has claimed the pasteboard but not advertised its images yet.
+        if case .clearOldest = plan.change { monitor?.checkNow() }
+        let delivered = monitor?.deliveredVersion == version.version
         return try await withCheckedThrowingContinuation { completion in
-            guard let commands, case .enqueued = commands.yield(.change(plan, version, .now, completion)) else {
+            guard let commands, case .enqueued = commands.yield(.change(plan, version, clipboardWasDelivered: delivered, .now, completion)) else {
                 completion.resume(throwing: CancellationError())
                 return
             }

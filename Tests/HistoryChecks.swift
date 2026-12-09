@@ -219,6 +219,7 @@ extension HistoryChecks {
 
         try await checkDeletionFailure(pixels, directory: directory.appending(path: "protected"))
         try await checkLegacySelections(pixels, directory: directory.appending(path: "legacy-selections"))
+        try await checkClearOldest(pixels, directory: directory.appending(path: "clear-oldest"))
         try await checkMaximum(pixels, directory: directory.appending(path: "oversized"))
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.opened()
@@ -330,6 +331,98 @@ extension HistoryChecks {
         let enlarged = try await store.snapshot()
         try expect(cleared.historyEntries.count == 22 && enlarged.entries.count == 22 && enlarged.settings.limit == 27,
                    "A custom limit above 20 is honored by both the sidebar and the persisted archive")
+    }
+
+    private static func checkClearOldest(_ pixels: CGImage, directory: URL) async throws {
+        let ids = try await seedArchive(pixels, directory: directory, count: 14, limit: 27) // oldest first
+        let store = HistoryStore(directory: directory)
+        for id in ids { _ = try store.saveTranscript("AIRWAY", for: id) }
+        let first = ids[0]
+        try store.setActive(first)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = PanelModel(pasteboard: board, historyStore: store)
+        model.opened()
+        try await wait("oldest screenshot in editor") { model.activeHistoryID == first && model.result?.fragmentMap != nil }
+        guard let word = model.result?.fragmentMap?.word(at: CGPoint(x: 230, y: 269)) else { throw HistoryFailure("Missing word") }
+        model.commitFragment(word, additive: false)
+        model.editCopyPreview("Retained edit")
+        let fragmentIDs = model.fragments.map(\.id)
+
+        for count in [-1, 0, ids.count + 1, Int.max] {
+            await model.requestClearOldest(count)
+            try expect(model.storageConfirmation == nil && model.historyEntries.count == 14,
+                       "Invalid oldest count \(count) cannot start a deletion")
+        }
+        await model.requestClearOldest(5)
+        try expect(model.storageConfirmation?.plan.affectedIDs == Set(ids.prefix(5)),
+                   "Clearing five targets exactly the five least recently copied images")
+        model.cancelStorageChange()
+        try expect(try store.indexedTranscriptIDs() == Set(ids) && model.historyEntries.map(\.id) == Array(ids.reversed()),
+                   "Canceling oldest-image cleanup preserves history and its search index")
+
+        await model.requestClearOldest(5)
+        let png = try Data(contentsOf: directory.appending(path: "entry-\(first)/image.png"))
+        board.clearContents()
+        guard board.setData(png, forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
+        model.opened()
+        try await wait("oldest screenshot promoted by recopy") { model.historyEntries.first?.id == first }
+        let version = board.changeCount
+        await model.confirmStorageChange()
+        let removed = Set(ids[1...5])
+        try expect(model.storageConfirmation?.plan.affectedIDs == removed && model.historyEntries.count == 14,
+                   "Re-copying an affected image requires confirmation for the revised five targets")
+        await model.confirmStorageChange()
+        let kept = [first] + ids.dropFirst(6).reversed()
+        let saved = try await store.snapshot()
+        try expect(saved.entries.map(\.id) == kept && saved.settings.limit == 27 && model.imageLimit == 27,
+                   "One-time cleanup retains the newest nine in order without changing the saved limit")
+        try expect(model.activeHistoryID == first && model.fragments.map(\.id) == fragmentIDs &&
+                   model.selectionText == "Retained edit" && board.changeCount == version &&
+                   (try store.selection(for: first)).fragments.map(\.text).joined() == "Retained edit",
+                   "The retained image keeps its editor, saved edits and clipboard contents")
+        let files = FileManager.default
+        try expect(try store.searchTranscriptIDs("airway") == Set(kept) && removed.allSatisfy {
+            !files.fileExists(atPath: directory.appending(path: "entry-\($0)").path)
+        }, "Removed originals, thumbnails and search records disappear while retained images remain searchable")
+
+        let oldest = ids[6]
+        model.selectHistory(oldest)
+        try await wait("editing the next oldest image") { model.activeHistoryID == oldest && model.canCopyAll }
+        let deliveredBatch = HistoryClipboardVersion(board)
+        try expect(try store.settings().ignoredClipboard == deliveredBatch,
+                   "Partial cleanup remembers the clipboard batch already delivered")
+        let previousDate = model.historyEntries.first?.date
+        let pendingVersion = board.clearContents() // The owner will publish its PNG after confirmation.
+        await model.requestClearOldest(1)
+        await model.confirmStorageChange()
+        try expect(model.activeHistoryID != oldest && model.historyEntries.map(\.id) == Array(kept.dropLast()),
+                   "Removing the displayed oldest image leaves only the eight surviving entries")
+        try expect(try store.settings().ignoredClipboard == deliveredBatch,
+                   "Partial cleanup does not suppress an undelivered clipboard version")
+        guard board.setData(png, forType: .png), board.changeCount == pendingVersion else {
+            throw HistoryFailure("Could not complete the pending clipboard copy")
+        }
+        try await wait("late clipboard image accepted after partial cleanup") {
+            model.historyEntries.first?.id == first && model.historyEntries.first?.date != previousDate
+        }
+        await model.requestClearOldest(8)
+        // Another running copy can remove an image while this confirmation sheet is open.
+        let other = HistoryStore(directory: directory)
+        let one = HistoryChange.clearOldest(1).plan(for: model.historyEntries.map(\.id))
+        _ = try other.apply(one, clipboard: HistoryClipboardVersion(board), requestedAt: .now)
+        await model.confirmStorageChange()
+        try expect(model.historyEntries.count == 7 && model.storageConfirmation?.removedCount == 7,
+                   "A count that exceeds the remaining archive requires a new, smaller confirmation")
+        await model.confirmStorageChange()
+        try expect(model.historyEntries.isEmpty && model.result == nil && model.imageLimit == 27 && board.changeCount == pendingVersion,
+                   "Clearing exactly the remaining count empties the editor and archive and preserves the limit")
+        await model.finishHistory()
+        let reopened = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
+        reopened.startHistory()
+        await reopened.finishHistory()
+        try expect(try await store.snapshot().entries.isEmpty && store.indexedTranscriptIDs().isEmpty,
+                   "Relaunch after clearing all by count cannot restore the old clipboard image or search results")
     }
 
     static func seedArchive(_ pixels: CGImage, directory: URL, count: Int, limit: Int) async throws -> [UUID] {

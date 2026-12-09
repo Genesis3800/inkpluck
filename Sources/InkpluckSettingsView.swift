@@ -38,7 +38,7 @@ struct InkpluckSettingsView: View {
         }
         .sheet(isPresented: Binding(get: { model.storageConfirmation != nil }, set: { _ in })) {
             if let proposal = model.storageConfirmation {
-                StorageChangeSheet(model: model, count: proposal.removedCount, limit: proposal.newLimit)
+                StorageChangeSheet(model: model, count: proposal.removedCount, change: proposal.plan.change)
                     .id(proposal.id)
                     .interactiveDismissDisabled()
             }
@@ -213,16 +213,7 @@ private struct StorageSettingsView: View {
             showingCustom = false
             validationError = false
         }
-        HStack(spacing: 12) {
-            Text("Remove all saved images and their edits.").font(.callout)
-            Spacer()
-            Button("Clear History…", role: .destructive) {
-                Task { await model.requestClearHistory() }
-            }
-            .foregroundStyle(.red)
-            .disabled(!model.historySettingsReady || model.isChangingHistory || model.historyEntries.isEmpty)
-        }
-        .modifier(SettingsGroup())
+        HistoryCleanupView(model: model)
     }
 
     private func choice(_ title: Text, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -253,6 +244,77 @@ private struct StorageSettingsView: View {
     }
 }
 
+private struct HistoryCleanupView: View {
+    let model: PanelModel
+    @State private var enteredCount: String?
+
+    var body: some View {
+        let total = model.historyEntries.count
+        let defaultCount = min(5, total)
+        let text = enteredCount ?? String(defaultCount)
+        let count = validCount(text, available: total)
+        let title = Text("Clear oldest images").fontWeight(.medium)
+        let controls = HStack(spacing: 5) {
+            TextField("Count", text: Binding(get: { text }, set: { enteredCount = $0 }))
+                .frame(width: 44)
+                .accessibilityLabel("Number of oldest images to clear")
+                .accessibilityIdentifier("oldestImageCount")
+                .help(total > 0 ? "Enter a whole number from 1 to \(total)." : "History is empty.")
+            Stepper("Number of oldest images to clear", value: Binding(
+                get: { count ?? max(1, defaultCount) }, set: { enteredCount = String($0) }
+            ), in: 1...max(1, total))
+            .labelsHidden()
+            Button(count.map { "Clear \($0.formatted()) Oldest…" } ?? "Clear Oldest…") {
+                if let count { Task { await model.requestClearOldest(count) } }
+            }
+            .accessibilityIdentifier("clearOldestImages")
+            .disabled(count == nil)
+        }
+        .fixedSize()
+        VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    title.fixedSize()
+                    Spacer(minLength: 4)
+                    controls
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    title
+                    controls
+                }
+            }
+            Divider()
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Clear entire history").fontWeight(.medium)
+                    Text("Removes all saved images and their edits.").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Button("Clear History…", role: .destructive) {
+                    Task { await model.requestClearHistory() }
+                }
+                .foregroundStyle(.red)
+                .fixedSize()
+            }
+        }
+        .modifier(SettingsGroup())
+        .disabled(!model.historySettingsReady || model.isChangingHistory || total == 0)
+        .onChange(of: total) { previous, current in
+            if current == 0 {
+                enteredCount = nil
+            } else if let enteredCount, let value = Int(enteredCount), value <= previous && value > current {
+                self.enteredCount = String(current)
+            }
+        }
+    }
+
+    private func validCount(_ text: String, available: Int) -> Int? {
+        guard text.utf8.allSatisfy({ (48...57).contains($0) }),
+              let count = Int(text), count > 0, count <= available else { return nil }
+        return count
+    }
+}
+
 private struct SettingsGroup: ViewModifier {
     func body(content: Content) -> some View {
         content.padding(13)
@@ -269,7 +331,7 @@ private func imageCount(_ count: Int) -> String {
 private struct StorageChangeSheet: View {
     let model: PanelModel
     let count: Int
-    let limit: Int?
+    let change: HistoryChange
     @FocusState private var focusCancel: Bool
 
     var body: some View {
@@ -281,7 +343,7 @@ private struct StorageChangeSheet: View {
             HStack {
                 Button("Cancel", role: .cancel, action: model.cancelStorageChange)
                     .keyboardShortcut(.defaultAction).focused($focusCancel)
-                Button(limit == nil ? "Clear History" : "Remove \(imageCount(count))", role: .destructive) {
+                Button(change == .clear ? "Clear History" : "Remove \(imageCount(count))", role: .destructive) {
                     Task { await model.confirmStorageChange() }
                 }
                 .buttonStyle(.borderedProminent).tint(.red)
@@ -298,15 +360,19 @@ private struct StorageChangeSheet: View {
     }
 
     private var title: String {
-        if limit == nil { return "Clear image history?" }
+        if change == .clear { return "Clear image history?" }
         return count == 1 ? "Remove the oldest image?" : "Remove the \(count.formatted()) oldest images?"
     }
 
     private var message: String {
-        if let limit {
-            return "Keep the newest \(imageCount(limit)). The removed images’ saved selections and text edits will also be deleted."
+        switch change {
+        case .limit(let limit):
+            "Keep the newest \(imageCount(limit)). The removed images’ saved selections and text edits will also be deleted."
+        case .clearOldest:
+            "The removed images’ saved selections and text edits will also be deleted."
+        case .clear:
+            "This deletes all \(imageCount(count)) and their saved edits from history. The open screenshot will close."
         }
-        return "This deletes all \(imageCount(count)) and their saved edits from history. The open screenshot will close."
     }
 }
 

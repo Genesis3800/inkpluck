@@ -20,10 +20,6 @@ struct StorageConfirmation: Identifiable {
     let id = UUID()
     let plan: HistoryChangePlan
     var removedCount: Int { plan.affectedIDs.count }
-    var newLimit: Int? {
-        if case .limit(let limit) = plan.change { return limit }
-        return nil
-    }
 }
 
 @MainActor
@@ -78,6 +74,7 @@ final class PanelModel {
     @ObservationIgnored private var clearingHistory = false
     @ObservationIgnored private var settingsSession = UUID()
     @ObservationIgnored private var work: Task<Void, Never>?
+    @ObservationIgnored private var loadingHistoryID: UUID?
     @ObservationIgnored private var geometryTask: Task<Void, Never>?
     @ObservationIgnored private var lastClipboardVersion: Int?
     @ObservationIgnored private var savedImageRanges: [NSRange]?
@@ -140,6 +137,11 @@ final class PanelModel {
         await requestChange(history.plan(.clear))
     }
 
+    func requestClearOldest(_ count: Int) async {
+        guard let history, count > 0, count <= history.entries.count else { return }
+        await requestChange(history.plan(.clearOldest(count)))
+    }
+
     private func requestChange(_ plan: HistoryChangePlan) async {
         guard historySettingsReady, !isChangingHistory else { return }
         settingsError = nil
@@ -165,24 +167,17 @@ final class PanelModel {
         guard let history else { return }
         let session = settingsSession
         isChangingHistory = true
-        clearingHistory = plan.change == .clear
+        switch plan.change {
+        case .clearOldest, .clear: clearingHistory = true
+        case .limit: clearingHistory = false
+        }
         defer { isChangingHistory = false; clearingHistory = false }
         var proposal = plan
         do {
             while true {
                 switch try await history.apply(proposal) {
                 case .applied:
-                    if clearingHistory {
-                        invalidateWork()
-                        geometryTask?.cancel()
-                        geometryTask = nil
-                        activeHistoryID = nil
-                        result = nil
-                        mode = .verify
-                        clearedSelection = nil
-                        clearSelection()
-                        clearNotice()
-                    }
+                    if clearingHistory { discardRemovedImages(proposal, historyIsEmpty: history.entries.isEmpty) }
                     return
                 case .stale(let updated):
                     guard session == settingsSession else { return }
@@ -199,6 +194,20 @@ final class PanelModel {
         }
     }
 
+    private func discardRemovedImages(_ plan: HistoryChangePlan, historyIsEmpty: Bool) {
+        let clearAll = plan.change == .clear || historyIsEmpty
+        if clearAll || loadingHistoryID.map(plan.affectedIDs.contains) == true { invalidateWork() }
+        guard clearAll || activeHistoryID.map(plan.affectedIDs.contains) == true else { return }
+        geometryTask?.cancel()
+        geometryTask = nil
+        activeHistoryID = nil
+        result = nil
+        mode = .verify
+        clearedSelection = nil
+        clearSelection()
+        clearNotice()
+    }
+
     private func showInitialHistory() {
         guard panelVisible || fullViewOpen, !clearingHistory, result == nil, work == nil, let history else { return }
         let previous = history.entries.first { $0.id == history.preferredID && $0.thumbnail != nil }
@@ -211,7 +220,7 @@ final class PanelModel {
             invalidateWork()
             return
         }
-        start {
+        start(historyID: id) {
             let pixels = try await history.image(for: id)
             return (pixels, id)
         }
@@ -436,6 +445,7 @@ final class PanelModel {
     private func invalidateWork() {
         work?.cancel()
         work = nil
+        loadingHistoryID = nil
         phase = .idle
         historySearch?.prioritizeEditor(false)
     }
@@ -448,6 +458,7 @@ final class PanelModel {
 
     private func start(
         automaticVersion: Int? = nil,
+        historyID: UUID? = nil,
         load: @escaping @MainActor () async throws -> (CGImage, UUID?)
     ) {
         invalidateWork()
@@ -457,6 +468,7 @@ final class PanelModel {
             return
         }
         phase = .reading
+        loadingHistoryID = historyID
         historySearch?.prioritizeEditor(true)
         work = Task(name: "Import and recognize image") { [weak self] in
             guard !Task.isCancelled, let self else { return }
@@ -465,6 +477,7 @@ final class PanelModel {
                 if !Task.isCancelled {
                     phase = .idle
                     work = nil
+                    loadingHistoryID = nil
                     historySearch?.prioritizeEditor(false)
                     if let automaticVersion { lastClipboardVersion = automaticVersion }
                 }
@@ -472,6 +485,7 @@ final class PanelModel {
             do {
                 let (pixels, id) = try await load()
                 try Task.checkCancellation()
+                loadingHistoryID = id
                 let image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
                 phase = .recognizing(image)
                 let analysis = try await Self.recognize(pixels)

@@ -75,11 +75,12 @@ struct SavedSelection: Codable, Sendable {
 }
 
 enum HistoryChange: Equatable, Sendable {
-    case limit(Int), clear
+    case limit(Int), clearOldest(Int), clear
 
     func plan(for orderedIDs: [UUID]) -> HistoryChangePlan {
         switch self {
         case .clear: HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs))
+        case .clearOldest(let count): HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs.suffix(max(0, count))))
         case .limit(let limit): HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs.dropFirst(max(0, limit))))
         }
     }
@@ -431,23 +432,38 @@ final class HistoryStore: Sendable {
         }
     }
 
-    func apply(_ plan: HistoryChangePlan, clipboard: HistoryClipboardVersion,
+    func apply(_ plan: HistoryChangePlan, clipboard: HistoryClipboardVersion, clipboardWasDelivered: Bool = false,
                requestedAt: HistoryMoment) throws -> HistoryChangeOutcome {
         try withIndexLock {
             var index = try readIndex()
             if case .limit(let value) = plan.change, !HistorySettings.imageLimits.contains(value) {
                 throw CocoaError(value < HistorySettings.imageLimits.lowerBound ? .validationNumberTooSmall : .validationNumberTooLarge)
             }
-            let current = plan.change.plan(for: index.entries.map(\.id))
-            guard current.affectedIDs == plan.affectedIDs else { return .stale(current) }
-            var settings = index.settings
-            switch plan.change {
-            case .limit(let limit): settings.limit = limit
-            case .clear:
-                settings.clearedAt = requestedAt
-                settings.ignoredClipboard = clipboard
+            if case .clearOldest(let count) = plan.change, count <= 0 {
+                throw CocoaError(.validationNumberTooSmall)
             }
-            try commit(&index, removing: current.affectedIDs, settings: settings, clearing: plan.change == .clear)
+            let orderedIDs = index.entries.map(\.id)
+            if case .clearOldest(let count) = plan.change, count > index.entries.count {
+                // The original count is no longer available. Require a new confirmation
+                // explicitly naming the smaller count before removing any remaining rows.
+                return .stale(HistoryChange.clearOldest(index.entries.count).plan(for: orderedIDs))
+            }
+            let current = plan.change.plan(for: orderedIDs)
+            guard current == plan else { return .stale(current) }
+            var settings = index.settings
+            let clearing: Bool
+            switch plan.change {
+            case .limit(let limit):
+                settings.limit = limit
+                clearing = false
+            case .clearOldest, .clear:
+                clearing = current.affectedIDs.count == index.entries.count
+                if clearing { settings.clearedAt = requestedAt }
+                // A delivered batch can contain removed images. An undelivered version
+                // may still publish a new image, which a partial clear must preserve.
+                if clearing || clipboardWasDelivered { settings.ignoredClipboard = clipboard }
+            }
+            try commit(&index, removing: current.affectedIDs, settings: settings, clearing: clearing)
             return .applied
         }
     }
