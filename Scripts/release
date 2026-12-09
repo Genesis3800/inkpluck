@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Prepare a signed Inkpluck release from GitHub main and leave it in a verified draft."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from xml.etree import ElementTree
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = "Genesis3800/inkpluck"
+REMOTE = f"https://github.com/{REPO}.git"
+API = f"repos/{REPO}"
+DOWNLOADS = f"https://github.com/{REPO}/releases"
+FEED = DOWNLOADS + "/latest/download/appcast.xml"
+SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+
+
+class ReleaseError(Exception):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise ReleaseError(message)
+
+
+def run(*args, **kwargs):
+    return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
+
+
+def output(*args, **kwargs):
+    return run(*args, stdout=subprocess.PIPE, text=True, **kwargs).stdout.strip()
+
+
+def api(endpoint, *options):
+    return json.loads(output("gh", "api", "--hostname", "github.com", f"{API}/{endpoint}", *options))
+
+
+def read_plist(path):
+    with path.open("rb") as data:
+        return plistlib.load(data)
+
+
+def version_tuple(version):
+    return tuple(map(int, version.split(".")))
+
+
+def release_plan(version, releases, project_build):
+    """Keep retries on their original build number. Reserve higher numbers for newer versions."""
+    tag = "v" + version
+    target = None
+    build = project_build
+    assigned = None
+    for release in releases:
+        release_tag = release["tag_name"]
+        if release_tag == tag:
+            require(target is None, f"Several releases match {tag}; inspect the drafts on GitHub.")
+            require(release["draft"] and not release["prerelease"], f"{tag} must be an unpublished stable draft.")
+            target = release
+        if release["prerelease"] or not VERSION.fullmatch(release_tag.removeprefix("v")):
+            continue
+        if release_tag != tag and (not release["draft"] or release["assets"]):
+            require(version_tuple(version) > version_tuple(release_tag.removeprefix("v")),
+                    f"Choose a version newer than {release_tag}.")
+        for asset in release["assets"]:
+            match = re.fullmatch(r"Inkpluck-([0-9]+)\.dmg", asset["name"])
+            if match:
+                number = int(match[1])
+                if release_tag == tag:
+                    require(assigned is None, f"{tag} contains multiple installer assets.")
+                    assigned = number
+                else:
+                    build = max(build, number + 1)
+    if assigned is not None:
+        require(assigned >= build, f"{tag} already has an obsolete build number.")
+        build = assigned
+    return target, build
+
+
+def github_plan(version, project_build):
+    pages = api("releases?per_page=100", "--paginate", "--slurp")
+    return release_plan(version, [release for page in pages for release in page], project_build)
+
+
+def verify_target(tag, sha):
+    refs = output("git", "ls-remote", REMOTE, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}")
+    commits = {ref: oid for oid, ref in (line.split() for line in refs.splitlines())}
+    commit = commits.get(f"refs/tags/{tag}^{{}}", commits.get(f"refs/tags/{tag}"))
+    require(commit in (None, sha), f"Existing Git tag {tag} points to a different commit.")
+
+
+def signing_identity():
+    listing = output("security", "find-identity", "-v", "-p", "codesigning")
+    matches = re.findall(r'\b([A-Fa-f0-9]{40}) "(Developer ID Application: .+ \(([A-Z0-9]{10})\))"$',
+                         listing, flags=re.M)
+    selector, team = os.getenv("DEVELOPER_ID"), os.getenv("TEAM_ID")
+    choices = [(fingerprint, team_id) for fingerprint, name, team_id in matches
+               if selector in (None, name, fingerprint) and team in (None, team_id)]
+    require(choices, "Install a valid Developer ID Application identity, or use --rehearse before enrollment.")
+    require(len(choices) == 1, "Multiple Developer ID identities match. Set DEVELOPER_ID to the desired certificate fingerprint.")
+    return choices[0]
+
+
+def snapshot(sha, dest):
+    # git archive reads committed files only; local modifications never enter the candidate.
+    if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", sha + "^{commit}"],
+                      stderr=subprocess.DEVNULL).returncode:
+        run("git", "-C", ROOT, "fetch", "--no-tags", "--no-write-fetch-head", REMOTE, sha)
+    archive = dest.parent / "source.tar"
+    run("git", "-C", ROOT, "archive", "-o", archive, sha)
+    dest.mkdir()
+    run("tar", "-xf", archive, "-C", dest)
+    archive.unlink()
+
+
+def practice_key(work):
+    seed = work / "temporary-sparkle-key"
+    # Only this disposable key is written to disk. Official signing stays in Keychain.
+    swift = """import CryptoKit
+import Foundation
+let key = Curve25519.Signing.PrivateKey()
+try key.rawRepresentation.base64EncodedData().write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+print(key.publicKey.rawRepresentation.base64EncodedString())
+"""
+    public = output("xcrun", "swift", "-", seed, input=swift)
+    return ["--ed-key-file", seed], public
+
+
+def notarize(dmg, receipts, profile):
+    auth = ["--keychain-profile", profile]
+    receipt = receipts / "submission.json"
+    checksum = digest(dmg)
+    if receipt.exists():
+        submission = json.loads(receipt.read_text())
+        require(submission["sha256"] == checksum, "Saved DMG differs from the one submitted to Apple.")
+    else:
+        submission = json.loads(output("xcrun", "notarytool", "submit", dmg, *auth, "--output-format", "json"))
+        submission["sha256"] = checksum
+        temp = receipt.with_suffix(".tmp")
+        temp.write_text(json.dumps(submission, indent=2))
+        temp.replace(receipt)
+    print("Apple submission:", submission["id"], flush=True)
+    wait = subprocess.run(["xcrun", "notarytool", "wait", submission["id"], *auth, "--output-format", "json"],
+                          stdout=subprocess.PIPE, text=True)
+    result = json.loads(wait.stdout or "{}")
+    if result.get("status") not in ("Accepted", "Invalid", "Rejected"):
+        wait.check_returncode()
+        raise ReleaseError(f"Apple returned {result}; rerun to resume this submission.")
+    log = output("xcrun", "notarytool", "log", submission["id"], *auth)
+    (receipts / "notary-log.json").write_text(log + "\n")
+    require(result.get("status") == "Accepted", f"Apple returned {result.get('status')}. See {receipts}/notary-log.json")
+
+
+def archive_and_package(source, work, dmg, version, build, packages, public, identity):
+    cfg = source / "Configuration/GitHubRelease.xcconfig"
+    bundle_id = "local.pictexter.PicTexter"
+    options = []
+    if identity:
+        fingerprint, team = identity
+        options = [f"DEVELOPMENT_TEAM={team}", f"CODE_SIGN_IDENTITY={fingerprint}",
+                   "OTHER_CODE_SIGN_FLAGS=$(inherited) --timestamp"]
+    else:
+        base_config = cfg.read_text()
+        cfg = work / "Rehearsal.xcconfig"
+        # A base64 key can contain //, which xcconfig treats as a comment.
+        cfg.write_text(base_config + "\nINKPLUCK_UPDATE_PUBLIC_KEY = $(INKPLUCK_REHEARSAL_KEY)\n")
+        bundle_id = "local.inkpluck.ReleaseRehearsal"
+        options = [f"INKPLUCK_REHEARSAL_KEY={public}", f"PRODUCT_BUNDLE_IDENTIFIER={bundle_id}"]
+    archive = work / "Inkpluck.xcarchive"
+    run("xcodebuild", "-scheme", "Inkpluck", "-configuration", "Release", "-destination", "generic/platform=macOS",
+        "-derivedDataPath", work / "derived", "-clonedSourcePackagesDirPath", packages,
+        "-onlyUsePackageVersionsFromResolvedFile", "-xcconfig", cfg, "-archivePath", archive,
+        f"MARKETING_VERSION={version}", f"CURRENT_PROJECT_VERSION={build}", *options, "archive", cwd=source)
+    if identity:
+        export_options = read_plist(source / "Configuration/DeveloperIDExport.plist")
+        export_options.update(teamID=team, signingCertificate=fingerprint, manageAppVersionAndBuildNumber=False)
+        export_plist = work / "Export.plist"
+        export_plist.write_bytes(plistlib.dumps(export_options))
+        run("xcodebuild", "-exportArchive", "-archivePath", archive, "-exportOptionsPlist", export_plist,
+            "-exportPath", work / "export")
+        app = work / "export/Inkpluck.app"
+    else:
+        app = archive / "Products/Applications/Inkpluck.app"
+    info = read_plist(app / "Contents/Info.plist")
+    expected = {"CFBundleIdentifier": bundle_id, "CFBundleVersion": str(build),
+                "CFBundleShortVersionString": version, "SUPublicEDKey": public, "SUFeedURL": FEED,
+                "SURequireSignedFeed": True, "SUVerifyUpdateBeforeExtraction": True}
+    for key, value in expected.items():
+        require(info.get(key) == value, f"Archived app has unexpected {key}.")
+    if identity:
+        run(source / "Scripts/package-dmg", app, dmg, team, fingerprint)
+    else:
+        run("codesign", "--verify", "--deep", "--strict", app)
+        volume = work / "volume"
+        volume.mkdir()
+        run("ditto", app, volume / "Inkpluck.app")
+        (volume / "Applications").symlink_to("/Applications")
+        run("hdiutil", "create", "-quiet", "-fs", "APFS", "-format", "UDZO", "-volname", "Inkpluck Rehearsal",
+            "-srcfolder", volume, dmg)
+
+
+def verify_channel(channel, version, build, tools, key, official):
+    feed, dmg = channel / "appcast.xml", channel / f"Inkpluck-{build}.dmg"
+    if official:
+        run("xcrun", "stapler", "validate", dmg)
+        run("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", dmg)
+    run(tools / "sign_update", *key, "--verify", feed)
+    items = ElementTree.parse(feed).findall("./channel/item")
+    require(len(items) == 1, "Expected exactly one release in the signed feed.")
+    item = items[0]
+    enclosure = item.find("enclosure")
+    require(item.findtext(SPARKLE + "version") == str(build) and
+            item.findtext(SPARKLE + "shortVersionString") == version and enclosure is not None,
+            "Feed version or enclosure does not match the candidate.")
+    require(enclosure.get("url") == f"{DOWNLOADS}/download/v{version}/{dmg.name}" and
+            enclosure.get("length") == str(dmg.stat().st_size), "Feed URL or download size differs.")
+    signature = enclosure.get(SPARKLE + "edSignature")
+    require(signature, "Missing DMG signature.")
+    run(tools / "sign_update", *key, "--verify", dmg, signature)
+
+
+def draft_at(release, tag, sha):
+    require(release["draft"] and not release["prerelease"] and release["tag_name"] == tag and
+            release["target_commitish"] == sha, f"{tag} is no longer the expected draft at {sha[:10]}.")
+    return release
+
+
+def verified_assets(draft, expected):
+    names = set()
+    for asset in draft["assets"]:
+        name = asset["name"]
+        require(name in expected and asset.get("digest") == expected[name] and asset["state"] == "uploaded",
+                f"Unexpected or conflicting asset {name}; existing assets were preserved.")
+        names.add(name)
+    return names
+
+
+def stage_draft(existing, tag, sha, files):
+    verify_target(tag, sha)
+    if existing is None:
+        draft = api("releases", "-X", "POST", "-f", f"tag_name={tag}", "-f", f"target_commitish={sha}",
+                    "-f", f"name=Inkpluck {tag[1:]}", "-F", "draft=true")
+    else:
+        endpoint = f"releases/{existing['id']}"
+        draft = api(endpoint)
+        if draft["target_commitish"] != sha:
+            require(draft["draft"] and not draft["prerelease"] and draft["tag_name"] == tag and not draft["assets"],
+                    "Only an empty draft can be retargeted to a new commit.")
+            draft = api(endpoint, "-X", "PATCH", "-f", f"target_commitish={sha}")
+    endpoint = f"releases/{draft_at(draft, tag, sha)['id']}"
+    expected = {f.name: "sha256:" + digest(f) for f in files}
+    for file in files:
+        names = verified_assets(draft_at(api(endpoint), tag, sha), expected)
+        if file.name not in names:
+            run("gh", "release", "upload", tag, file, "--repo", "github.com/" + REPO)
+    final = draft_at(api(endpoint), tag, sha)
+    require(verified_assets(final, expected) == set(expected), "GitHub asset verification failed.")
+    verify_target(tag, sha)
+    return final["html_url"]
+
+
+def digest(file):
+    checksum = hashlib.sha256()
+    with file.open("rb") as data:
+        for chunk in iter(lambda: data.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def prepare(version, rehearsal, base):
+    sha = api("commits/main")["sha"]
+    require(re.fullmatch(r"[0-9a-f]{40}", sha), "GitHub returned an unexpected main commit.")
+    tag = "v" + version
+    verify_target(tag, sha)
+    with tempfile.TemporaryDirectory(prefix="inkpluck-release-") as temp:
+        work = Path(temp)
+        source = work / "source"
+        snapshot(sha, source)
+        project = (source / "Inkpluck.xcodeproj/project.pbxproj").read_text()
+        floors = set(re.findall(r"CURRENT_PROJECT_VERSION = (\d+);", project))
+        require(len(floors) == 1, "Expected one numeric project build number.")
+        project_build = int(floors.pop())
+        existing, build = github_plan(version, project_build)
+        if existing and existing["assets"]:
+            draft_at(existing, tag, sha)
+        print(f"{'Rehearsing' if rehearsal else 'Preparing'} {tag}, build {build}, GitHub main {sha}", flush=True)
+        packages = ROOT / "build/SourcePackages"
+        profile = os.getenv("INKPLUCK_NOTARY_PROFILE", "InkpluckNotary")
+        identity = None if rehearsal else signing_identity()
+        if identity:
+            output("xcrun", "notarytool", "history", "--keychain-profile", profile, "--output-format", "json")
+        run("xcodebuild", "-resolvePackageDependencies", "-scheme", "Inkpluck", "-clonedSourcePackagesDirPath",
+            packages, "-onlyUsePackageVersionsFromResolvedFile", cwd=source)
+        tools = packages / "artifacts/sparkle/Sparkle/bin"
+        if rehearsal:
+            key, public = practice_key(work)
+            receipts = work
+        else:
+            key = ["--account", "Inkpluck"]
+            public = output(tools / "generate_keys", *key, "-p")
+            config = (source / "Configuration/GitHubRelease.xcconfig").read_text()
+            require(f"INKPLUCK_UPDATE_PUBLIC_KEY = {public}" in config.splitlines(), "Keychain and release public keys differ.")
+            receipts = base / tag / sha / str(build)
+            receipts.mkdir(parents=True, exist_ok=True)
+        channel = receipts / "assets"
+        name = f"Inkpluck-{build}.dmg"
+        if not channel.exists():
+            original = receipts / name
+            if not original.exists():
+                run(source / "Tests/run-fragment-checks.sh", cwd=source)
+                archive_and_package(source, work, original, version, build, packages, public, identity)
+            if identity:
+                notarize(original, receipts, profile)
+            # Stapling changes the bytes. Preserve Apple's input and sign the finished copy.
+            with tempfile.TemporaryDirectory(dir=receipts) as staging:
+                pending = Path(staging) / "assets"
+                pending.mkdir()
+                shutil.copyfile(original, pending / name)
+                if identity:
+                    run("xcrun", "stapler", "staple", pending / name)
+                run(tools / "generate_appcast", *key, "--maximum-deltas", "0", "--embed-release-notes",
+                    "--download-url-prefix", f"{DOWNLOADS}/download/{tag}/", "-o", pending / "appcast.xml", pending)
+                verify_channel(pending, version, build, tools, key, bool(identity))
+                pending.rename(channel)
+        else:
+            verify_channel(channel, version, build, tools, key, bool(identity))
+        if rehearsal:
+            print("Rehearsal passed. Archive, DMG, appcast, signatures and GitHub download URL verified.")
+        else:
+            existing, latest_build = github_plan(version, project_build)
+            require(latest_build == build, "Another release changed the next build number. Rerun to rebuild.")
+            print("Verified unpublished GitHub draft:", stage_draft(existing, tag, sha, [channel / name, channel / "appcast.xml"]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("version", help="release version, e.g. 0.8.1")
+    parser.add_argument("--rehearse", action="store_true", help="test locally with a disposable key and no GitHub writes")
+    args = parser.parse_args()
+    if not VERSION.fullmatch(args.version):
+        parser.error("Use a numeric X.Y.Z version, e.g. 0.8.1.")
+    base = ROOT / "build/releases"
+    base.mkdir(parents=True, exist_ok=True)
+    # A release Mac may have multiple checkouts of Inkpluck.
+    with (Path(tempfile.gettempdir()) / "local.inkpluck.release.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ReleaseError("Another Inkpluck release command is running on this Mac.")
+        prepare(args.version, args.rehearse, base)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ReleaseError, subprocess.CalledProcessError, OSError, ValueError, ElementTree.ParseError) as error:
+        sys.exit(f"Release stopped: {error}")

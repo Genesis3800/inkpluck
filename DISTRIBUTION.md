@@ -30,74 +30,26 @@ test "$public_key" = "$(awk '$1 == "INKPLUCK_UPDATE_PUBLIC_KEY" { print $3 }' Co
 
 To make a recovery copy, mount an encrypted volume you control. Export the private key directly to a new file on that volume with `"$sparkle_bin/generate_keys" --account Inkpluck -x "/Volumes/Inkpluck Recovery/inkpluck-sparkle.key"`, substituting the actual mounted volume name. Eject the volume and keep the encrypted copy off this Mac with its password stored separately. On a replacement Mac, use `-f` with the recovery file to import it, then repeat the public-key check above. [Sparkle key management](https://sparkle-project.org/documentation/#eddsa-ed25519-signatures)
 
-After Apple enrollment, install your team’s Developer ID Application certificate and private key in Keychain. Set `TEAM_ID` to your ten-character Apple team ID and `DEVELOPER_ID` to the certificate’s signing identity. Run `xcrun notarytool store-credentials InkpluckNotary` and follow its prompts. [Apple’s certificate instructions](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)
+## Prepare a release from GitHub main
 
-## Archive, export, and package
-
-Set the marketing version and increment `CURRENT_PROJECT_VERSION` for each public build. Use the same bundle identifier, `local.pictexter.PicTexter`, to preserve the existing history container. Run the following in the same shell with the variables above set, and stop on any failure. The Developer ID **export** re-signs Sparkle’s helpers along with Inkpluck. [Sparkle’s signing instructions](https://sparkle-project.org/documentation/sandboxing/#code-signing)
+Before enrollment, exercise the archive, DMG and signed-feed steps with a disposable signing key:
 
 ```sh
-mkdir -p build
-release_dir=$(mktemp -d "$PWD/build/release.XXXXXXXX")
-archive="$release_dir/Inkpluck.xcarchive"
-xcodebuild -scheme Inkpluck -configuration Release -destination 'generic/platform=macOS' \
-  -archivePath "$archive" -clonedSourcePackagesDirPath "$packages" archive \
-  DEVELOPMENT_TEAM="${TEAM_ID:?Set TEAM_ID}" CODE_SIGN_IDENTITY="${DEVELOPER_ID:?Set DEVELOPER_ID}" \
-  'OTHER_CODE_SIGN_FLAGS=$(inherited) --timestamp' \
-  -xcconfig Configuration/GitHubRelease.xcconfig
-xcodebuild -exportArchive -archivePath "$archive" -exportPath "$release_dir/export" \
-  -exportOptionsPlist Configuration/DeveloperIDExport.plist
-
-app="$release_dir/export/Inkpluck.app"
-build_number=$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")
-dmg="$release_dir/Inkpluck-$build_number.dmg"
-Scripts/package-dmg "$app" "$dmg" "$TEAM_ID" "$DEVELOPER_ID"
+Scripts/release 0.8.1 --rehearse
 ```
 
-The packaging script verifies the exported app, its sandbox, updater settings, and the Developer ID signatures of its embedded Sparkle helpers. It makes a read-only DMG with an Applications shortcut. [Apple’s Mac packaging guide](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
+The rehearsal uses a separate app identifier and local temporary files. It reads release metadata from GitHub and leaves the existing draft untouched. Use the two-build test above to exercise installation and relaunch.
 
-## Notarize, staple, and test the DMG
+After enrollment, install your Developer ID Application certificate and private key on the release Mac. Store your notary credentials once with `xcrun notarytool store-credentials InkpluckNotary`. The command selects the Mac’s valid Developer ID Application identity. If you have several, set `DEVELOPER_ID` to its fingerprint or full name, or `TEAM_ID` to select the team. Set `INKPLUCK_NOTARY_PROFILE` if you use a different Keychain profile. [Apple’s certificate guide](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)
 
-Submit the signed outer disk image. The notary service processes its nested code. Save the submission log and review any warnings. [Apple’s notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
+From the repository, run the command with your chosen three-part version:
 
 ```sh
-xcrun notarytool submit "$dmg" --keychain-profile InkpluckNotary \
-  --wait --output-format json > "$release_dir/notary.json"
-submission_id=$(plutil -extract id raw "$release_dir/notary.json")
-xcrun notarytool log "$submission_id" --keychain-profile InkpluckNotary "$release_dir/notary-log.json"
-cat "$release_dir/notary-log.json"
-[ "$(plutil -extract status raw "$release_dir/notary.json")" = Accepted ] &&
-  xcrun stapler staple "$dmg" &&
-  xcrun stapler validate "$dmg" &&
-  spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+Scripts/release 0.8.1
 ```
 
-On a clean compatible Mac, download the candidate DMG in a browser, disconnect, open it, drag Inkpluck to Applications, and launch it. Check clipboard consent, history, selection, copy, and launch at login. In a separate upgrade test, use an installation with sample history, selections, and an edited Copy Preview. macOS can ask permission to reuse an existing sandbox container when its signing identity changes. [Apple’s clean-Mac test](https://developer.apple.com/forums/thread/130560) · [Sandbox container guidance](https://developer.apple.com/documentation/security/accessing-files-from-the-macos-app-sandbox)
+It takes a snapshot of the exact commit currently on GitHub `main`, sets the marketing version for that archive, and selects a build number at least as high as the project’s and above previous staged or published installers. It runs Inkpluck’s regression checks against the same snapshot. The command archives and exports the app, signs and checks the DMG, waits for Apple’s notarization result, staples its ticket, and verifies Gatekeeper acceptance. It then signs the feed and verifies the DMG signature and version-specific download URL. [Apple’s notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 
-## Stage the DMG and feed in a GitHub draft
+It creates or reuses the matching GitHub draft, uploads the DMG and `appcast.xml`, and checks their SHA-256 digests against GitHub. An empty draft for the same version can be retargeted to the selected commit. A populated draft must already target that commit. After a network interruption, rerun the same command. It reuses the saved Apple submission ID and verified artifacts. The inputs, signed assets, and notary log live under `build/releases/v<version>/<commit>/<build>/`. Existing assets with different bytes stop the run for inspection.
 
-Use a draft tagged `v<marketing version>` targeting the exact commit used for the archive. The first draft uses `v0.8.1`. For subsequent releases, create the matching draft in GitHub. Generate a single-release feed in a fresh directory so that each download URL points to a specific tag. If adding release notes, put an HTML file next to the staged DMG with the same basename before generating the feed. [Sparkle’s publishing guide](https://sparkle-project.org/documentation/publishing/)
-
-```sh
-repo=Genesis3800/inkpluck
-tag="v$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
-channel=$(mktemp -d "$release_dir/channel.XXXXXXXX")
-download_url="https://github.com/$repo/releases/download/$tag/"
-test "$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft)" = true &&
-  test "$(plutil -extract SUPublicEDKey raw "$app/Contents/Info.plist")" = "${public_key:?Verify the release key first}" &&
-  test "$(plutil -extract SUFeedURL raw "$app/Contents/Info.plist")" = "https://github.com/$repo/releases/latest/download/appcast.xml" &&
-  Scripts/check-release "$app" --team-id "${TEAM_ID:?Set TEAM_ID}" &&
-  xcrun stapler validate "$dmg" &&
-  cp "$dmg" "$channel/" &&
-  "$sparkle_bin/generate_appcast" --account Inkpluck --maximum-deltas 0 --embed-release-notes \
-    --download-url-prefix "$download_url" -o "$channel/appcast.xml" "$channel" &&
-  "$sparkle_bin/sign_update" --account Inkpluck --verify "$channel/appcast.xml" &&
-  test "$(xmllint --xpath 'string(/rss/channel/item/enclosure/@url)' "$channel/appcast.xml")" = "$download_url$(basename "$dmg")" &&
-  gh release upload "$tag" "$channel/$(basename "$dmg")" "$channel/appcast.xml" --repo "$repo"
-```
-
-Inspect the draft and both assets with `gh release view "$tag" --repo "$repo" --json isDraft,targetCommitish,assets`. Compare the uploaded SHA-256 digests with `shasum -a 256 "$channel/$(basename "$dmg")" "$channel/appcast.xml"`. If an upload was interrupted, verify the existing asset and upload the missing one from the same directory.
-
-When approving the public launch, publish the verified draft as the latest stable release. Confirm the stable feed URL serves the same signed bytes before announcing it. Until the first stable release is published, GitHub’s public latest-download link returns 404. [GitHub release behavior](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
-
-Before announcing the release, exercise **Check for Updates…** on both the previous and current public builds. From the older build, install through the circled arrow and verify the version, ordered selections, edited Copy Preview, and clipboard after relaunch.
+The command stops at the **unpublished draft**. Review Apple’s log, download the draft DMG through a browser on a clean compatible Mac, and check Gatekeeper, launch, clipboard consent, screenshot selection and copy. For upgrades, verify that history and an edited preview survive relaunch. When ready, publish the draft as the latest stable release and check the public feed. GitHub’s latest-download URL works after the first stable release is published.
