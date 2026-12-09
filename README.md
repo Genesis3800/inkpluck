@@ -7,7 +7,7 @@
 Search your screenshot history by its text. Select text on an image, edit the combined preview, and copy it in selection order.
 
 > [!NOTE]
-> Requires **macOS 26 or later on Apple silicon**. Apple’s Vision and VisionKit recognize text on-device.
+> Requires **macOS 26 or later on Apple silicon**.
 
 ## Build and install
 
