@@ -189,7 +189,7 @@ enum StorageCleanupChecks {
             try await waitUntil("one new screenshot available") { model.historyEntries.count == 1 }
             let nextID = model.historyEntries[0].id
             model.selectHistory(nextID)
-            try await waitUntil("switch to a saved image") { model.activeHistoryID == nextID }
+            try await waitUntil("switch to a saved image and its text") { model.activeHistoryID == nextID && model.canCopyAll }
             try check(model.evictedDraftNotice == nil, "The eviction warning belongs only to its open image")
             model.changeMode(.transcript)
             let transcript = model.result?.analysis.transcript ?? ""

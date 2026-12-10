@@ -30,6 +30,7 @@ final class ImageHistory {
     private(set) var needsRepair = false
     private(set) var skippedFromLastCopy = 0
     let search: HistorySearch
+    let readings: ImageReadings
     @ObservationIgnored var onMissingDraft: ((UUID) -> Void)?
     @ObservationIgnored var onHistoryCleared: ((Set<UUID>, Bool) -> Void)?
 
@@ -93,11 +94,17 @@ final class ImageHistory {
         case failure(String)
     }
 
-    init(store: HistoryStore, pasteboard: NSPasteboard) {
+    init(store: HistoryStore, pasteboard: NSPasteboard, readers: TextReaders = .system,
+         preparation: ReaderReadiness.Steps = .system) {
         self.store = store
-        self.search = HistorySearch(store: store)
+        let readings = ImageReadings(store: store, readers: readers,
+                                     readiness: ReaderReadiness(steps: preparation, clock: readers.clock))
+        self.readings = readings
+        self.search = HistorySearch(store: store) { [weak readings] id in try await readings?.searchText(for: id) }
         self.pasteboard = pasteboard
         self.access = pasteboard.accessBehavior
+        readings.onDocumentText = { [weak self] id, text in self?.search.replaceText(text, for: id) }
+        readings.onSaved = { [weak self] id, size in self?.recordSize(size, for: id) }
     }
 
     func start(restoringAfterUpdate: Bool = false, entriesChanged: @escaping () -> Void) {
@@ -255,6 +262,8 @@ final class ImageHistory {
         monitor = watcher
         watcher.suspendedForUpdate = restoringAfterUpdate
         watcher.start()
+        // macOS may still have to prepare the document reader, which takes most of a minute the first time.
+        readings.readiness.start()
     }
 
     private func reportUnavailable(_ error: any Error, doing task: String) {
@@ -276,6 +285,7 @@ final class ImageHistory {
     private func publish(_ snapshot: HistoryStore.Snapshot) {
         entries = snapshot.entries
         search.updateEntries(entries.map(\.id))
+        readings.keep(Set(entries.map(\.id)))
         preferredID = snapshot.activeID
         limit = snapshot.settings.limit
         monitor?.historyLimit = limit
@@ -323,6 +333,7 @@ final class ImageHistory {
     private func removeEntries(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
         entries.removeAll { ids.contains($0.id) }
+        readings.keep(Set(entries.map(\.id)))
         for id in ids {
             usedBytes -= sizes.removeValue(forKey: id) ?? 0
             editedSizes.removeValue(forKey: id)
@@ -482,6 +493,13 @@ final class ImageHistory {
             if try !writeDraft(draft, for: id) { onMissingDraft?(id) }
         }
         catch { notice = "Couldn’t save the selection. \(error.localizedDescription)" }
+    }
+
+    /// A saved reading changed an image's size. Writes made off the main thread can arrive out of order.
+    private func recordSize(_ size: HistoryStore.DraftSize, for id: UUID) {
+        if let newer = editedSizes[id], newer.savedAt > size.savedAt { return }
+        editedSizes[id] = size
+        if sizes[id] != nil { updateSize(size.bytes, for: id) }
     }
 
     private func writeDraft(_ draft: SavedSelection, for id: UUID, makeActive: Bool = false) throws -> Bool {

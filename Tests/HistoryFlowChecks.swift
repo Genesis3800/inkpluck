@@ -21,10 +21,12 @@ enum HistoryFlowChecks {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let documents = Counter()
-        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), recognizeDocument: { _, _ in
+        var readers = TextReaders.system
+        readers.document = { pixels in
             documents.add()
-            return DocumentLayout()
-        })
+            return try await DocumentReader.read(pixels)
+        }
+        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), readers: readers)
         model.startHistory()
         let amber = try await copy("AMBER HARBOR", to: board, in: model)
         let violet = try await copy("VIOLET CANYON", to: board, in: model)
@@ -35,7 +37,7 @@ enum HistoryFlowChecks {
         for (id, text) in [(amber, "AMBER HARBOR"), (violet, "VIOLET CANYON")] {
             let repeated = try await open(id, in: model)
             try check(!repeated && model.result?.analysis.transcript.contains(text) == true,
-                      "\(text) opens with the text already read for search")
+                      "\(text) opens with the reading saved by background indexing")
             try await waitUntil("document for " + text) { model.result?.document != nil }
         }
         let recognized = documents.count
@@ -120,8 +122,14 @@ enum HistoryFlowChecks {
 
     private static func checkUnlocatedDrag() async throws {
         let pixels = try await ImageImport.decode(.bytes(screenshot("HARBOR LANTERN MEADOW", size: 36)))
-        // Live Text did not corroborate the middle word, so its letters have no trusted position.
-        let map = try await FragmentMap.recognize(in: pixels, referenceText: "HARBOR MEADOW")
+        // The middle word's letters have no position, as on a line whose letters the reader couldn't place.
+        var reading = try await DocumentReader.read(pixels)
+        guard let index = reading.lines.firstIndex(where: { $0.text.contains("LANTERN") }),
+              let lantern = reading.lines[index].text.range(of: "LANTERN") else { throw CheckFailure("The reader missed the middle word.") }
+        let text = reading.lines[index].text
+        let lower = text.distance(from: text.startIndex, to: lantern.lowerBound), upper = text.distance(from: text.startIndex, to: lantern.upperBound)
+        for offset in lower..<upper { reading.lines[index].boxes[offset] = .null }
+        let map = FragmentMap(reading)
         guard let line = map.firstTextBounds else { throw CheckFailure("No text in the drag fixture.") }
         let image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
         var selected: [String] = []

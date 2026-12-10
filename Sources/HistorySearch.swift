@@ -17,11 +17,11 @@ private actor SearchDatabase {
         return (file.bytes, file.inode, .now)
     }
 
-    func save(_ transcript: String, for id: UUID, query: String) throws -> (saved: Bool, matches: Bool) {
+    func save(_ transcript: String, for id: UUID, query: String, replacing: Bool = false) throws -> (saved: Bool, matches: Bool) {
         try Task.checkCancellation()
         let text = TranscriptIndex.normalize(transcript)
-        switch try store.saveNormalizedTranscript(text, for: id) {
-        case .inserted:
+        switch try store.saveNormalizedTranscript(text, for: id, replacing: replacing) {
+        case .inserted, .replaced:
             return (true, !query.isEmpty && text.range(of: query, options: .literal) != nil)
         case .existing:
             // A second running copy may have indexed another valid OCR reading first.
@@ -73,12 +73,16 @@ final class HistorySearch {
 
     private let store: HistoryStore
     private let database: SearchDatabase
+    /// Text for an image's search row, or nil if the image has left history. It comes from the saved reading, the document
+    /// reader, or Live Text when that stands in.
+    private let readText: (UUID) async throws -> String?
     @ObservationIgnored private var ordered: [UUID] = []
     @ObservationIgnored private var retained: Set<UUID> = []
     @ObservationIgnored private var receivedEntries = false
     @ObservationIgnored private var supplied: [UUID: String] = [:]
+    /// The document reader's text for images whose row may hold Live Text's.
+    @ObservationIgnored private var replacements: [UUID: String] = [:]
     // The editor needs the same text. Keep it so opening an indexed screenshot does not read it again.
-    @ObservationIgnored private var originals: [UUID: String] = [:]
     @ObservationIgnored private var loaded = false
     @ObservationIgnored private var editorBusy = false
     @ObservationIgnored private var stopped = false
@@ -87,8 +91,9 @@ final class HistorySearch {
     @ObservationIgnored private var usageSample = ContinuousClock.Instant.now
     @ObservationIgnored private var indexInode: UInt64?
 
-    init(store: HistoryStore) {
+    init(store: HistoryStore, readText: @escaping (UUID) async throws -> String?) {
         self.store = store
+        self.readText = readText
         database = SearchDatabase(store)
     }
 
@@ -102,7 +107,7 @@ final class HistorySearch {
         failed.formIntersection(retained)
         matches.formIntersection(retained)
         supplied = supplied.filter { retained.contains($0.key) }
-        originals = originals.filter { retained.contains($0.key) }
+        replacements = replacements.filter { retained.contains($0.key) }
         if let indexingID, !retained.contains(indexingID) { worker?.cancel() }
         startWorker()
     }
@@ -129,13 +134,19 @@ final class HistorySearch {
         if busy { worker?.cancel() } else { startWorker() }
     }
 
-    func original(for id: UUID) -> String? { originals[id] }
-
-    func offerOriginal(_ transcript: String, for id: UUID) {
-        guard !stopped, retained.contains(id) else { return }
-        originals[id] = transcript
-        guard !indexed.contains(id) else { return }
+    /// Text the editor already has for an image without a search row, such as Live Text's while it stands in.
+    func supplyText(_ transcript: String, for id: UUID) {
+        guard !stopped, retained.contains(id), !indexed.contains(id), replacements[id] == nil else { return }
         supplied[id] = transcript
+        failed.remove(id)
+        startWorker()
+    }
+
+    /// The document reader's text replaces whatever the row held, and an open search follows the change.
+    func replaceText(_ transcript: String, for id: UUID) {
+        guard !stopped, retained.contains(id) else { return }
+        supplied[id] = nil
+        replacements[id] = transcript
         failed.remove(id)
         startWorker()
     }
@@ -145,7 +156,7 @@ final class HistorySearch {
         worker?.cancel()
         queryTask?.cancel()
         supplied.removeAll()
-        originals.removeAll()
+        replacements.removeAll()
     }
 
     func refreshStorageUsage() async {
@@ -183,7 +194,7 @@ final class HistorySearch {
 
     private var nextID: UUID? {
         // The editor has already done the expensive work for these images.
-        supplied.keys.first ?? ordered.first { !indexed.contains($0) && !failed.contains($0) }
+        replacements.keys.first ?? supplied.keys.first ?? ordered.first { !indexed.contains($0) && !failed.contains($0) }
     }
 
     private func startWorker() {
@@ -234,32 +245,32 @@ final class HistorySearch {
 
     private func index(_ id: UUID) async throws {
         let transcript: String
-        if let original = supplied.removeValue(forKey: id) {
+        let replacing = replacements[id] != nil
+        if let replacement = replacements.removeValue(forKey: id) {
+            transcript = replacement
+        } else if let original = supplied.removeValue(forKey: id) {
             transcript = original
         } else {
             indexingID = id
             defer { indexingID = nil }
-            transcript = try await Self.readTranscript(id, from: store)
-            if retained.contains(id), !stopped { originals[id] = transcript }
+            // The image left history. Marking it keeps the worker from picking it again before the entry list catches up.
+            guard let text = try await readText(id) else { failed.insert(id); return }
+            transcript = text
         }
         try Task.checkCancellation()
         let query = term
-        let write = try await database.save(transcript, for: id, query: query)
+        let write = try await database.save(transcript, for: id, query: query, replacing: replacing)
         guard retained.contains(id) else { return }
         guard write.saved else { failed.insert(id); return }
         supplied.removeValue(forKey: id)
         indexed.insert(id)
-        if query != term {
+        if query != term || (replacing && !query.isEmpty) {
+            // Replaced text may no longer match. Ask again, so a stale hit can't come back.
+            if replacing { matches.remove(id) }
             lookup()
         } else if write.matches {
             matches.insert(id)
         }
         await refreshStorageUsage()
-    }
-
-    @concurrent private static func readTranscript(_ id: UUID, from store: HistoryStore) async throws -> String {
-        let pixels = try await store.image(for: id)
-        let analysis = try await PanelModel.recognize(pixels)
-        return analysis.transcript
     }
 }

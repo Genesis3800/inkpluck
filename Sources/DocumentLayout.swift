@@ -1,5 +1,4 @@
 import CoreGraphics
-import CoreText
 import CryptoKit
 import Foundation
 import Vision
@@ -13,91 +12,29 @@ struct DocumentLine: Sendable {
 struct DocumentLayout: Sendable {
     var formatting = ParagraphFormatting(paragraphs: [])
     var tables: [DocumentTable] = []
-    /// The lines that can hold a web address. Only placing the links needs them.
-    var lines: LinkReading = []
-    /// QR codes that hold a web address.
-    var codes: [ImageLink] = []
 
+    init(formatting: ParagraphFormatting = ParagraphFormatting(paragraphs: []), tables: [DocumentTable] = []) {
+        self.formatting = formatting
+        self.tables = tables
+    }
+
+    init(_ reading: TextReading) {
+        formatting = ParagraphFormatting(paragraphs: reading.paragraphs)
+        tables = reading.tables
+    }
+
+    /// Tables read exactly as build 28 read them. Saved cells refer to a table by an identity made from its text and place,
+    /// and the tuned reader may find a table slightly differently. This finds the table those cells were made for.
     @concurrent
-    static func recognize(in pixels: CGImage, locatingTextLinks: Bool = false) async throws -> Self {
+    static func tablesAsInBuild28(in pixels: CGImage) async throws -> [DocumentTable] {
         let size = CGSize(width: pixels.width, height: pixels.height)
         var request = RecognizeDocumentsRequest()
         request.barcodeDetectionOptions.enabled = true
         request.barcodeDetectionOptions.symbologies = [.qr, .microQR]
         let documents = try await request.perform(on: pixels, orientation: .up)
-        var layout = Self()
-        var paragraphs: [[DocumentLine]] = []
-        for observation in documents {
-            try Task.checkCancellation()
-            let document = observation.document
-            for paragraph in document.paragraphs {
-                let lines = paragraph.lines.map { line in
-                    DocumentLine(text: line.transcript, bounds: line.boundingBox.toImageCoordinates(size, origin: .upperLeft),
-                                 shouldWrapToNextLine: line.shouldWrapToNextLine)
-                }
-                if !lines.isEmpty { paragraphs.append(lines) }
-            }
-            for table in document.tables {
-                try Task.checkCancellation()
-                if let table = DocumentTable(table, imageSize: size) { layout.tables.append(table) }
-            }
-            if locatingTextLinks {
-                for line in document.text.lines {
-                    try Task.checkCancellation()
-                    guard let text = line.topCandidates(1).first, text.string.contains(".") || text.string.contains("://"),
-                          let boxes = letters(in: text, imageSize: size) else { continue }
-                    layout.lines.append((text.string, boxes))
-                }
-            }
-            for code in document.barcodes {
-                try Task.checkCancellation()
-                let bounds = code.boundingBox.toImageCoordinates(size, origin: .upperLeft).intersection(CGRect(origin: .zero, size: size))
-                if let payload = code.payloadString, let url = await ImageLinks.webAddress(inCode: payload),
-                   let link = ImageLink(url: url, letters: [bounds]) { layout.codes.append(link) }
-            }
+        return documents.flatMap { observation in
+            observation.document.tables.compactMap { DocumentTable($0, imageSize: size) }
         }
-        layout.formatting = ParagraphFormatting(paragraphs: paragraphs)
-        return layout
-    }
-
-    /// A box for each character. This reader locates single characters in Chinese and Japanese. Elsewhere each one gets the
-    /// box of its whole word, so they share its width. Sometimes the reader joins two words and then gives a line's boxes to
-    /// the wrong ones. Letters in one word look several times as wide as in another, and the line is no use.
-    private static func letters(in text: RecognizedText, imageSize: CGSize) -> [CGRect]? {
-        func box(_ range: Range<String.Index>) -> CGRect {
-            text.boundingBox(for: range)?.boundingBox.toImageCoordinates(imageSize, origin: .upperLeft) ?? .null
-        }
-        var words: [[CGRect]] = []
-        var widths: [CGFloat] = []
-        for word in text.string.split(omittingEmptySubsequences: false, whereSeparator: \.isWhitespace) {
-            let letters = word.indices.map { $0..<word.index(after: $0) }
-            let whole = word.isEmpty ? .null : box(word.startIndex..<word.endIndex)
-            guard let first = letters.first, box(first) == whole else {
-                words.append(letters.map(box))
-                continue
-            }
-            let width = whole.width / CGFloat(letters.count)
-            words.append(letters.indices.map { CGRect(x: whole.minX + CGFloat($0) * width, y: whole.minY, width: width, height: whole.height) })
-            if letters.count > 4, whole.width > whole.height { widths.append(width) }
-        }
-        if let narrowest = widths.min(), let widest = widths.max(), widest > narrowest * 3 { return nil }
-        return Array(words.joined(separator: [.null]))
-    }
-
-    /// macOS compiles this model the first time an app uses it, which can take most of a minute and repeats
-    /// after a system update. Do that before the user needs a table. A blank image prepares only half of it.
-    @concurrent
-    static func prepare() async {
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: 256, height: 96, bitsPerComponent: 8, bytesPerRow: 0, space: space,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
-        context.setFillColor(CGColor(gray: 1, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: 256, height: 96))
-        let font = NSAttributedString.Key(kCTFontAttributeName as String)
-        let words = NSAttributedString(string: "Hello table", attributes: [font: CTFontCreateWithName("Helvetica" as CFString, 32, nil)])
-        context.textPosition = CGPoint(x: 20, y: 36)
-        CTLineDraw(CTLineCreateWithAttributedString(words), context)
-        if let image = context.makeImage() { _ = try? await recognize(in: image) }
     }
 }
 
@@ -144,11 +81,39 @@ struct DocumentTable: Identifiable, Equatable, Sendable {
         columnBounds = (0..<columnCount).map {
             CGRect(x: xs[$0], y: bounds.minY, width: xs[$0 + 1] - xs[$0], height: bounds.height)
         }
-        // Bind stored edits to both source content and location, including repeated tables.
-        let encoded = (try? JSONEncoder().encode(rows)) ?? Data()
-        id = "\(Int(bounds.midX.rounded())):\(Int(bounds.midY.rounded())):" +
-            Data(SHA256.hash(data: encoded)).base64EncodedString()
+        id = Self.identity(rows: rows, bounds: bounds)
     }
+
+    /// A table rebuilt from saved or joined parts. Its identity comes from its text and place, as for a table just read.
+    init?(rows: [[String]], bounds: CGRect, rowBounds: [CGRect], columnBounds: [CGRect]) {
+        guard !rows.isEmpty, rows.count == rowBounds.count, !columnBounds.isEmpty,
+              rows.allSatisfy({ $0.count == columnBounds.count }), !bounds.isNull, !bounds.isEmpty else { return nil }
+        self.init(id: Self.identity(rows: rows, bounds: bounds), rows: rows, bounds: bounds, rowBounds: rowBounds, columnBounds: columnBounds)
+    }
+
+    /// A table exactly as saved, keeping the identity its saved cells refer to.
+    init(id: String, rows: [[String]], bounds: CGRect, rowBounds: [CGRect], columnBounds: [CGRect]) {
+        self.id = id
+        self.rows = rows
+        self.bounds = bounds
+        self.rowBounds = rowBounds
+        self.columnBounds = columnBounds
+    }
+
+    /// Bind stored edits to both source content and location, including repeated tables.
+    static func identity(rows: [[String]], bounds: CGRect) -> String {
+        let encoded = (try? JSONEncoder().encode(rows)) ?? Data()
+        return "\(Int(bounds.midX.rounded())):\(Int(bounds.midY.rounded())):" + Data(SHA256.hash(data: encoded)).base64EncodedString()
+    }
+
+    /// The same table in a picture that was moved or resized. Its identity follows its new place.
+    func transformed(by transform: CGAffineTransform) -> DocumentTable {
+        let moved = bounds.applying(transform)
+        return DocumentTable(rows: rows, bounds: moved, rowBounds: rowBounds.map { $0.applying(transform) },
+                             columnBounds: columnBounds.map { $0.applying(transform) }) ?? self
+    }
+
+    func offsetBy(y: CGFloat) -> DocumentTable { transformed(by: CGAffineTransform(translationX: 0, y: y)) }
 
     /// Preserve the measured dividers of unequal cells. Interpolate positions only where
     /// Vision supplied no usable edge, such as an entire column covered by merged cells.
@@ -219,6 +184,13 @@ struct TableSelection: Codable, Sendable {
     private var otherTableEdits: [String: CellEdits]?
 
     init(tableID: String) { self.tableID = tableID }
+
+    /// Every table this selection and its kept edits refer to.
+    var referencedTableIDs: Set<String> {
+        var ids: Set<String> = [tableID]
+        if let otherTableEdits { ids.formUnion(otherTableEdits.keys) }
+        return ids
+    }
 
     func selectingTable(_ id: String) -> Self {
         guard id != tableID else { return self }

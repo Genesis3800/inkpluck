@@ -4,7 +4,7 @@ import SQLite3
 
 /// A rebuildable, on-device cache of original OCR. Keep queries off the history lock used by editors.
 struct TranscriptIndex: Sendable {
-    enum WriteResult { case inserted, existing, removed }
+    enum WriteResult { case inserted, existing, replaced, removed }
 
     struct CacheReset: LocalizedError {
         var errorDescription: String? { "The screenshot search index needs to be rebuilt." }
@@ -47,10 +47,12 @@ struct TranscriptIndex: Sendable {
         }
     }
 
-    func save(_ text: String, id: UUID, ifPresent: () -> Bool) throws -> WriteResult {
+    /// Adds an image's text. With `replacing`, text already stored for it is replaced: the document reader's text then takes
+    /// the place of Live Text's. Older builds only ever add, so two running builds never undo each other.
+    func save(_ text: String, id: UUID, replacing: Bool = false, ifPresent: () -> Bool) throws -> WriteResult {
         try withLock {
             guard ifPresent() else { return .removed }
-            do { return try Database(url).insert(text, id: id) }
+            do { return try Database(url).insert(text, id: id, replacing: replacing) }
             catch let error as Database.Failure where error.isCorrupt {
                 try discardDatabase()
                 throw CacheReset()
@@ -142,12 +144,26 @@ struct TranscriptIndex: Sendable {
             guard result == SQLITE_DONE else { throw Failure(code: result) }
         }
 
-        func insert(_ text: String, id: UUID) throws -> WriteResult {
-            try withStatement("INSERT INTO transcript (id, body) VALUES (?, ?) ON CONFLICT(id) DO NOTHING") { statement in
+        func insert(_ text: String, id: UUID, replacing: Bool) throws -> WriteResult {
+            let existed = replacing ? try contains(id) : false
+            let sql = replacing
+                ? "INSERT INTO transcript (id, body) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body WHERE transcript.body IS NOT excluded.body"
+                : "INSERT INTO transcript (id, body) VALUES (?, ?) ON CONFLICT(id) DO NOTHING"
+            return try withStatement(sql) { statement in
                 try bind(id.uuidString, at: 1, to: statement)
                 try bind(text, at: 2, to: statement)
                 try finish(statement)
-                return sqlite3_changes(handle) == 1 ? .inserted : .existing
+                guard sqlite3_changes(handle) == 1 else { return .existing }
+                return existed ? .replaced : .inserted
+            }
+        }
+
+        private func contains(_ id: UUID) throws -> Bool {
+            try withStatement("SELECT 1 FROM transcript WHERE id = ?") { statement in
+                try bind(id.uuidString, at: 1, to: statement)
+                let result = sqlite3_step(statement)
+                guard result == SQLITE_ROW || result == SQLITE_DONE else { throw Failure(code: result) }
+                return result == SQLITE_ROW
             }
         }
 
