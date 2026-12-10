@@ -107,6 +107,10 @@ def main():
             sys.exit(f"Missing Sparkle component: {path}")
         if team_requirement:
             check_executable(path, team_requirement, True)
+    if team_requirement or args.non_notarized:
+        architectures = subprocess.check_output(["/usr/bin/lipo", "-archs", framework / "Sparkle"], text=True).split()
+        if architectures != ["arm64"] or (current / "Resources/fr.lproj").exists():
+            sys.exit("Run Scripts/trim-sparkle on the app before packaging it.")
 
     signed = codesign("--display", "--entitlements", "-", "--xml", app)
     permissions = plistlib.loads(signed.stdout) if signed.stdout else {}

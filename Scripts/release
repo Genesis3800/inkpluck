@@ -207,6 +207,8 @@ def archive_and_package(source, work, dmg, version, build, packages, public, ide
         "-derivedDataPath", work / "derived", "-clonedSourcePackagesDirPath", packages,
         "-onlyUsePackageVersionsFromResolvedFile", "-xcconfig", cfg, "-archivePath", archive,
         f"MARKETING_VERSION={version}", f"CURRENT_PROJECT_VERSION={build}", *options, "archive", cwd=source)
+    app = archive / "Products/Applications/Inkpluck.app"
+    run(source / "Scripts/trim-sparkle", app, *(["--identity", fingerprint] if identity else []))
     if identity:
         export_options = read_plist(source / "Configuration/DeveloperIDExport.plist")
         export_options.update(teamID=team, signingCertificate=fingerprint, manageAppVersionAndBuildNumber=False)
@@ -215,8 +217,6 @@ def archive_and_package(source, work, dmg, version, build, packages, public, ide
         run("xcodebuild", "-exportArchive", "-archivePath", archive, "-exportOptionsPlist", export_plist,
             "-exportPath", work / "export")
         app = work / "export/Inkpluck.app"
-    else:
-        app = archive / "Products/Applications/Inkpluck.app"
     info = read_plist(app / "Contents/Info.plist")
     expected = {"CFBundleIdentifier": bundle_id, "CFBundleVersion": str(build),
                 "CFBundleShortVersionString": version, "SUPublicEDKey": public, "SUFeedURL": FEED,
@@ -237,7 +237,7 @@ def archive_and_package(source, work, dmg, version, build, packages, public, ide
         volume_name = "Inkpluck" if non_notarized else "Inkpluck Rehearsal"
         with tempfile.TemporaryDirectory(dir=dmg.parent) as staging:
             candidate = Path(staging) / dmg.name
-            run("hdiutil", "create", "-quiet", "-fs", "APFS", "-format", "UDZO", "-volname", volume_name,
+            run("hdiutil", "create", "-quiet", "-fs", "APFS", "-format", "ULMO", "-volname", volume_name,
                 "-srcfolder", volume, candidate)
             run("hdiutil", "verify", candidate)
             candidate.replace(dmg)

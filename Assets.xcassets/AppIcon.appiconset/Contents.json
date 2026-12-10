@@ -15,7 +15,6 @@
     {
       "size": "32x32",
       "idiom": "mac",
-      "filename": "Inkpluck-32@1x.png",
       "scale": "1x"
     },
     {
@@ -39,7 +38,6 @@
     {
       "size": "256x256",
       "idiom": "mac",
-      "filename": "Inkpluck-256@1x.png",
       "scale": "1x"
     },
     {
@@ -51,7 +49,6 @@
     {
       "size": "512x512",
       "idiom": "mac",
-      "filename": "Inkpluck-512@1x.png",
       "scale": "1x"
     },
     {

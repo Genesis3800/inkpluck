@@ -21,7 +21,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/volume"
 ditto "$app" "$work/volume/Inkpluck.app"
 ln -s /Applications "$work/volume/Applications"
-hdiutil create -srcfolder "$work/volume" -volname Inkpluck -fs APFS -format UDZO -o "$work/Inkpluck.dmg"
+hdiutil create -srcfolder "$work/volume" -volname Inkpluck -fs APFS -format ULMO -o "$work/Inkpluck.dmg"
 codesign --timestamp --sign "$identity" --identifier local.pictexter.PicTexter.dmg "$work/Inkpluck.dmg"
 codesign --verify --strict -R="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"" "$work/Inkpluck.dmg"
 hdiutil verify "$work/Inkpluck.dmg"

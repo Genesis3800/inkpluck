@@ -118,6 +118,7 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
                 info = plistlib.load(file)
             assert info["CFBundleVersion"] == str(build) and info["SUFeedURL"] == base + "/appcast.xml"
             assert info["CFBundleIdentifier"] == BUNDLE_ID and info["SUPublicEDKey"] == public
+            run(ROOT / "Scripts/trim-sparkle", app)
             run("codesign", "--verify", "--strict", "--deep", app)
             signed = run("codesign", "--display", "--entitlements", "-", "--xml", app, capture_output=True)
             actual = plistlib.loads(signed.stdout)
@@ -128,7 +129,7 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
             image_root.mkdir()
             run("ditto", app, image_root / APP)
             (image_root / "Applications").symlink_to("/Applications")
-            run("hdiutil", "create", "-quiet", "-volname", "Inkpluck Trial", "-fs", "APFS", "-format", "UDZO",
+            run("hdiutil", "create", "-quiet", "-volname", "Inkpluck Trial", "-fs", "APFS", "-format", "ULMO",
                 "-srcfolder", image_root, feed / f"Inkpluck-{build}.dmg")
         signer = tools_at(packages)
         # The replacement changes only the advertised version. The trial declines it before downloading.

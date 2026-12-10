@@ -1,0 +1,44 @@
+#!/usr/bin/python3
+"""Remove the parts of Sparkle that Inkpluck can never use from a built app, then sign it again.
+
+Inkpluck runs only on Apple silicon. It is in English, and Sparkle follows the language of the app around it.
+"""
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("app", type=Path)
+    parser.add_argument("--identity", default="-", help="signing certificate fingerprint (default: ad-hoc)")
+    args = parser.parse_args()
+    framework = args.app.resolve() / "Contents/Frameworks/Sparkle.framework"
+    sparkle = (framework / "Versions/Current").resolve()
+    updater, services = sparkle / "Updater.app", sparkle / "XPCServices"
+    executables = [sparkle / "Sparkle", sparkle / "Autoupdate", updater / "Contents/MacOS/Updater",
+                   services / "Installer.xpc/Contents/MacOS/Installer",
+                   services / "Downloader.xpc/Contents/MacOS/Downloader"]
+    missing = [path for path in executables if not path.is_file()]
+    if missing:
+        sys.exit(f"Missing Sparkle component: {missing[0]}")
+
+    for path in executables:
+        if subprocess.check_output(["/usr/bin/lipo", "-archs", path], text=True).split() != ["arm64"]:
+            subprocess.run(["/usr/bin/lipo", path, "-thin", "arm64", "-output", path], check=True)
+    for language in sparkle.rglob("*.lproj"):
+        if language.name not in ("Base.lproj", "en.lproj"):
+            shutil.rmtree(language)
+
+    # Sign from the inside out, keeping each component's own identifier and sandbox permissions.
+    timestamp = [] if args.identity == "-" else ["--timestamp"]
+    for path in (services / "Downloader.xpc", services / "Installer.xpc", sparkle / "Autoupdate", updater, framework, args.app):
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", args.identity, *timestamp, "--options", "runtime",
+                        "--preserve-metadata=identifier,entitlements,flags,runtime", path], check=True)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", args.app], check=True)
+
+
+if __name__ == "__main__":
+    main()

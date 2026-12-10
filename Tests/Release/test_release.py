@@ -35,6 +35,7 @@ class ReleaseChecks(unittest.TestCase):
             def simulate(*command, **kwargs):
                 if command[:2] == ("hdiutil", "create"):
                     self.assertEqual(command[command.index("-volname") + 1], "Inkpluck")
+                    self.assertEqual(command[command.index("-format") + 1], "ULMO")
                     command[-1].write_bytes(b"disk image")
 
             with patch.object(release, "run", side_effect=simulate) as run:
@@ -47,7 +48,11 @@ class ReleaseChecks(unittest.TestCase):
             expected = release.read_plist(source / "Configuration/Inkpluck.entitlements")
             expected["com.apple.security.cs.disable-library-validation"] = True
             self.assertEqual(permissions, expected)
-            run.assert_any_call(source / "Scripts/check-release", app, "--non-notarized")
+            # The checks must see the app exactly as it is packaged.
+            steps = [call.args for call in run.call_args_list]
+            trimmed = steps.index((source / "Scripts/trim-sparkle", app))
+            checked = steps.index((source / "Scripts/check-release", app, "--non-notarized"))
+            self.assertLess(trimmed, checked)
             self.assertEqual(dmg.read_bytes(), b"disk image")
 
     def test_non_notarized_candidate_survives_local_trial_and_stages_the_same_files(self):
