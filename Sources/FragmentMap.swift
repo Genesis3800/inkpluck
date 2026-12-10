@@ -11,7 +11,7 @@ struct FragmentSpan: Codable, Equatable, Sendable {
 }
 
 struct FragmentMap: Sendable {
-    private struct Line: Sendable {
+    fileprivate struct Line: Sendable {
         let start: Int
         let boxes: [CGRect]
         let bounds: CGRect
@@ -20,44 +20,76 @@ struct FragmentMap: Sendable {
     }
 
     let imageSize: CGSize
-    private let characters: [Character]
-    private let lines: [Line]
+    fileprivate let characters: [Character]
+    fileprivate let lines: [Line]
     var isEmpty: Bool { !lines.contains { !$0.bounds.isNull } }
     var firstTextBounds: CGRect? { lines.first { !$0.bounds.isNull }?.bounds }
 
+    /// The fast recognizer's result before it is compared with the transcript.
+    struct Reading: Sendable {
+        fileprivate struct Line: Sendable {
+            let observation: RecognizedTextObservation
+            let text: String
+            let boxes: [CGRect]
+        }
+        fileprivate let size: CGSize
+        fileprivate let lines: [Line]
+    }
+
     @concurrent
     static func recognize(in image: CGImage, referenceText: String? = nil) async throws -> FragmentMap {
+        try await read(image).map(referenceText: referenceText)
+    }
+
+    @concurrent
+    static func read(_ image: CGImage) async throws -> Reading {
         try Task.checkCancellation()
         let size = CGSize(width: image.width, height: image.height)
         let imageRect = CGRect(origin: .zero, size: size)
-        let reference = referenceText.map(TranscriptVocabulary.init)
         var request = RecognizeTextRequest()
         // The fast recognizer locates individual characters. The accurate recognizer gives word boxes.
         request.recognitionLevel = .fast
         request.usesLanguageCorrection = false
         request.minimumTextHeightFraction = min(request.minimumTextHeightFraction, Float(8 / size.height))
         let observations = try await request.perform(on: image, orientation: .up)
+        // Vision answers one character at a time, and each answer costs more on a longer line.
+        let lines = try await withThrowingTaskGroup(of: (Int, Reading.Line?).self) { group in
+            for (index, observation) in observations.enumerated() {
+                group.addTask {
+                    guard let candidate = observation.topCandidates(1).first, !candidate.string.isEmpty else { return (index, nil) }
+                    let text = candidate.string
+                    var boxes: [CGRect] = []
+                    for start in text.indices {
+                        if boxes.count.isMultiple(of: 32) { try Task.checkCancellation() }
+                        boxes.append(candidate.boundingBox(for: start..<text.index(after: start))?.boundingBox
+                            .toImageCoordinates(size, origin: .upperLeft).intersection(imageRect) ?? .null)
+                    }
+                    return (index, Reading.Line(observation: observation, text: text, boxes: boxes))
+                }
+            }
+            var ordered = [Reading.Line?](repeating: nil, count: observations.count)
+            for try await (index, line) in group { ordered[index] = line }
+            return ordered.compactMap { $0 }
+        }
+        return Reading(size: size, lines: lines)
+    }
+}
+
+extension FragmentMap.Reading {
+    func map(referenceText: String?) -> FragmentMap {
+        let reference = referenceText.map(TranscriptVocabulary.init)
         var characters: [Character] = []
-        var lines: [Line] = []
-        for observation in observations {
-            try Task.checkCancellation()
-            guard let candidate = observation.topCandidates(1).first, !candidate.string.isEmpty else { continue }
-            let text = candidate.string
+        var lines: [FragmentMap.Line] = []
+        for source in self.lines {
+            let text = source.text
+            let observation = source.observation
             let trusted = reference?.trustedIndices(in: text)
             if !lines.isEmpty { characters.append("\n") }
             let start = characters.count
             var boxes: [CGRect] = []
             var previousBox = CGRect.null
             for index in text.indices {
-                if boxes.count.isMultiple(of: 32) { try Task.checkCancellation() }
-                let characterRange = index..<text.index(after: index)
-                let rect: CGRect
-                if trusted?.contains(index) == false {
-                    rect = .null
-                } else {
-                    rect = candidate.boundingBox(for: characterRange)?.boundingBox
-                        .toImageCoordinates(size, origin: .upperLeft).intersection(imageRect) ?? .null
-                }
+                let rect = trusted?.contains(index) == false ? CGRect.null : source.boxes[boxes.count]
                 let box = rect.isEmpty ? CGRect.null : rect
                 if !box.isNull && box == previousBox {
                     // If Vision gives adjacent characters one shared box, neither has an independent hit target.
@@ -87,12 +119,13 @@ struct FragmentMap: Sendable {
                 }
             }
             let bounds = boxes.reduce(CGRect.null) { $0.union($1) }
-            lines.append(Line(start: start, boxes: boxes, bounds: bounds, direction: direction))
+            lines.append(FragmentMap.Line(start: start, boxes: boxes, bounds: bounds, direction: direction))
         }
-        try Task.checkCancellation()
         return FragmentMap(imageSize: size, characters: characters, lines: lines)
     }
+}
 
+extension FragmentMap {
     /// A caret is the insertion boundary on the side of the glyph nearest the pointer.
     func caret(at point: CGPoint, nearest: Bool) -> Int? {
         guard let (line, offset) = hit(at: point, nearest: nearest) else { return nil }

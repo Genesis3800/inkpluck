@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import CryptoKit
 import Foundation
 import Vision
@@ -38,6 +39,22 @@ struct DocumentLayout: Sendable {
         }
         layout.formatting = ParagraphFormatting(paragraphs: paragraphs)
         return layout
+    }
+
+    /// macOS compiles this model the first time an app uses it, which can take most of a minute and repeats
+    /// after a system update. Do that before the user needs a table. A blank image prepares only half of it.
+    @concurrent
+    static func prepare() async {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: 256, height: 96, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 256, height: 96))
+        let font = NSAttributedString.Key(kCTFontAttributeName as String)
+        let words = NSAttributedString(string: "Hello table", attributes: [font: CTFontCreateWithName("Helvetica" as CFString, 32, nil)])
+        context.textPosition = CGPoint(x: 20, y: 36)
+        CTLineDraw(CTLineCreateWithAttributedString(words), context)
+        if let image = context.makeImage() { _ = try? await recognize(in: image) }
     }
 }
 

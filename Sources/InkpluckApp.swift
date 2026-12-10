@@ -38,6 +38,7 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.startHistory(restoringAfterUpdate: updates?.didJustUpdate == true)
+        Task(name: "Prepare table recognition", priority: .utility) { await DocumentLayout.prepare() }
         #if DEBUG || INKPLUCK_DIRECT_DOWNLOAD
         updates?.prepareForRelaunch = model.prepareForUpdateRelaunch
         updates?.finishEditingForRelaunch = model.finishEditingForUpdate

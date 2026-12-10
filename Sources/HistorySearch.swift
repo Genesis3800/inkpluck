@@ -71,6 +71,8 @@ final class HistorySearch {
     @ObservationIgnored private var retained: Set<UUID> = []
     @ObservationIgnored private var receivedEntries = false
     @ObservationIgnored private var supplied: [UUID: String] = [:]
+    // The editor needs the same text. Keep it so opening an indexed screenshot does not read it again.
+    @ObservationIgnored private var originals: [UUID: String] = [:]
     @ObservationIgnored private var loaded = false
     @ObservationIgnored private var editorBusy = false
     @ObservationIgnored private var stopped = false
@@ -94,6 +96,7 @@ final class HistorySearch {
         failed.formIntersection(retained)
         matches.formIntersection(retained)
         supplied = supplied.filter { retained.contains($0.key) }
+        originals = originals.filter { retained.contains($0.key) }
         if let indexingID, !retained.contains(indexingID) { worker?.cancel() }
         startWorker()
     }
@@ -120,8 +123,12 @@ final class HistorySearch {
         if busy { worker?.cancel() } else { startWorker() }
     }
 
+    func original(for id: UUID) -> String? { originals[id] }
+
     func offerOriginal(_ transcript: String, for id: UUID) {
-        guard !stopped, retained.contains(id), !indexed.contains(id) else { return }
+        guard !stopped, retained.contains(id) else { return }
+        originals[id] = transcript
+        guard !indexed.contains(id) else { return }
         supplied[id] = transcript
         failed.remove(id)
         startWorker()
@@ -132,6 +139,7 @@ final class HistorySearch {
         worker?.cancel()
         queryTask?.cancel()
         supplied.removeAll()
+        originals.removeAll()
     }
 
     func refreshStorageUsage() async {
@@ -226,6 +234,7 @@ final class HistorySearch {
             indexingID = id
             defer { indexingID = nil }
             transcript = try await Self.readTranscript(id, from: store)
+            if retained.contains(id), !stopped { originals[id] = transcript }
         }
         try Task.checkCancellation()
         let query = term

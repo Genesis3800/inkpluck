@@ -40,7 +40,7 @@ final class PanelModel {
 
         let image: NSImage
         let pixels: CGImage
-        let analysis: ImageAnalysis
+        let analysis: Recognition
         var geometry: Geometry
         var document: DocumentLayout?
 
@@ -53,6 +53,15 @@ final class PanelModel {
             if case .ready(let map) = geometry { return map }
             return nil
         }
+    }
+
+    /// The transcript is all Inkpluck uses from VisionKit's analysis.
+    struct Recognition: Sendable { let transcript: String }
+
+    /// What Vision found in a screenshot the user has already opened.
+    private struct Located {
+        let map: FragmentMap?
+        var document: DocumentLayout?
     }
 
     private(set) var phase: Phase = .idle
@@ -85,6 +94,11 @@ final class PanelModel {
     @ObservationIgnored private var loadingHistoryID: UUID?
     @ObservationIgnored private var geometryTask: Task<Void, Never>?
     @ObservationIgnored private var documentTask: Task<Void, Never>?
+    // A new image's characters are located while its transcript is being read.
+    @ObservationIgnored private var reading: (pixels: CGImage, task: Task<FragmentMap.Reading, any Error>)?
+    // Going back to a recent screenshot does not repeat recognition. The latest is last.
+    @ObservationIgnored private var located: [(id: UUID, found: Located)] = []
+    private static let locatedLimit = 20
     @ObservationIgnored private var lastClipboardVersion: Int?
     @ObservationIgnored private var savedImageRanges: [NSRange]?
     @ObservationIgnored private var confirmation: Task<Void, Never>?
@@ -260,6 +274,7 @@ final class PanelModel {
     }
 
     private func discardRemovedImages(_ removed: Set<UUID>, clearAll: Bool) {
+        located.removeAll { clearAll || removed.contains($0.id) }
         if clearAll || loadingHistoryID.map(removed.contains) == true {
             invalidateWork()
             finishUpdateRestoration()
@@ -571,9 +586,15 @@ final class PanelModel {
     private func invalidateWork() {
         work?.cancel()
         work = nil
+        cancelReading()
         loadingHistoryID = nil
         phase = .idle
         historySearch?.prioritizeEditor(false)
+    }
+
+    private func cancelReading() {
+        reading?.task.cancel()
+        reading = nil
     }
 
     private func clearNotice() {
@@ -615,9 +636,16 @@ final class PanelModel {
                 try Task.checkCancellation()
                 loadingHistoryID = id
                 let image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
-                phase = .recognizing(image)
-                let analysis = try await Self.recognize(pixels)
-                try Task.checkCancellation()
+                let analysis: Recognition
+                // Background indexing has usually read a copied screenshot before the panel opens.
+                if let id, let known = historySearch?.original(for: id) {
+                    analysis = Recognition(transcript: known)
+                } else {
+                    phase = .recognizing(image)
+                    reading = (pixels, Task(name: "Locate selectable characters") { try await FragmentMap.read(pixels) })
+                    analysis = try await Self.recognize(pixels)
+                    try Task.checkCancellation()
+                }
                 if let id { historySearch?.offerOriginal(analysis.transcript, for: id) }
                 geometryTask?.cancel()
                 geometryTask = nil
@@ -633,11 +661,17 @@ final class PanelModel {
                 activeHistoryID = id
                 missingDraftID = nil
                 if let id { history?.activate(id) }
-                result = Result(image: image, pixels: pixels, analysis: analysis,
-                                geometry: analysis.transcript.isEmpty ? .ready(nil) : .pending)
+                let earlier = located.last { $0.id == id }?.found
+                let geometry: Result.Geometry = if analysis.transcript.isEmpty { .ready(nil) }
+                    else if let earlier { .ready(earlier.map) } else { .pending }
+                result = Result(image: image, pixels: pixels, analysis: analysis, geometry: geometry, document: earlier?.document)
+                if restoreImageRangesIfPossible() { saveDraft() }
                 prepareFragmentsIfNeeded()
+                cancelReading() // Nothing claims it when the image has no text.
             } catch {
+                // A cancelled import has already released its reading, and a newer one may now own it.
                 guard !Task.isCancelled else { return }
+                cancelReading()
                 if automaticVersion != nil, let failure = error as? ImageImport.Failure {
                     switch failure {
                     case .sensitive, .noImage: return
@@ -664,11 +698,15 @@ final class PanelModel {
         guard geometryTask == nil, let result, result.preparingFragments else { return }
         let pixels = result.pixels
         let transcript = result.analysis.transcript
+        // The reading may belong to a newer image that is still loading.
+        let started = reading?.pixels === pixels ? reading?.task : nil
+        if started != nil { reading = nil }
         geometryTask = Task(name: "Locate selectable characters") { [weak self] in
-            let map = try? await FragmentMap.recognize(in: pixels, referenceText: transcript)
+            let map = try? await Self.locate(in: pixels, transcript: transcript, started: started)
             guard !Task.isCancelled, let self, self.result?.pixels === pixels else { return }
             self.result?.geometry = .ready(map?.isEmpty == false ? map : nil)
             self.geometryTask = nil
+            if map != nil { self.remember(Located(map: self.result?.fragmentMap)) }
             if self.restoreImageRangesIfPossible() { self.saveDraft() }
             self.prepareDocumentIfNeeded()
         }
@@ -683,7 +721,27 @@ final class PanelModel {
             guard !Task.isCancelled, let self, self.result?.pixels === pixels else { return }
             self.result?.document = document ?? DocumentLayout()
             self.documentTask = nil
+            // Locating characters can fail. Remember tables only alongside a real result, so the next opening tries again.
+            let isLocated = result.analysis.transcript.isEmpty || self.located.contains { $0.id == self.activeHistoryID }
+            if let document, isLocated { self.remember(Located(map: self.result?.fragmentMap, document: document)) }
         }
+    }
+
+    @concurrent private static func locate(in pixels: CGImage, transcript: String,
+                                           started: Task<FragmentMap.Reading, any Error>?) async throws -> FragmentMap {
+        try await withTaskCancellationHandler {
+            let reading = if let started { try await started.value } else { try await FragmentMap.read(pixels) }
+            try Task.checkCancellation()
+            return reading.map(referenceText: transcript)
+        } onCancel: { started?.cancel() }
+    }
+
+    private func remember(_ found: Located) {
+        guard let id = activeHistoryID else { return }
+        // Forget this ID's earlier result and any image that has left history.
+        located.removeAll { old in old.id == id || history?.entries.contains { $0.id == old.id } != true }
+        located.append((id, found))
+        if located.count > Self.locatedLimit { located.removeFirst() }
     }
 
     @discardableResult
@@ -700,10 +758,9 @@ final class PanelModel {
         return true
     }
 
-    // Transfer the fresh analysis once. The main actor owns it for the rest of its lifetime.
-    @concurrent static func recognize(_ pixels: CGImage) async throws -> sending ImageAnalysis {
+    @concurrent static func recognize(_ pixels: CGImage) async throws -> Recognition {
         try Task.checkCancellation()
-        return try await ImageAnalyzer().analyze(pixels, orientation: .up, configuration: .init(.text))
+        return Recognition(transcript: try await ImageAnalyzer().analyze(pixels, orientation: .up, configuration: .init(.text)).transcript)
     }
 
     func copy(all: Bool) {
