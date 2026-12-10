@@ -87,6 +87,11 @@ final class PanelModel {
     @ObservationIgnored private var panelVisible = false
     @ObservationIgnored private var fullViewOpen = false
     @ObservationIgnored private var restoringAfterUpdate = false
+    // A screenshot newer than this one is what the user has come to see.
+    @ObservationIgnored private var newestSeen: Date?
+    // Copies made before the panel opened can still be on their way into history.
+    @ObservationIgnored private var followsCopiesUntil: Date?
+    @ObservationIgnored private var keepsEditorOnOpen = false
     @ObservationIgnored private var finishingUpdate = false
     @ObservationIgnored private var clearingHistory = false
     @ObservationIgnored private var settingsSession = UUID()
@@ -146,8 +151,15 @@ final class PanelModel {
     }
 
     func startHistory(restoringAfterUpdate: Bool = false) {
-        if restoringAfterUpdate { self.restoringAfterUpdate = true }
-        history?.start(restoringAfterUpdate: restoringAfterUpdate) { [weak self] in self?.showInitialHistory() }
+        if restoringAfterUpdate {
+            self.restoringAfterUpdate = true
+            keepsEditorOnOpen = true
+        }
+        history?.start(restoringAfterUpdate: restoringAfterUpdate) { [weak self] in
+            guard let self, let history else { return }
+            if newestSeen == nil, history.isReady { newestSeen = history.entries.first?.date ?? .distantPast }
+            showHistory()
+        }
     }
 
     func finishHistory() async { await history?.finish() }
@@ -229,6 +241,20 @@ final class PanelModel {
         storageConfirmation = StorageConfirmation(plan: plan, numberedEntries: zip(numbers, entries).map(NumberedHistoryEntry.init))
     }
 
+    /// Deletes one image after the user has confirmed it in the sidebar.
+    func deleteImage(_ id: UUID) async {
+        guard historySettingsReady, !isChangingHistory, !finishingUpdate, storageConfirmation == nil,
+              let position = historyEntries.firstIndex(where: { $0.id == id }) else { return }
+        settingsError = nil
+        clearNotice()
+        let number = position + 1
+        await applyStorageChange(HistoryChangePlan(change: .clearCustom(number...number), affectedIDs: [id]))
+        // Another running copy may have deleted it first. Report only an image that is still here.
+        if historyEntries.contains(where: { $0.id == id }) { notice = settingsError }
+        settingsError = nil
+        showHistory()
+    }
+
     private func requestChange(_ plan: HistoryChangePlan) async {
         guard historySettingsReady, !isChangingHistory, !finishingUpdate else { return }
         settingsError = nil
@@ -304,11 +330,26 @@ final class PanelModel {
         clearNotice()
     }
 
-    private func showInitialHistory() {
-        guard panelVisible || fullViewOpen || restoringAfterUpdate, !clearingHistory, result == nil, work == nil, let history else { return }
+    private func showHistory() {
+        guard panelVisible || fullViewOpen || restoringAfterUpdate, !clearingHistory, let history else { return }
+        if let copied = newScreenshot {
+            show(copied)
+            return
+        }
+        guard result == nil, work == nil else { return }
         let previous = history.entries.first { $0.id == history.preferredID && $0.thumbnail != nil }
-        if let entry = previous ?? history.entries.first(where: { $0.thumbnail != nil }) { selectHistory(entry.id) }
+        if let entry = previous ?? history.entries.first(where: { $0.thumbnail != nil }) { show(entry.id) }
         else if history.isReady || history.notice != nil { finishUpdateRestoration() }
+    }
+
+    /// A screenshot copied while the panel was closed replaces the one on display, whose edits are already saved.
+    private var newScreenshot: UUID? {
+        guard panelVisible, !fullViewOpen, !restoringAfterUpdate, let followsCopiesUntil, let newestSeen,
+              let newest = history?.entries.first, newest.thumbnail != nil, newest.date > newestSeen, newest.date <= followsCopiesUntil,
+              newest.id != activeHistoryID, newest.id != loadingHistoryID else { return nil }
+        // Text on an image that isn't in history exists only in the editor.
+        let isSaved = activeHistoryID != nil && evictedDraftNotice == nil
+        return isSaved || (!hasSelection && tableSelection == nil) ? newest.id : nil
     }
 
     private func finishUpdateRestoration() {
@@ -318,6 +359,11 @@ final class PanelModel {
     }
 
     func selectHistory(_ id: UUID) {
+        followsCopiesUntil = nil
+        show(id)
+    }
+
+    private func show(_ id: UUID) {
         guard !finishingUpdate, let history, history.entries.contains(where: { $0.id == id }) else { return }
         if activeHistoryID == id, result != nil {
             invalidateWork()
@@ -422,6 +468,7 @@ final class PanelModel {
     }
 
     private func saveDraft() {
+        followsCopiesUntil = nil // The user is working on this image.
         previewBeforeJoining = nil
         guard let history, let id = activeHistoryID else { return }
         history.save(currentDraft, for: id)
@@ -544,12 +591,17 @@ final class PanelModel {
     }
 
     func opened() {
+        let appearing = !panelVisible
         panelVisible = true
         prepareFragmentsIfNeeded()
         if let history {
             startHistory()
             history.checkClipboard()
-            showInitialHistory()
+            if appearing {
+                followsCopiesUntil = keepsEditorOnOpen ? nil : Date()
+                keepsEditorOnOpen = false
+            }
+            showHistory()
             return
         }
         guard pasteboard.accessBehavior == .alwaysAllow else { return }
@@ -563,6 +615,7 @@ final class PanelModel {
 
     func paste(_ providers: [NSItemProvider]) {
         guard !finishingUpdate else { return }
+        followsCopiesUntil = nil
         startHistory()
         let date = Date()
         let submittedAt = HistoryMoment.now
@@ -577,6 +630,10 @@ final class PanelModel {
 
     func dismissed() {
         panelVisible = false
+        followsCopiesUntil = nil
+        if let newest = history?.entries.first { newestSeen = newest.date }
+        // A forgotten search would hide the next screenshot.
+        historySearch?.query = ""
         cancelWorkIfHidden()
     }
 

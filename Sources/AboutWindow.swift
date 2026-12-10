@@ -3,6 +3,7 @@ import SwiftUI
 
 struct AboutView: View {
     let version: String?
+    var build: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -16,6 +17,7 @@ struct AboutView: View {
                         .font(.system(size: 32, weight: .bold))
                     if let version {
                         Text("Version \(version)").foregroundStyle(PanelPalette.secondaryText)
+                            .help(build.map { "Build " + $0 } ?? "Version " + version)
                     }
                 }
             }
@@ -28,7 +30,7 @@ struct AboutView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: "© 2026 Priyank Gupta")
                 HStack(spacing: 3) {
-                    Text("Built with love, by Priyank gupta,")
+                    Text("Built with love, by Priyank Gupta")
                     Link(destination: URL(string: "https://x.com/PriyankGupta03")!) {
                         Image("XMark").resizable().scaledToFit()
                             .frame(width: 12, height: 12)
@@ -68,7 +70,8 @@ struct AboutView: View {
 final class AboutWindowController {
     private lazy var window: NSWindow = {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        let content = NSHostingView(rootView: AboutView(version: version))
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let content = NSHostingView(rootView: AboutView(version: version, build: build))
         let window = InkpluckWindow(contentRect: CGRect(origin: .zero, size: content.fittingSize),
                                    styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.title = "About Inkpluck"

@@ -13,6 +13,7 @@ struct PanelView: View {
     @State private var screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1024, height: 768)
     @FocusState private var searching: Bool
     @State private var previewFocused = false
+    @State private var deletingImage: UUID?
 
     var body: some View {
         let width = min(model.hasHistory ? 800 : 620, screenSize.width - 16)
@@ -21,7 +22,7 @@ struct PanelView: View {
         let layout = useStrip ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         layout {
             if model.hasHistory {
-                HistorySidebar(model: model, horizontal: useStrip, searching: $searching,
+                HistorySidebar(model: model, horizontal: useStrip, searching: $searching, deleting: $deletingImage,
                                manageHistory: { showSettings(.storage) })
                     .frame(width: useStrip ? nil : 166)
                 Divider()
@@ -81,6 +82,7 @@ struct PanelView: View {
             model.opened()
         } else {
             searching = false
+            deletingImage = nil
             model.dismissed()
         }
     }

@@ -5,6 +5,7 @@ struct HistorySidebar: View {
     let model: PanelModel
     let horizontal: Bool
     let searching: FocusState<Bool>.Binding
+    @Binding var deleting: UUID?
     var manageHistory: () -> Void = {}
 
     var body: some View {
@@ -26,7 +27,7 @@ struct HistorySidebar: View {
                 }
             }
             if model.historyEntries.isEmpty {
-                Text("No images yet").font(.caption).foregroundStyle(PanelPalette.secondaryText)
+                Text(model.historyNeedsRepair ? "History unavailable" : "No images yet").font(.caption).foregroundStyle(PanelPalette.secondaryText)
             } else if !entries.isEmpty {
                 ScrollViewReader { proxy in
                     ScrollView(horizontal ? .horizontal : .vertical) {
@@ -50,6 +51,13 @@ struct HistorySidebar: View {
                 .frame(height: horizontal ? 59 : nil)
             }
             if !horizontal { Spacer(minLength: 0) }
+            if let id = deleting, let position = model.historyEntries.firstIndex(where: { $0.id == id }) {
+                // An alert can take focus from a menu bar panel and close it, so ask in place.
+                DeleteConfirmation(number: position + 1, horizontal: horizontal, cancel: { deleting = nil }) {
+                    deleting = nil
+                    Task { await model.deleteImage(id) }
+                }
+            }
             if model.automaticCollection && !model.backgroundAccessAllowed {
                 Button("Open Clipboard Settings", action: model.requestHistoryAccess)
                     .buttonStyle(.link)
@@ -82,11 +90,40 @@ struct HistorySidebar: View {
 
     private func thumbnails(_ entries: [NumberedHistoryEntry]) -> some View {
         ForEach(entries) { item in
-            HistoryThumbnail(entry: item.entry, position: item.number, horizontal: horizontal, selected: item.id == model.activeHistoryID) {
+            HistoryThumbnail(entry: item.entry, position: item.number, horizontal: horizontal, selected: item.id == model.activeHistoryID,
+                             delete: { deleting = item.id }) {
                 searching.wrappedValue = false
                 model.selectHistory(item.id)
             }
         }
+    }
+}
+
+private struct DeleteConfirmation: View {
+    let number: Int
+    let horizontal: Bool
+    let cancel: () -> Void
+    let delete: () -> Void
+
+    var body: some View {
+        let layout = horizontal ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+        layout {
+            Text("Delete #\(number) and its edits?")
+                .font(.caption).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Button("Cancel", action: cancel)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("cancelDeleteImage")
+                Button("Delete", role: .destructive, action: delete)
+                    .buttonStyle(.borderedProminent).tint(.red)
+                    .accessibilityIdentifier("confirmDeleteImage")
+            }
+            .controlSize(.small)
+        }
+        .padding(7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(PanelPalette.field, in: RoundedRectangle(cornerRadius: 6))
+        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(PanelPalette.fieldBorder).allowsHitTesting(false) }
     }
 }
 
@@ -156,6 +193,7 @@ private struct HistoryThumbnail: View {
     let position: Int
     let horizontal: Bool
     let selected: Bool
+    let delete: () -> Void
     let select: () -> Void
 
     private var preview: Image {
@@ -200,6 +238,8 @@ private struct HistoryThumbnail: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu { Button("Delete Image…", role: .destructive, action: delete) }
+        .accessibilityAction(named: "Delete Image…", delete)
         .accessibilityLabel("Image \(position), copied \(entry.date.formatted(date: .abbreviated, time: .standard))")
         .accessibilityIdentifier("historyImage-\(entry.id.uuidString)")
         .accessibilityAddTraits(selected ? .isSelected : [])

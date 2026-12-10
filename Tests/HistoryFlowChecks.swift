@@ -13,6 +13,9 @@ enum HistoryFlowChecks {
         try await checkUnlocatedDrag()
         try await checkRepair(directory: directory.appending(path: "repair"))
         try await checkSearchRetry(directory: directory.appending(path: "retry"))
+        try await checkNewestOnOpen(directory: directory.appending(path: "newest"))
+        try await checkUnsavedEditorOnOpen(directory: directory.appending(path: "unsaved"))
+        try await checkSidebarDelete(directory: directory.appending(path: "delete"))
     }
 
     private static func checkReopening(directory: URL) async throws {
@@ -217,6 +220,145 @@ enum HistoryFlowChecks {
         try await waitUntil("retried reading") { model.filteredHistoryEntries.map(\.id) == [entry.id] }
         try check(model.historySearch?.failedCount == 0, "A new search tries again to read an image that failed before")
         await model.finishHistory()
+    }
+
+    private static func checkNewestOnOpen(directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
+        model.startHistory()
+        func shows(_ id: UUID) -> Bool { model.activeHistoryID == id && model.canCopyAll }
+        let amber = try await copy("AMBER HARBOR", to: board, in: model)
+        model.opened()
+        try await waitUntil("first screenshot") { shows(amber) && model.result?.fragmentMap != nil }
+        try selectFirstWord(in: model)
+        model.editCopyPreview("amber edit")
+        model.historySearch?.query = "amber"
+        model.dismissed()
+
+        let violet = try await copy("VIOLET CANYON", to: board, in: model)
+        model.opened()
+        try await waitUntil("new screenshot") { shows(violet) }
+        try check(model.filteredHistoryEntries.map(\.id) == [violet, amber],
+                  "Opening the panel shows the new screenshot, and an old search no longer hides it")
+        let copper = try await copy("COPPER MEADOW", to: board, in: model)
+        try await Task.sleep(for: .milliseconds(300))
+        try check(shows(violet), "A copy made while the panel is open leaves the image on display alone")
+        model.dismissed()
+        model.opened()
+        try await Task.sleep(for: .milliseconds(300))
+        try check(shows(violet), "Reopening without a newer copy returns to the same image")
+        _ = try await open(amber, in: model)
+        try check(model.selectionText == "amber edit", "The replaced screenshot keeps its edits")
+
+        // Open before the copy has reached history, as a quick click on the menu bar icon does.
+        model.dismissed()
+        board.clearContents()
+        guard board.setData(try screenshot("SILVER LAGOON"), forType: .png) else { throw CheckFailure("Private clipboard unavailable.") }
+        model.opened()
+        try await waitUntil("copy that was still being saved") {
+            model.historyEntries.count == 4 && shows(model.historyEntries[0].id)
+        }
+        try check(model.result?.analysis.transcript.contains("SILVER") == true, "A copy still being saved appears as soon as it is ready")
+
+        model.setFullViewOpen(true)
+        model.dismissed()
+        let ivory = try await copy("IVORY SUMMIT", to: board, in: model)
+        model.opened()
+        try await Task.sleep(for: .milliseconds(300))
+        try check(!shows(ivory) && !shows(copper) && model.result?.analysis.transcript.contains("SILVER") == true,
+                  "An open Full View keeps its image")
+        model.setFullViewOpen(false)
+        await model.finishHistory()
+
+        // After an update the user returns to the edit in progress, even if a screenshot arrived meanwhile.
+        let restored = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
+        restored.startHistory(restoringAfterUpdate: true)
+        try await waitUntil("editor after an update") { restored.canCopyAll }
+        let editor = restored.activeHistoryID
+        _ = try await copy("JADE ORCHARD", to: board, in: restored)
+        restored.opened()
+        try await Task.sleep(for: .milliseconds(300))
+        try check(restored.activeHistoryID == editor, "The first opening after an update returns to the restored editor")
+        await restored.finishHistory()
+    }
+
+    private static func checkUnsavedEditorOnOpen(directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
+        model.startHistory()
+        let oldest = try await copy("AMBER HARBOR", to: board, in: model)
+        await model.requestImageLimit(1)
+        model.opened()
+        try await waitUntil("only screenshot") { model.activeHistoryID == oldest && model.result?.fragmentMap != nil }
+        try selectFirstWord(in: model)
+        model.editCopyPreview("only in the editor")
+        model.dismissed()
+        _ = try await copy("VIOLET CANYON", to: board, in: model)
+        model.opened()
+        try await Task.sleep(for: .milliseconds(300))
+        try check(model.activeHistoryID == oldest && model.selectionText == "only in the editor" && model.evictedDraftNotice != nil,
+                  "Text on an image that has left history is never replaced by a new screenshot")
+        await model.finishHistory()
+    }
+
+    private static func checkSidebarDelete(directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let store = HistoryStore(directory: directory)
+        let model = PanelModel(pasteboard: board, historyStore: store)
+        model.startHistory()
+        var ids: [UUID] = []
+        for text in ["AMBER HARBOR", "VIOLET CANYON", "COPPER MEADOW"] { ids.insert(try await copy(text, to: board, in: model), at: 0) }
+        let host = NSHostingView(rootView: PanelView(model: model).environment(\.accessibilityEnabled, true))
+        let panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: host.fittingSize),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.contentView = host
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil) }
+        try await waitUntil("newest screenshot in the panel") { model.activeHistoryID == ids[0] && model.canCopyAll }
+        let size = host.fittingSize
+
+        // SwiftUI scroll areas expose their contents by location rather than as accessibility children.
+        func thumbnail(_ id: UUID) -> AnyObject? {
+            host.layoutSubtreeIfNeeded()
+            guard let list: NSScrollView = descendant(of: host, matching: { $0.className.contains("HostingScrollView") }) else { return nil }
+            let frame = panel.convertToScreen(list.convert(list.bounds, to: nil))
+            return stride(from: frame.maxY - 4, to: frame.minY, by: -12).lazy
+                .map { host.accessibilityHitTest(NSPoint(x: frame.midX, y: $0)) as AnyObject }
+                .first { $0.accessibilityIdentifier?() == "historyImage-\(id.uuidString)" }
+        }
+        func requestDelete(_ id: UUID) async throws {
+            var action: NSAccessibilityCustomAction?
+            try await waitUntil("delete action") {
+                action = thumbnail(id)?.accessibilityCustomActions?()?.first { $0.name == "Delete Image…" }
+                return action != nil
+            }
+            guard action?.handler?() == true else { throw CheckFailure("Could not ask to delete an image.") }
+        }
+        try await requestDelete(ids[1])
+        try await pressButton("cancelDeleteImage", in: host)
+        try await Task.sleep(for: .milliseconds(150))
+        try check(model.historyEntries.map(\.id) == ids && host.fittingSize == size, "Cancelling keeps the image and the panel size")
+        try await requestDelete(ids[1])
+        // A copy that arrives first renumbers the list, but the confirmed image stays the same.
+        ids.insert(try await copy("SILVER LAGOON", to: board, in: model), at: 0)
+        try await pressButton("confirmDeleteImage", in: host)
+        try await waitUntil("deleted image") { model.historyEntries.map(\.id) == [ids[0], ids[1], ids[3]] }
+        try check(model.activeHistoryID == ids[1] && !FileManager.default.fileExists(atPath: directory.appending(path: "entry-\(ids[2])").path),
+                  "Deleting another image from the sidebar removes its files and keeps the editor")
+        try await requestDelete(ids[1])
+        try await pressButton("confirmDeleteImage", in: host)
+        try await waitUntil("next image") { model.activeHistoryID == ids[0] && model.canCopyAll }
+        try check(try await store.snapshot().entries.map(\.id) == [ids[0], ids[3]], "Deleting the image on display opens the next one")
+        await model.finishHistory()
+    }
+
+    private static func selectFirstWord(in model: PanelModel) throws {
+        guard let map = model.result?.fragmentMap, let box = map.firstTextBounds,
+              let word = map.word(at: CGPoint(x: box.minX + 12, y: box.midY)) else { throw CheckFailure("No word to select.") }
+        model.commitFragment(word, additive: false)
     }
 
     /// Opens a saved image and reports whether its text had to be read again.
