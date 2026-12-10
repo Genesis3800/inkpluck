@@ -85,7 +85,7 @@ final class PanelModel {
 
     private let history: ImageHistory?
     private let pasteboard: NSPasteboard
-    private let recognizeDocument: @Sendable (CGImage) async throws -> DocumentLayout
+    private let recognizeDocument: @Sendable (CGImage, Bool) async throws -> DocumentLayout
     private let openAddress: (URL) -> Bool
     @ObservationIgnored private var panelVisible = false
     @ObservationIgnored private var fullViewOpen = false
@@ -112,7 +112,7 @@ final class PanelModel {
     @ObservationIgnored private var confirmation: Task<Void, Never>?
 
     init(pasteboard: NSPasteboard = .general, historyStore: HistoryStore? = nil,
-         recognizeDocument: @escaping @Sendable (CGImage) async throws -> DocumentLayout = DocumentLayout.recognize(in:),
+         recognizeDocument: @escaping @Sendable (CGImage, Bool) async throws -> DocumentLayout = DocumentLayout.recognize(in:locatingTextLinks:),
          openAddress: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         self.pasteboard = pasteboard
         self.recognizeDocument = recognizeDocument
@@ -148,7 +148,9 @@ final class PanelModel {
     var needsHistoryTrim: Bool { historyEntries.count > HistorySettings.imageLimits.upperBound }
     var historyNotice: String? {
         if let notice = history?.notice { return notice }
-        if let copy = history?.limitedCopy { return "Saved the first \(copy.saved) of \(copy.copied) copied images." }
+        if let skipped = history?.skippedFromLastCopy, skipped > 0 {
+            return skipped == 1 ? "Skipped 1 image from this copy." : "Skipped \(skipped) images from this copy."
+        }
         return needsHistoryTrim ? "Review the trim in Manage History to save new images." : nil
     }
     var backgroundAccessAllowed: Bool {
@@ -799,7 +801,7 @@ final class PanelModel {
         guard documentTask == nil, let result, !result.preparingFragments, result.document == nil else { return }
         let pixels = result.pixels
         documentTask = Task(name: "Read screenshot document structure", priority: .utility) { [weak self, recognizeDocument] in
-            var document = try? await recognizeDocument(pixels)
+            var document = try? await recognizeDocument(pixels, result.links.needsDocumentLines)
             let links = if let document { await Self.complete(result.links, with: document) } else { result.links }
             document?.lines = []
             guard !Task.isCancelled, let self, self.result?.pixels === pixels else { return }

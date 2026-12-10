@@ -138,7 +138,7 @@ enum TableChecks {
         let multipleTables = document
         let (gate, release) = AsyncStream<Void>.makeStream()
         defer { release.finish() }
-        let delayed = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp)) { _ in
+        let delayed = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp)) { _, _ in
             for await _ in gate { break }
             return multipleTables
         }
@@ -169,7 +169,7 @@ enum TableChecks {
                   "Returning to the first table starts a fresh selection and restores its corrected cell")
         await delayed.finishHistory()
 
-        let restored = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp)) { _ in multipleTables }
+        let restored = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp)) { _, _ in multipleTables }
         restored.opened()
         try await waitUntil("multi-table draft after relaunch", timeout: .seconds(120)) { restored.isSelectingCells }
         restored.copyTable()

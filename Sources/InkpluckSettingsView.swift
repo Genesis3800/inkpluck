@@ -114,7 +114,7 @@ private struct GeneralSettingsView: View {
             })) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Automatically collect copied images").fontWeight(.medium)
-                    Text(model.historyNeedsRepair ? "New copies aren’t saved until you repair history in Storage." :
+                    Text(model.historyNeedsRepair ? "Repair history in Storage before turning on collection." :
                             model.automaticCollection ? "Add new clipboard images to history while Inkpluck is running." :
                             "Collection is paused. You can still paste images into Inkpluck.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -205,7 +205,7 @@ private struct StorageSettingsView: View {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Repair history").fontWeight(.medium)
-                    Text("Rebuild the list from your saved images. Nothing is deleted. New copies aren’t saved until then.")
+                    Text("Restore your saved images and edits. You can turn collection back on in General.")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

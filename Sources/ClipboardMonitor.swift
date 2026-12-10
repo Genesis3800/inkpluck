@@ -15,7 +15,7 @@ final class ClipboardMonitor {
 
     private let pasteboard: NSPasteboard
     private let onImage: (Int, ImageImport.Input) -> Void
-    private let onCopy: (_ saved: Int, _ skipped: Int) -> Void
+    private let onCopy: (_ skipped: Int) -> Void
     private let onAccessChange: (NSPasteboard.AccessBehavior) -> Void
     private let accessBehavior: (NSPasteboard) -> NSPasteboard.AccessBehavior
     private var polling: Task<Void, Never>?
@@ -31,7 +31,7 @@ final class ClipboardMonitor {
     init(
         pasteboard: NSPasteboard,
         onImage: @escaping (Int, ImageImport.Input) -> Void,
-        onCopy: @escaping (_ saved: Int, _ skipped: Int) -> Void,
+        onCopy: @escaping (_ skipped: Int) -> Void,
         onAccessChange: @escaping (NSPasteboard.AccessBehavior) -> Void,
         accessBehavior: @escaping (NSPasteboard) -> NSPasteboard.AccessBehavior = { $0.accessBehavior }
     ) {
@@ -81,7 +81,7 @@ final class ClipboardMonitor {
         let (inputs, skipped) = ImageImport.historyInputs(from: pasteboard, limit: min(Self.batchLimit, historyLimit))
         guard !inputs.isEmpty, pasteboard.changeCount == version else { return }
         deliveredVersion = version
-        onCopy(inputs.count, skipped)
+        onCopy(skipped)
         // History puts new captures at the top. Deliver the first copied item last.
         for input in inputs.reversed() { onImage(version, input) }
     }

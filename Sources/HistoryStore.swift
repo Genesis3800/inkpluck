@@ -706,7 +706,8 @@ final class HistoryStore: Sendable {
         index.sortByRecency()
         // The saved limit is gone. Use the smallest usual one that keeps every recovered image.
         let limit = [HistorySettings().limit, 50, 100].first { $0 >= found.count } ?? found.count
-        index.preferences = HistorySettings(limit: min(limit, HistorySettings.imageLimits.upperBound))
+        // The previous collection preference is also lost. Only an explicit resume may capture again.
+        index.preferences = HistorySettings(limit: min(limit, HistorySettings.imageLimits.upperBound), isPaused: true)
         try withIndexLock {
             // Another running copy may have repaired the index first.
             guard try isDamaged() else { return }

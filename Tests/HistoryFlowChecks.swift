@@ -22,7 +22,7 @@ enum HistoryFlowChecks {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let documents = Counter()
-        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), recognizeDocument: { _ in
+        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), recognizeDocument: { _, _ in
             documents.add()
             return DocumentLayout()
         })
@@ -83,7 +83,7 @@ enum HistoryFlowChecks {
         let kept = model.historyEntries.map(\.id)
         try check(kept.count == 20 && kept[0] == first.id && Set(kept.dropFirst(5)) == Set(edited.suffix(15)),
                   "Copying 21 image files adds the first five and keeps the 15 newest edited screenshots")
-        try check(model.historyNotice == "Saved the first 5 of 21 copied images.", "A limited copy says what was saved")
+        try check(model.historyNotice == "Skipped 16 images from this copy.", "A limited copy reports how many images were skipped")
         try store.saveSelection(SavedSelection(nativeText: "photo note"), for: first.id)
         await model.finishHistory()
 
@@ -94,6 +94,9 @@ enum HistoryFlowChecks {
         try check(Array(relaunched.historyEntries.map(\.id).dropFirst()) == Array(kept.dropLast()) &&
                   (try store.selection(for: first.id)).nativeText == "photo note" && relaunched.historyNotice == nil,
                   "Relaunching with the same files on the clipboard keeps every image and edit")
+        board.clearContents()
+        guard board.writeObjects(Array(files.prefix(6)) as [NSURL]) else { throw CheckFailure("Could not copy six image files.") }
+        try await waitUntil("one skipped image") { relaunched.historyNotice == "Skipped 1 image from this copy." }
         await relaunched.finishHistory()
     }
 
@@ -155,12 +158,12 @@ enum HistoryFlowChecks {
             let folder = directory.appending(path: unreadable ? "unreadable" : "missing")
             let store = HistoryStore(directory: folder)
             var ids: [UUID] = []
-            for text in ["OLDEST", "MIDDLE", "NEWEST"] {
-                guard let entry = try await store.insert(pixels(text)) else { throw CheckFailure("Could not seed the repair fixture.") }
+            for number in 1...20 {
+                guard let entry = try await store.insert(pixels("SAVED \(number)")) else { throw CheckFailure("Could not seed the repair fixture.") }
                 ids.insert(entry.id, at: 0)
-                try await Task.sleep(for: .milliseconds(20)) // Distinct file dates.
+                try store.saveSelection(SavedSelection(nativeText: "edit \(entry.id)"), for: entry.id)
             }
-            try store.saveSelection(SavedSelection(nativeText: "kept edit"), for: ids[2])
+            _ = try store.setPaused(true, clipboard: HistoryClipboardVersion(board))
             let index = folder.appending(path: "index.json")
             if unreadable {
                 try Data("{".utf8).write(to: index)
@@ -170,15 +173,18 @@ enum HistoryFlowChecks {
                 try files.removeItem(at: index)
             }
             board.clearContents()
+            guard board.setData(try screenshot("COPIED WHILE PAUSED"), forType: .png) else { throw CheckFailure("Private clipboard unavailable.") }
             let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: folder))
             model.startHistory()
             try await waitUntil("damaged history") { model.historyNeedsRepair }
             try check(!model.historySettingsReady && !model.automaticCollection && model.historyNotice?.contains("Manage History") == true,
                       "\(unreadable ? "An unreadable" : "A missing") index explains that new copies aren’t saved")
             await model.repairHistory()
-            try check(model.historySettingsReady && !model.historyNeedsRepair && model.automaticCollection && model.settingsError == nil &&
-                      model.historyNotice == nil && Set(model.historyEntries.map(\.id)) == Set(ids) &&
-                      (try store.selection(for: ids[2])).nativeText == "kept edit", "Repair History brings back every image and edit")
+            try check(model.historySettingsReady && !model.historyNeedsRepair && !model.automaticCollection && model.settingsError == nil &&
+                      model.historyNotice == nil && (try store.settings()).isPaused, "Repair leaves collection paused on disk and in the app")
+            try check(Set(model.historyEntries.map(\.id)) == Set(ids) &&
+                      (try ids.allSatisfy { try store.selection(for: $0).nativeText == "edit \($0)" }),
+                      "Repair keeps all 20 images and edits with another image on the clipboard")
             if unreadable {
                 let names = try files.contentsOfDirectory(atPath: folder.path)
                 try check(names.contains { $0.hasPrefix("index-damaged-") } && names.contains("entry-\(ids[1])"),
@@ -186,12 +192,15 @@ enum HistoryFlowChecks {
             } else {
                 try check(model.historyEntries.map(\.id) == ids, "Repair restores the order from the saved files")
             }
+            await model.setAutomaticCollection(true)
+            try check(model.automaticCollection && (try store.settings()).ignoredClipboard == HistoryClipboardVersion(board),
+                      "Explicitly resuming collection skips the image copied while paused")
             let next = try await copy("AFTER REPAIR", to: board, in: model)
             board.clearContents()
-            guard board.setData(try screenshot("OLDEST"), forType: .png) else { throw CheckFailure("Private clipboard unavailable.") }
-            try await waitUntil("recopied image") { model.historyEntries.first?.id == ids[2] }
-            try check(model.historyEntries.count == 4 && model.historyEntries[1].id == next,
-                      "After a repair, new copies are saved and a known image is not duplicated")
+            guard board.setData(try screenshot("SAVED 20"), forType: .png) else { throw CheckFailure("Private clipboard unavailable.") }
+            try await waitUntil("recopied image") { model.historyEntries.first?.id == ids[0] }
+            try check(Set(model.historyEntries.map(\.id)) == Set(ids.dropLast()).union([next]) && model.historyEntries[1].id == next,
+                      "After resuming, one new copy is saved and recopying a recovered image preserves its ID")
             await model.finishHistory()
         }
 

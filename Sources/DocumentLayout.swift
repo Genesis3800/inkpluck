@@ -19,7 +19,7 @@ struct DocumentLayout: Sendable {
     var codes: [ImageLink] = []
 
     @concurrent
-    static func recognize(in pixels: CGImage) async throws -> Self {
+    static func recognize(in pixels: CGImage, locatingTextLinks: Bool = false) async throws -> Self {
         let size = CGSize(width: pixels.width, height: pixels.height)
         var request = RecognizeDocumentsRequest()
         request.barcodeDetectionOptions.enabled = true
@@ -41,11 +41,13 @@ struct DocumentLayout: Sendable {
                 try Task.checkCancellation()
                 if let table = DocumentTable(table, imageSize: size) { layout.tables.append(table) }
             }
-            for line in document.text.lines {
-                try Task.checkCancellation()
-                guard let text = line.topCandidates(1).first, text.string.contains(".") || text.string.contains("://"),
-                      let boxes = letters(in: text, imageSize: size) else { continue }
-                layout.lines.append((text.string, boxes))
+            if locatingTextLinks {
+                for line in document.text.lines {
+                    try Task.checkCancellation()
+                    guard let text = line.topCandidates(1).first, text.string.contains(".") || text.string.contains("://"),
+                          let boxes = letters(in: text, imageSize: size) else { continue }
+                    layout.lines.append((text.string, boxes))
+                }
             }
             for code in document.barcodes {
                 try Task.checkCancellation()

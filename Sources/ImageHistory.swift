@@ -28,8 +28,7 @@ final class ImageHistory {
     private(set) var usedBytes: Int64 = 0
     private(set) var isReady = false
     private(set) var needsRepair = false
-    /// The latest copy held more images than one copy may add.
-    private(set) var limitedCopy: (saved: Int, copied: Int)?
+    private(set) var skippedFromLastCopy = 0
     let search: HistorySearch
     @ObservationIgnored var onMissingDraft: ((UUID) -> Void)?
     @ObservationIgnored var onHistoryCleared: ((Set<UUID>, Bool) -> Void)?
@@ -216,8 +215,8 @@ final class ImageHistory {
             let stamp = HistoryClipboardVersion(pasteboard, version: version)
             input.yield(.capture(Capture(source: .clipboard(data, stamp), date: date, promoteExisting: version != launchVersion,
                                          submittedAt: .now)))
-        }, onCopy: { [weak self] saved, skipped in
-            self?.limitedCopy = skipped > 0 ? (saved, saved + skipped) : nil
+        }, onCopy: { [weak self] skipped in
+            self?.skippedFromLastCopy = skipped
         }, onAccessChange: { [weak self] access in self?.access = access })
         // Read the small preference record before the monitor's first synchronous check.
         // This also permits a launch immediately followed by Quit to flush a new clipboard image.

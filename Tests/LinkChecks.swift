@@ -149,11 +149,15 @@ enum LinkChecks {
                     == ["api.example.com/v1/a 0:4-33", "api.example.com/v2/a 1:4-33"], "An address with a space read into it keeps its place")
         try check(await places("fetch('https://example.net/news').then(r", document: [("fetch('https://example.net/news').then(r", 0)]) == ["example.net/news 0:7-31"],
                   "A link inside a longer run of text gets only its own letters")
+        let caption = "Scan this code."
+        let qrOnly = try await DocumentLayout.recognize(in: ImageImport.decode(.bytes(page([caption], code: "https://example.com/map"))))
+        try check(qrOnly.lines.isEmpty && qrOnly.codes.map(\.url.absoluteString) == ["https://example.com/map"],
+                  "A QR code is recognized without measuring letters in an ordinary caption")
         // It gives one box for a whole run of letters, except in Chinese and Japanese.
         for (text, address, limit) in [("fetch('https://example.net/news').then(read)", "https://example.net/news", 30.0),
                                        ("会議の議事録（status.example.org/pricing）を確認してください。", "status.example.org/pricing", 12.0)] {
             var real = await ImageLinks(transcript: text, lines: [])
-            real.complete(with: try await DocumentLayout.recognize(in: ImageImport.decode(.bytes(page([text])))))
+            real.complete(with: try await DocumentLayout.recognize(in: ImageImport.decode(.bytes(page([text]))), locatingTextLinks: true))
             let before = text.prefix(upTo: try unwrap(text.range(of: address)).lowerBound)
             let (start, end) = (point(after: String(before), row: 0).x, point(after: before + address, row: 0).x)
             let bounds = real.placed.first?.bounds ?? .null
@@ -343,10 +347,10 @@ enum LinkChecks {
         let gate = Gate()
         var opened: [URL] = []
         var opens = true
-        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), recognizeDocument: { pixels in
+        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), recognizeDocument: { pixels, locatingTextLinks in
             gate.arrive()
             while !gate.isOpen { try await Task.sleep(for: .milliseconds(10)) }
-            return try await DocumentLayout.recognize(in: pixels)
+            return try await DocumentLayout.recognize(in: pixels, locatingTextLinks: locatingTextLinks)
         }, openAddress: { opened.append($0); return opens })
         let stage = Stage(PanelView(model: model).environment(\.accessibilityEnabled, true))
         defer { stage.close() }

@@ -34,6 +34,8 @@ struct ImageLinks: Sendable {
     private var letters: [[CGRect]?] = []
     private(set) var placed: [ImageLink] = []
 
+    var needsDocumentLines: Bool { placement != nil }
+
     init() {}
 
     /// The fast recognizer's lines place many links at once.
