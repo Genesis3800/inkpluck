@@ -370,18 +370,26 @@ struct CopyFooter: View {
                 CopyPreviewField(model: model, focused: $previewFocused)
             }
             HStack(spacing: 8) {
-                HStack(spacing: 0) {
-                    if !model.isSelectingCells && model.canUndoJoinedLines {
+                HStack(spacing: 8) {
+                    if model.isSelectingCells {
+                        TableRangeButton(model: model)
+                    } else if model.canUndoJoinedLines {
                         Button("Undo", action: model.undoJoinedLines)
                             .accessibilityIdentifier("undoJoinWrappedLines")
                             .help("Restore the original line breaks (⌘Z)")
-                    } else if !model.isSelectingCells && model.canJoinWrappedLines {
+                    } else if model.canJoinWrappedLines {
                         Button("Join Wrapped Lines", action: model.joinWrappedLines)
                             .accessibilityIdentifier("joinWrappedLines")
                             .help("Join wrapped text and preserve separate paragraphs")
-                    } else {
+                    } else if model.footerNotice == nil {
                         SelectionStatus(model: model)
                             .font(.caption).foregroundStyle(PanelPalette.secondaryText)
+                    }
+                    if let notice = model.footerNotice {
+                        Text(verbatim: notice)
+                            .font(.caption).foregroundStyle(PanelPalette.secondaryText)
+                            .lineLimit(2).help(notice)
+                            .accessibilityIdentifier("copyFooterNotice")
                     }
                     Spacer(minLength: 0)
                 }
@@ -407,6 +415,9 @@ struct CopyFooter: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
         .onChange(of: model.isSelectingCells) { previewFocused = false }
+        .onChange(of: model.footerNotice) { _, notice in
+            if let notice { AccessibilityNotification.Announcement(notice).post() }
+        }
     }
 }
 
@@ -414,31 +425,19 @@ private struct SelectionStatus: View {
     let model: PanelModel
 
     var body: some View {
-        Group {
-            if model.isSelectingCells {
-                HStack(spacing: 8) {
-                    TableRangeButton(model: model)
-                    if let notice = model.notice { Text(verbatim: notice).lineLimit(2).help(notice) }
-                }
-            } else if let notice = model.notice {
-                Text(verbatim: notice).lineLimit(2).help(notice)
-            } else if let result = model.result, model.mode == .verify, case .idle = model.phase {
-                if result.preparingFragments {
-                    Text("Preparing selection…")
-                } else if !model.canCopyAll {
-                    Text("No text found")
-                } else if result.fragmentMap == nil || (model.fragments.isEmpty && model.hasSelection) {
-                    Button("Show Transcript") { model.changeMode(.transcript) }
-                        .buttonStyle(.link)
-                        .help("Open the transcript when text cannot be highlighted on the image")
-                } else {
-                    Text("⌘-drag to add")
-                        .accessibilityLabel("Drag to select letters. Command-drag to add to your selection.")
-                }
+        if let result = model.result, model.mode == .verify, case .idle = model.phase {
+            if result.preparingFragments {
+                Text("Preparing selection…")
+            } else if !model.canCopyAll {
+                Text("No text found")
+            } else if result.fragmentMap == nil || (model.fragments.isEmpty && model.hasSelection) {
+                Button("Show Transcript") { model.changeMode(.transcript) }
+                    .buttonStyle(.link)
+                    .help("Open the transcript when text cannot be highlighted on the image")
+            } else {
+                Text("⌘-drag to add")
+                    .accessibilityLabel("Drag to select letters. Command-drag to add to your selection.")
             }
-        }
-        .onChange(of: model.notice) { _, notice in
-            if let notice { AccessibilityNotification.Announcement(notice).post() }
         }
     }
 }

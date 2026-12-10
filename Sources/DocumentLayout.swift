@@ -154,9 +154,21 @@ struct TableSelection: Codable, Sendable {
     var columns: ClosedRange<Int>?
     var isActive = true
     var includesHeaders = false
-    private var edits: [Int: [Int: String]] = [:]
+    private typealias CellEdits = [Int: [Int: String]]
+    private var edits: CellEdits = [:]
+    private var otherTableEdits: [String: CellEdits]?
 
     init(tableID: String) { self.tableID = tableID }
+
+    func selectingTable(_ id: String) -> Self {
+        guard id != tableID else { return self }
+        var next = Self(tableID: id)
+        var saved = otherTableEdits ?? [:]
+        next.edits = saved.removeValue(forKey: id) ?? [:]
+        if !edits.isEmpty { saved[tableID] = edits }
+        next.otherTableEdits = saved.isEmpty ? nil : saved
+        return next
+    }
 
     func selectedColumns(in table: DocumentTable) -> ClosedRange<Int>? {
         guard table.id == tableID, !rows.isEmpty, rows.allSatisfy(table.rows.indices.contains) else { return nil }

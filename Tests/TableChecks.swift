@@ -157,10 +157,29 @@ enum TableChecks {
         delayed.commitCells(tableID: otherTable.id, rows: 2...2, columns: 1...2, additive: true)
         try check(delayed.selectedTable?.id == table.id && delayed.previewRowIndices == [1,3] && delayed.notice != nil,
                   "Command-drag across tables preserves the existing selection and explains the mismatch")
-        delayed.commitCells(tableID: otherTable.id, rows: 2...2, columns: 1...2, additive: false)
-        try check(delayed.selectedTable?.id == otherTable.id && delayed.previewRowIndices == [2] &&
-                  !delayed.includesTableHeaders, "A plain drag can start a fresh rectangle on another table")
+        delayed.setIncludesTableHeaders(true)
+        delayed.commitCells(tableID: otherTable.id, rows: 3...3, columns: 2...2, additive: false)
+        try check(delayed.selectedTable?.id == otherTable.id && delayed.previewRowIndices == [3] &&
+                  !delayed.includesTableHeaders && delayed.tableCellText(row: 3, column: 2) == "$59",
+                  "A plain drag starts a fresh rectangle on another table without carrying headers or edits across")
+        delayed.editTableCell(row: 3, column: 2, text: "$45")
+        delayed.commitCells(tableID: table.id, rows: 3...3, columns: 2...2, additive: false)
+        try check(delayed.previewRowIndices == [3] && !delayed.includesTableHeaders &&
+                  delayed.tableCellText(row: 3, column: 2) == "$49",
+                  "Returning to the first table starts a fresh selection and restores its corrected cell")
         await delayed.finishHistory()
+
+        let restored = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp)) { _ in multipleTables }
+        restored.opened()
+        try await waitUntil("multi-table draft after relaunch", timeout: .seconds(120)) { restored.isSelectingCells }
+        restored.copyTable()
+        try check(restored.selectedTable?.id == table.id && board.string(forType: .tabularText) == "$49",
+                  "The reopened history draft copies the first table's correction")
+        restored.commitCells(tableID: otherTable.id, rows: 3...3, columns: 2...2, additive: false)
+        restored.copyTable()
+        try check(restored.tableCellText(row: 3, column: 2) == "$45" && board.string(forType: .tabularText) == "$45",
+                  "After relaunch the same cell in the second table retains its own correction")
+        await restored.finishHistory()
     }
 
     private static func checkLegacyDraft(in table: DocumentTable) throws {

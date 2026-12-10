@@ -93,10 +93,10 @@ enum DocumentInteractionChecks {
         try check(board.string(forType: .string) == corrected, "Compact and Full View share the edited cells")
         try await pressButton("selectTableCells", in: host)
         try check(!model.isSelectingCells, "Leaving cell mode restores ordinary screenshot selection")
-        try await checkParagraph(in: host, model: model, clipboard: board)
+        try await checkParagraph(in: host, fullHost: fullHost, model: model, clipboard: board)
     }
 
-    private static func checkParagraph(in host: NSView, model: PanelModel, clipboard: NSPasteboard) async throws {
+    private static func checkParagraph(in host: NSView, fullHost: NSView, model: PanelModel, clipboard: NSPasteboard) async throws {
         let url = URL(fileURLWithPath: "Tests/Fixtures/wrapped-paragraphs.png")
         let bytes = try Data(contentsOf: url)
         let previous = model.result?.image
@@ -117,12 +117,35 @@ enum DocumentInteractionChecks {
         let exact = model.selectionText
         let changeCount = clipboard.changeCount
         try await waitUntil("Vision paragraph boundaries", timeout: .seconds(120)) { model.canJoinWrappedLines }
+        let panelSize = host.fittingSize
+        func hasNotice(_ text: String, in element: AnyObject, within bounds: CGRect) -> Bool {
+            if element.accessibilityIdentifier?() == "copyFooterNotice", element.accessibilityRole?() == .staticText,
+               let frame = element.accessibilityFrame?(), !frame.isEmpty, bounds.contains(frame) {
+                // SwiftUI exposes a static text value through its AX node, independent of its concrete class.
+                let value: String? = element.accessibilityValue?()
+                return value == text || element.accessibilityLabel?() == text
+            }
+            return (element.accessibilityChildren?() ?? []).contains { hasNotice(text, in: $0 as AnyObject, within: bounds) }
+        }
+        func checkFooters(_ message: String, alongside button: String) async throws {
+            try await waitUntil("visible and accessible \(message) alongside \(button) in both views") {
+                [host, fullHost].allSatisfy { view in
+                    view.layoutSubtreeIfNeeded()
+                    guard let bounds = view.window?.convertToScreen(view.convert(view.bounds, to: nil)) else { return false }
+                    return hasNotice(message, in: view, within: bounds) && accessibilityButton(button, in: view) != nil
+                }
+            }
+            try check(host.fittingSize == panelSize, "The compact panel keeps its size while showing " + message)
+        }
+        model.paste([])
+        try await checkFooters("Copy an image, then paste it here.", alongside: "joinWrappedLines")
         try await pressButton("joinWrappedLines", in: host)
         let paragraphs = model.selectionText.split(separator: "\n", omittingEmptySubsequences: true)
         try check(paragraphs.count == 2 && paragraphs[0].contains("path stays dry") &&
                   paragraphs[1].contains("return trip takes") && clipboard.changeCount == changeCount,
                   "Join Wrapped Lines reflows both recognized paragraphs in the editable preview")
         model.copy(all: false)
+        try await checkFooters("Copied selection.", alongside: "undoJoinWrappedLines")
         try check(clipboard.string(forType: .string) == model.selectionText,
                   "Copy Selection writes precisely the joined preview")
         try await pressButton("undoJoinWrappedLines", in: host)

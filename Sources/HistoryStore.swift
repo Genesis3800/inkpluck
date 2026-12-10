@@ -216,8 +216,7 @@ final class HistoryStore: Sendable {
         let known = Set(index.entries.map(\.id))
         cachedThumbnails.withLock { $0 = $0.filter { known.contains($0.key) } }
         let orphans = try FileManager.default.contentsOfDirectory(atPath: directory.path).compactMap { name -> String? in
-            guard name.hasPrefix("entry-"), let id = UUID(uuidString: String(name.dropFirst(6))), !known.contains(id)
-            else { return nil }
+            guard let id = entryID(named: name), !known.contains(id) else { return nil }
             return name
         }
         if !orphans.isEmpty {
@@ -279,9 +278,21 @@ final class HistoryStore: Sendable {
         }
     }
 
+    struct Insertion: Sendable {
+        let entry: HistoryEntry
+        var evicted: Set<UUID> = []
+    }
+
     @concurrent
     func insert(_ pixels: CGImage, at date: Date = Date(), promoteExisting: Bool = true,
                 automaticClipboard: HistoryClipboardVersion? = nil, submittedAt: HistoryMoment = .now) async throws -> HistoryEntry? {
+        try await capture(pixels, at: date, promoteExisting: promoteExisting, automaticClipboard: automaticClipboard,
+                          submittedAt: submittedAt)?.entry
+    }
+
+    @concurrent
+    func capture(_ pixels: CGImage, at date: Date, promoteExisting: Bool,
+                 automaticClipboard: HistoryClipboardVersion?, submittedAt: HistoryMoment) async throws -> Insertion? {
         try Task.checkCancellation()
         let fingerprint = try Self.fingerprint(pixels)
         let promotionDate = promoteExisting ? date : nil
@@ -292,7 +303,7 @@ final class HistoryStore: Sendable {
             return (existing != nil || index.entries.count <= HistorySettings.imageLimits.upperBound, existing)
         }
         guard duplicate.0 else { return nil }
-        if let existing = duplicate.1 { return existing }
+        if let existing = duplicate.1 { return Insertion(entry: existing) }
 
         let files = FileManager.default
         // Prepare outside the index lock so a quick edit or quit never waits for PNG compression.
@@ -310,20 +321,20 @@ final class HistoryStore: Sendable {
             var index = try readIndex()
             guard accepts(index.settings, automaticClipboard, submittedAt) else { return nil }
             if let duplicate = try existingEntry(fingerprint, promotingTo: promotionDate, index: &index) {
-                return duplicate
+                return Insertion(entry: duplicate)
             }
             // An oversized archive from an earlier build stays intact until the user approves a trim.
             guard index.entries.count <= HistorySettings.imageLimits.upperBound else { return nil }
             let record = Record(id: UUID(), date: date, fingerprint: fingerprint)
             index.entries.append(record)
             index.sortByRecency()
-            let evicted = Array(index.entries.dropFirst(index.settings.limit))
-            if evicted.contains(where: { $0.id == record.id }) { return nil }
+            let evicted = Set(index.entries.dropFirst(index.settings.limit).map(\.id))
+            if evicted.contains(record.id) { return nil }
             let destination = entryDirectory(record.id)
             try files.moveItem(at: staged, to: destination)
             do {
                 let settings = index.settings
-                try commit(&index, removing: Set(evicted.map(\.id)), settings: settings, clearing: false, addedID: record.id)
+                try commit(&index, removing: evicted, settings: settings, clearing: false, addedID: record.id)
             } catch {
                 // The durable intent may already own the new image after an interrupted final
                 // index write. Only discard it when recovery confirms that it was not committed.
@@ -335,7 +346,8 @@ final class HistoryStore: Sendable {
             if let version = try? fileVersion(of: thumbnailURL(record.id)) {
                 cachedThumbnails.withLock { $0[record.id] = CachedThumbnail(version: version, image: thumbnail) }
             }
-            return HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: try byteCount(for: record.id))
+            let entry = HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: try byteCount(for: record.id))
+            return Insertion(entry: entry, evicted: evicted)
         }
     }
 
@@ -408,10 +420,16 @@ final class HistoryStore: Sendable {
         try withIndexLock { try contains(id) ? byteCount(for: id) : nil }
     }
 
+    func indexedImageIDs() throws -> Set<UUID> {
+        try withIndexLock { Set(try readIndex().entries.map(\.id)) }
+    }
+
     // Index writes atomically replace its inode. Repeated keystrokes only stat the index
     // and the active entry's three files, even with thousands of saved images.
     private func contains(_ id: UUID) throws -> Bool {
-        guard let version = try fileVersion(of: indexURL) else { return false }
+        guard let version = try fileVersion(of: indexURL) else {
+            return try readIndex().entries.contains { $0.id == id }
+        }
         return try membership.withLock { cache in
             if let cache, cache.version == version { return cache.ids.contains(id) }
             let ids = Set(try readIndex().entries.map(\.id))
@@ -574,6 +592,11 @@ final class HistoryStore: Sendable {
         directory.appending(path: "entry-\(id.uuidString)", directoryHint: .isDirectory)
     }
 
+    private func entryID(named name: String) -> UUID? {
+        guard name.hasPrefix("entry-") else { return nil }
+        return UUID(uuidString: String(name.dropFirst("entry-".count)))
+    }
+
     private func storedThumbnail(for id: UUID, lockForRepair: Bool = false) throws -> CGImage {
         let target = thumbnailURL(id)
         if let version = try? fileVersion(of: target) {
@@ -612,7 +635,16 @@ final class HistoryStore: Sendable {
     private func draftURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "selection.json") }
 
     private func readIndex() throws -> Index {
-        guard FileManager.default.fileExists(atPath: indexURL.path) else { return Index() }
+        guard try fileInfo(atPath: indexURL.path) != nil else {
+            // Without an index, existing image folders cannot safely be classified as orphans.
+            let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            if names.contains(where: { entryID(named: $0) != nil }) {
+                throw CocoaError(.fileReadCorruptFile, userInfo: [
+                    NSLocalizedDescriptionKey: "The history index is missing. Your saved images and edits are still on disk."
+                ])
+            }
+            return Index()
+        }
         var index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL))
         let recovered = index.pendingRemoval != nil
         if let intent = index.pendingRemoval {

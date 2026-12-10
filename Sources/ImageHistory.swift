@@ -27,6 +27,8 @@ final class ImageHistory {
     private(set) var usedBytes: Int64 = 0
     private(set) var isReady = false
     let search: HistorySearch
+    @ObservationIgnored var onMissingDraft: ((UUID) -> Void)?
+    @ObservationIgnored var onHistoryCleared: ((Set<UUID>, Bool) -> Void)?
 
     private let store: HistoryStore
     private let pasteboard: NSPasteboard
@@ -61,10 +63,10 @@ final class ImageHistory {
     }
 
     private enum Update: Sendable {
-        case inserted(HistoryEntry)
+        case inserted(HistoryStore.Insertion)
         case initial(HistoryStore.Snapshot)
-        case changed(HistoryStore.Snapshot, HistoryChangeOutcome, CheckedContinuation<HistoryChangeOutcome, any Error>)
-        case changeFailed(HistoryStore.Snapshot?, any Error, CheckedContinuation<HistoryChangeOutcome, any Error>)
+        case changed(HistoryChangePlan, HistoryStore.Snapshot, HistoryChangeOutcome, CheckedContinuation<HistoryChangeOutcome, any Error>)
+        case changeFailed(HistoryChangePlan, HistoryStore.Snapshot?, any Error, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case paused(HistorySettings, UUID, CheckedContinuation<Void, any Error>)
         case failure(String)
     }
@@ -102,10 +104,10 @@ final class ImageHistory {
                             pixels = image
                             version = nil
                         }
-                        if let entry = try await store.insert(pixels, at: capture.date, promoteExisting: capture.promoteExisting,
+                        if let insertion = try await store.capture(pixels, at: capture.date, promoteExisting: capture.promoteExisting,
                                                               automaticClipboard: version, submittedAt: capture.submittedAt) {
-                            id = entry.id
-                            output.yield(.inserted(entry))
+                            id = insertion.entry.id
+                            output.yield(.inserted(insertion))
                         }
                     } catch is ImageImport.Failure {
                         // An advertised clipboard image can disappear while being read.
@@ -116,8 +118,8 @@ final class ImageHistory {
                 case .change(let plan, let clipboard, let delivered, let date, let completion):
                     do {
                         let outcome = try store.apply(plan, clipboard: clipboard, clipboardWasDelivered: delivered, requestedAt: date)
-                        output.yield(.changed(try await store.snapshot(), outcome, completion))
-                    } catch { output.yield(.changeFailed(try? await store.snapshot(), error, completion)) }
+                        output.yield(.changed(plan, try await store.snapshot(), outcome, completion))
+                    } catch { output.yield(.changeFailed(plan, try? await store.snapshot(), error, completion)) }
                 case .pause(let paused, let clipboard, let request, let completion):
                     do { output.yield(.paused(try store.setPaused(paused, clipboard: clipboard), request, completion)) }
                     catch { completion.resume(throwing: error) }
@@ -133,18 +135,19 @@ final class ImageHistory {
                     publish(index)
                     entriesChanged()
                     await search.refreshStorageUsage()
-                case .inserted(let entry):
-                    merge(entry)
+                case .inserted(let insertion):
+                    merge(insertion)
+                    search.updateEntries(entries.map(\.id))
                     entriesChanged()
                     await search.refreshStorageUsage()
-                case .changed(let index, let outcome, let completion):
-                    publish(index)
+                case .changed(let plan, let index, let outcome, let completion):
+                    publish(index, after: plan, outcome: outcome)
                     search.reloadIndex()
                     entriesChanged()
                     await search.refreshStorageUsage()
                     completion.resume(returning: outcome)
-                case .changeFailed(let index, let error, let completion):
-                    if let index { publish(index); entriesChanged() }
+                case .changeFailed(let plan, let index, let error, let completion):
+                    if let index { publish(index, after: plan); entriesChanged() }
                     search.reloadIndex()
                     await search.refreshStorageUsage()
                     completion.resume(throwing: error)
@@ -194,6 +197,16 @@ final class ImageHistory {
         watcher.start()
     }
 
+    private func publish(_ snapshot: HistoryStore.Snapshot, after plan: HistoryChangePlan, outcome: HistoryChangeOutcome? = nil) {
+        if case .limit = plan.change { publish(snapshot); return }
+        // Captures ahead of this change have already reported their own quota evictions.
+        var removed = Set(entries.map(\.id)).subtracting(snapshot.entries.lazy.map(\.id))
+        if outcome == .applied { removed.formUnion(plan.affectedIDs) }
+        publish(snapshot)
+        let clearAll = plan.change == .clear && (outcome == .applied || (outcome != nil && entries.isEmpty))
+        onHistoryCleared?(removed, clearAll)
+    }
+
     private func publish(_ snapshot: HistoryStore.Snapshot) {
         entries = snapshot.entries
         search.updateEntries(entries.map(\.id))
@@ -217,7 +230,11 @@ final class ImageHistory {
         usedBytes += size - previous
     }
 
-    private func merge(_ entry: HistoryEntry) {
+    private func merge(_ insertion: HistoryStore.Insertion) {
+        // A later deletion can hide a queued promotion before the UI sees it. Use
+        // the actual IDs evicted on disk, independent of the sidebar's older order.
+        removeEntries(insertion.evicted)
+        let entry = insertion.entry
         // A different running copy can clear a row after this writer has queued its thumbnail.
         guard let currentSize = try? store.currentSize(for: entry.id) else { return }
         updateSize(currentSize, for: entry.id)
@@ -229,13 +246,21 @@ final class ImageHistory {
             if $0.date == $1.date { return $0.id.uuidString > $1.id.uuidString }
             return $0.date > $1.date
         }
-        while entries.count > retainedCount {
-            let evicted = entries.removeLast().id
-            usedBytes -= sizes.removeValue(forKey: evicted) ?? 0
-            editedSizes.removeValue(forKey: evicted)
-            if preferredID == evicted { preferredID = nil }
+        // Another copy may have freed a slot or raised the limit. Overflow then
+        // means the sidebar is stale, not that its oldest row was evicted.
+        if entries.count > retainedCount, let indexed = try? store.indexedImageIDs() {
+            removeEntries(Set(entries.lazy.map(\.id)).subtracting(indexed))
         }
-        search.updateEntries(entries.map(\.id))
+    }
+
+    private func removeEntries(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        entries.removeAll { ids.contains($0.id) }
+        for id in ids {
+            usedBytes -= sizes.removeValue(forKey: id) ?? 0
+            editedSizes.removeValue(forKey: id)
+            if preferredID == id { preferredID = nil }
+        }
     }
 
     func plan(_ change: HistoryChange) -> HistoryChangePlan { change.plan(for: entries.map(\.id)) }
@@ -346,7 +371,9 @@ final class ImageHistory {
     }
 
     private func persist(_ draft: SavedSelection, for id: UUID) {
-        do { _ = try writeDraft(draft, for: id) }
+        do {
+            if try !writeDraft(draft, for: id) { onMissingDraft?(id) }
+        }
         catch { notice = "Couldn’t save the selection. \(error.localizedDescription)" }
     }
 

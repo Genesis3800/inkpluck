@@ -225,6 +225,7 @@ extension HistoryChecks {
         }
 
         try await checkDeletionFailure(pixels, directory: directory.appending(path: "protected"))
+        try await checkMissingIndex(pixels, directory: directory.appending(path: "missing-index"))
         try await checkLegacySelections(pixels, directory: directory.appending(path: "legacy-selections"))
         try await checkClearCustom(pixels, directory: directory.appending(path: "clear-custom"))
         try await checkUpdateRelaunch(pixels, directory: directory.appending(path: "update-relaunch"))
@@ -729,6 +730,47 @@ extension HistoryChecks {
         try expect((concurrent.entries.isEmpty || concurrent.entries.map(\.id) == before.entries.map(\.id)) &&
                    after.entries.isEmpty && after.usedBytes == 0,
                    "A concurrent Clear leaves no partially removed rows or restored thumbnails")
+    }
+
+    private static func checkMissingIndex(_ pixels: CGImage, directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        try expect(try await store.snapshot().entries.isEmpty, "A first launch with no index opens empty history")
+        let secondImage = try await ImageImport.decode(.bytes(variant(pixels, number: 2)))
+        guard let first = try await store.insert(pixels), let second = try await store.insert(secondImage) else {
+            throw HistoryFailure("Could not populate the missing-index fixture")
+        }
+        let draft = SavedSelection(nativePreview: "retained correction")
+        try store.saveSelection(draft, for: first.id)
+        let index = directory.appending(path: "index.json")
+        let savedIndex = try Data(contentsOf: index)
+        try FileManager.default.removeItem(at: index)
+
+        let reopened = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
+        reopened.startHistory()
+        await reopened.finishHistory()
+        try expect(!reopened.historySettingsReady && reopened.historyNotice?.contains("history index is missing") == true,
+                   "Relaunch with a missing index reports damaged history")
+        do {
+            _ = try await store.insert(pixels)
+            throw HistoryFailure("An existing writer replaced the missing index")
+        } catch let error as CocoaError where error.code == .fileReadCorruptFile { }
+
+        let files = FileManager.default
+        for id in [first.id, second.id] {
+            let original = directory.appending(path: "entry-\(id.uuidString)/image.png")
+            try expect(files.fileExists(atPath: original.path), "The original image survives the missing index")
+        }
+        try expect(!files.fileExists(atPath: index.path), "A writer cannot replace a missing index over existing images")
+
+        try savedIndex.write(to: index, options: .atomic)
+        let orphan = directory.appending(path: "entry-\(UUID().uuidString)")
+        try files.createDirectory(at: orphan, withIntermediateDirectories: false)
+        let recovered = try await store.snapshot()
+        try expect(Set(recovered.entries.map(\.id)) == [first.id, second.id] &&
+                   store.selection(for: first.id).nativePreview == draft.nativePreview && !files.fileExists(atPath: orphan.path),
+                   "Restoring a valid index recovers images and edits and resumes ordinary orphan cleanup")
     }
 
     private static func checkDeletionFailure(_ pixels: CGImage, directory: URL) async throws {

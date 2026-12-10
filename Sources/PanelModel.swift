@@ -67,6 +67,7 @@ final class PanelModel {
     private(set) var nativeRanges: [NSRange] = []
     private(set) var mode: ResultViewMode = .verify
     private(set) var activeHistoryID: UUID?
+    private var missingDraftID: UUID?
     private(set) var storageConfirmation: StorageConfirmation?
     private(set) var settingsError: String?
     private(set) var isChangingHistory = false
@@ -93,7 +94,21 @@ final class PanelModel {
         self.pasteboard = pasteboard
         self.recognizeDocument = recognizeDocument
         self.history = historyStore.map { ImageHistory(store: $0, pasteboard: pasteboard) }
+        self.history?.onHistoryCleared = { [weak self] removed, clearAll in
+            self?.discardRemovedImages(removed, clearAll: clearAll)
+        }
+        self.history?.onMissingDraft = { [weak self] id in
+            if self?.activeHistoryID == id { self?.missingDraftID = id }
+        }
     }
+
+    var evictedDraftNotice: String? {
+        guard let id = activeHistoryID, let history,
+              missingDraftID == id || (history.isReady && !history.entries.contains { $0.id == id }) else { return nil }
+        return "This image has left history. Copy your text to keep it."
+    }
+
+    var footerNotice: String? { notice ?? evictedDraftNotice }
 
     var hasHistory: Bool { history != nil }
     var historyEntries: [HistoryEntry] { history?.entries ?? [] }
@@ -223,14 +238,6 @@ final class PanelModel {
         do {
             while true {
                 let outcome = try await history.apply(proposal)
-                if clearingHistory {
-                    // The refreshed archive also includes removals made by other copies.
-                    let missing = [activeHistoryID, loadingHistoryID].compactMap { $0 }.filter { id in
-                        !history.entries.contains { $0.id == id }
-                    }
-                    let clearedAll = outcome == .applied && proposal.change == .clear
-                    discardRemovedImages(Set(missing), clearAll: clearedAll || history.entries.isEmpty)
-                }
                 switch outcome {
                 case .applied:
                     return
@@ -624,6 +631,7 @@ final class PanelModel {
                 tableSelection = draft.tableSelection
                 restoreNativeText(draft, transcript: analysis.transcript)
                 activeHistoryID = id
+                missingDraftID = nil
                 if let id { history?.activate(id) }
                 result = Result(image: image, pixels: pixels, analysis: analysis,
                                 geometry: analysis.transcript.isEmpty ? .ready(nil) : .pending)
@@ -753,8 +761,11 @@ extension PanelModel {
     func toggleCellSelection() {
         guard case .idle = phase, mode == .verify, let first = tables.first else { return }
         clearNotice()
-        if selectedTable == nil { tableSelection = TableSelection(tableID: first.id) }
-        else { tableSelection?.isActive.toggle() }
+        if selectedTable == nil {
+            tableSelection = tableSelection?.selectingTable(first.id) ?? TableSelection(tableID: first.id)
+        } else {
+            tableSelection?.isActive.toggle()
+        }
         saveDraft()
     }
 
@@ -769,7 +780,7 @@ extension PanelModel {
                 return
             }
         }
-        var next = current.tableID == tableID ? current : TableSelection(tableID: tableID)
+        var next = current.selectingTable(tableID)
         next.columns = columns
         if additive { next.rows.formUnion(rows) } else { next.rows = Set(rows) }
         clearNotice()
