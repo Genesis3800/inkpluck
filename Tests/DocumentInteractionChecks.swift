@@ -15,42 +15,60 @@ enum DocumentInteractionChecks {
         panel.orderBack(nil)
         defer { panel.orderOut(nil) }
         try await Task.sleep(for: .milliseconds(200))
-        let image = try TableChecks.fixturePNG()
+        let image = try Data(contentsOf: URL(fileURLWithPath: "Tests/Fixtures/room-rates.png"))
         model.paste([NSItemProvider(item: image as NSData, typeIdentifier: UTType.png.identifier)])
         try await waitUntil("table detection and source geometry", timeout: .seconds(120)) {
             model.result?.fragmentMap != nil && !model.tables.isEmpty
         }
-        guard let result = model.result, let table = model.tables.first, table.rowBounds.count == 4 else {
-            throw CheckFailure("Expected the four rows of the Studio plans fixture.")
+        guard let result = model.result, let table = model.tables.first, table.rowBounds.count == 5, table.columnBounds.count == 5 else {
+            throw CheckFailure("Expected five rows and five columns in the Room rates fixture.")
         }
         host.layoutSubtreeIfNeeded()
         guard let surface: NSImageView = descendant(of: host, matching: { $0.image === result.image }) else {
             throw CheckFailure("Missing table screenshot.")
         }
-        try check(!model.isSelectingRows, "Detecting a table leaves ordinary text selection active")
-        try await pressButton("selectTableRows", in: host)
-        try await waitUntil("row mode") { model.isSelectingRows }
-        func hasRowMenu(_ element: AnyObject) -> Bool {
-            if element.accessibilityIdentifier?() == "chooseTableRows" || element.accessibilityLabel?() == "Choose Rows" { return true }
-            return (element.accessibilityChildren?() ?? []).contains { hasRowMenu($0 as AnyObject) }
+        try check(!model.isSelectingCells, "Detecting a table leaves ordinary text selection active")
+        try await pressButton("selectTableCells", in: host)
+        try await waitUntil("cell mode") { model.isSelectingCells }
+        func hasCellChooser(_ element: AnyObject) -> Bool {
+            if element.accessibilityIdentifier?() == "chooseTableCells" || element.accessibilityLabel?() == "Choose Cells" { return true }
+            return (element.accessibilityChildren?() ?? []).contains { hasCellChooser($0 as AnyObject) }
         }
-        try await waitUntil("keyboard and VoiceOver row menu") {
+        try await waitUntil("keyboard and VoiceOver cell chooser") {
             host.layoutSubtreeIfNeeded()
-            return hasRowMenu(host)
+            return hasCellChooser(host)
         }
 
-        func dragRow(_ index: Int, adding: Bool) async throws {
-            let row = table.rowBounds[index]
-            let start = CGPoint(x: row.midX, y: row.midY)
-            let end = CGPoint(x: row.midX + 10, y: row.midY)
-            try await drag(in: surface, image: result.image, from: start, to: end,
+        func center(_ row: Int, _ col: Int) -> CGPoint {
+            let box = table.bounds(rows: row...row, columns: col...col)
+            return CGPoint(x: box.midX, y: box.midY)
+        }
+        func select(_ r: Int, _ c: Int, through endRow: Int, _ endCol: Int, adding: Bool = false) async throws {
+            try await drag(in: surface, image: result.image, from: center(r, c), to: center(endRow, endCol),
                            modifiers: adding ? .command : [])
         }
-        try await dragRow(3, adding: false)
-        try await dragRow(1, adding: true)
-        try await waitUntil("nonadjacent screenshot rows") { model.tableSelection?.rows == [1, 3] }
-        let original = "Plan\tSeats\tMonthly\nSolo\t1\t$9\nStudio\t12\t$59"
-        try copyShortcut(in: panel, clipboard: board, expected: original, label: "Table canvas")
+        try await select(3, 3, through: 2, 2)
+        try await waitUntil("backwards interior range") { model.previewRowIndices == [2, 3] && model.previewColumnIndices == [2, 3] }
+        let middle = "$210\t$250\n$260\t$310"
+        try copyShortcut(in: panel, clipboard: board, expected: middle, label: "Four interior cells")
+        let corner = table.bounds(rows: 2...3, columns: 2...3)
+        try await drag(in: surface, image: result.image, from: CGPoint(x: corner.maxX, y: corner.maxY),
+                       to: center(4, 4))
+        try await waitUntil("two-dimensional corner resize") {
+            model.previewRowIndices == [2, 3, 4] && model.previewColumnIndices == [2, 3, 4]
+        }
+        try await select(1, 2, through: 1, 3)
+        try await select(3, 3, through: 3, 2, adding: true)
+        try await select(3, 2, through: 3, 3, adding: true)
+        let original = "$160\t$190\n$260\t$310"
+        try copyShortcut(in: panel, clipboard: board, expected: original, label: "Nonadjacent bands with the same columns")
+        try await select(2, 1, through: 2, 2, adding: true)
+        try check(model.previewRowIndices == [1, 3] && model.previewColumnIndices == [2, 3] && model.notice != nil,
+                  "Shifted columns of equal width keep the existing selection")
+        try copyShortcut(in: panel, clipboard: board, expected: original, label: "Selection after incompatible ⌘-drag")
+        model.setIncludesTableHeaders(true)
+        try copyShortcut(in: panel, clipboard: board, expected: "Full day\tWeekend\n" + original, label: "Only the selected headings")
+        model.setIncludesTableHeaders(false)
 
         let fullHost = NSHostingView(rootView: FullImageView(model: model).environment(\.accessibilityEnabled, true))
         let full = InkpluckWindow(contentRect: CGRect(x: -16000, y: -16000, width: 900, height: 640),
@@ -60,21 +78,21 @@ enum DocumentInteractionChecks {
         defer { full.orderOut(nil) }
         func priceField() -> NSTextField? {
             fullHost.layoutSubtreeIfNeeded()
-            return descendant(of: fullHost) { (field: NSTextField) in field.isEditable && field.stringValue == "$9" }
+            return descendant(of: fullHost) { (field: NSTextField) in field.isEditable && field.stringValue == "$160" }
         }
         try await waitUntil("editable price cell in Full View") { priceField() != nil }
         guard let field = priceField(), full.makeFirstResponder(field), let editor = field.currentEditor() as? NSTextView else {
             throw CheckFailure("Could not edit the price cell.")
         }
-        editor.insertText("$11", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        editor.insertText("$165", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         try await pressButton("copyTable", in: fullHost)
-        let corrected = original.replacingOccurrences(of: "$9", with: "$11")
+        let corrected = original.replacingOccurrences(of: "$160", with: "$165")
         try check(board.string(forType: .string) == corrected,
-                  "Copy Table includes the active cell edit and pastes two rows under the correct headers")
+                  "Copy Table includes the active cell edit and keeps the cell in its source column")
         try await pressButton("copyTable", in: host)
         try check(board.string(forType: .string) == corrected, "Compact and Full View share the edited cells")
-        try await pressButton("selectTableRows", in: host)
-        try check(!model.isSelectingRows, "Leaving row mode restores ordinary screenshot selection")
+        try await pressButton("selectTableCells", in: host)
+        try check(!model.isSelectingCells, "Leaving cell mode restores ordinary screenshot selection")
         try await checkParagraph(in: host, model: model, clipboard: board)
     }
 

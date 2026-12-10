@@ -1,36 +1,5 @@
 import SwiftUI
 
-/// A keyboard and VoiceOver alternative to dragging. The menu occupies the table's existing hint line.
-struct TableRowMenu: View {
-    let model: PanelModel
-
-    var body: some View {
-        Menu("Choose Rows") {
-            ForEach(Array(model.tables.enumerated()), id: \.element.id) { index, table in
-                if model.tables.count == 1 {
-                    rows(in: table)
-                } else {
-                    Menu("Table \(index + 1)") { rows(in: table) }
-                }
-            }
-        }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .accessibilityIdentifier("chooseTableRows")
-        .help("Choose rows here, or drag across the screenshot. Command-drag to add rows.")
-    }
-
-    private func rows(in table: DocumentTable) -> some View {
-        ForEach(table.rows.indices, id: \.self) { row in
-            let summary = table.rows[row].first { !$0.isEmpty }?.prefix(45) ?? ""
-            Toggle("Row \(row + 1)  \(summary)", isOn: Binding(
-                get: { model.tableSelection?.tableID == table.id && model.tableSelection?.rows.contains(row) == true },
-                set: { model.setTableRow(row, in: table.id, selected: $0) }
-            ))
-        }
-    }
-}
-
 /// An editable rectangular grid in the existing preview area. Coordinates refer to
 /// source rows, so adding an earlier row never moves the caret to a different value.
 struct TableCopyPreview: View {
@@ -45,7 +14,8 @@ struct TableCopyPreview: View {
 
     var body: some View {
         let rows = model.previewRowIndices
-        if let table = model.selectedTable, let columns = table.rows.first?.indices, !rows.isEmpty {
+        let columns = model.previewColumnIndices
+        if let table = model.selectedTable, !columns.isEmpty, !rows.isEmpty {
             GeometryReader { proxy in
                 let width = max(90, (proxy.size.width - 2) / CGFloat(max(1, columns.count)))
                 ScrollView([.horizontal, .vertical]) {
@@ -93,7 +63,7 @@ struct TableCopyPreview: View {
             .onChange(of: cell) { _, value in focused = value != nil }
             .onDisappear { focused = false }
         } else {
-            Text("Drag across rows in the image")
+            Text("Drag across cells in the image")
                 .foregroundStyle(PanelPalette.secondaryText)
                 .padding(.horizontal, 8)
                 .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)

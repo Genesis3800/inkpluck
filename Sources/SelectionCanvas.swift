@@ -12,7 +12,7 @@ struct SelectionCanvas: NSViewRepresentable {
     var removeFragment: (UUID) -> Void = { _ in }
     var copyFragments: () -> Void = {}
     var unmappedAddition: () -> Void = {}
-    var rowSelection: CanvasRowSelection?
+    var cellSelection: CanvasCellSelection?
     var zoom: CanvasZoom?
 
     func makeNSView(context: Context) -> SelectionScrollView {
@@ -30,7 +30,7 @@ struct SelectionCanvas: NSViewRepresentable {
         view.fragments.removeFragment = { _ in }
         view.fragments.copyFragments = {}
         view.fragments.unmappedAddition = {}
-        view.fragments.rowSelection = nil
+        view.fragments.cellSelection = nil
     }
 }
 
@@ -115,13 +115,13 @@ final class SelectionScrollView: NSScrollView {
         }
         fragments.sourceSize = canvas.image.size
         fragments.map = canvas.fragmentMap
-        let changingTool = (fragments.rowSelection == nil) != (canvas.rowSelection == nil)
+        let changingTool = (fragments.cellSelection == nil) != (canvas.cellSelection == nil)
         if changingTool { fragments.cancelGesture() }
-        fragments.rowSelection = canvas.rowSelection
-        let highlights = canvas.rowSelection == nil ? canvas.fragments.map { FragmentHighlight(id: $0.id, span: $0.span) } : []
+        fragments.cellSelection = canvas.cellSelection
+        let highlights = canvas.cellSelection == nil ? canvas.fragments.map { FragmentHighlight(id: $0.id, span: $0.span) } : []
         if changingTool {
-            screenshot.setAccessibilityHelp(canvas.rowSelection == nil ? "Drag to select text, or Command-drag to add another selection." :
-                                               "Drag across rows to select them. Command-drag to add rows.")
+            screenshot.setAccessibilityHelp(canvas.cellSelection == nil ? "Drag to select text, or Command-drag to add another selection." :
+                                               "Drag across cells or resize a corner. Command-drag to add rows in the same columns.")
         }
         if fragments.highlights != highlights {
             fragments.highlights = highlights
@@ -133,8 +133,12 @@ final class SelectionScrollView: NSScrollView {
         fragments.copyFragments = canvas.copyFragments
         fragments.unmappedAddition = canvas.unmappedAddition
         if expanded && framing == .opening {
-            openingTarget = canvas.rowSelection?.tables.first(where: { $0.id == canvas.rowSelection?.tableID })?.rowBounds.first
-                ?? highlights.first?.span.boxes.first ?? canvas.fragmentMap?.firstTextBounds
+            if let selection = canvas.cellSelection, let table = selection.tables.first(where: { $0.id == selection.tableID }),
+               let row = selection.rows.min(), table.rows.indices.contains(row), let columns = selection.columns {
+                openingTarget = table.bounds(rows: row...row, columns: columns)
+            } else {
+                openingTarget = highlights.first?.span.boxes.first ?? canvas.fragmentMap?.firstTextBounds
+            }
         }
         needsLayout = true
     }

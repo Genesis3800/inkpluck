@@ -47,6 +47,7 @@ struct DocumentTable: Identifiable, Equatable, Sendable {
     /// Image pixels measured from the top left, in the same space as the selection canvas.
     let bounds: CGRect
     let rowBounds: [CGRect]
+    let columnBounds: [CGRect]
 
     init?(_ table: DocumentObservation.Container.Table, imageSize: CGSize) {
         let sourceRows = table.rows
@@ -55,38 +56,81 @@ struct DocumentTable: Identifiable, Equatable, Sendable {
         let bounds = Self.rect(table.boundingRegion, in: imageSize)
         guard rowCount > 0, columnCount > 0, !bounds.isEmpty else { return nil }
         var rows = Array(repeating: Array(repeating: "", count: columnCount), count: rowCount)
-        var extents = Array(repeating: CGRect.null, count: rowCount)
+        var xEdges = Array(repeating: [CGFloat](), count: columnCount + 1)
+        var yEdges = Array(repeating: [CGFloat](), count: rowCount + 1)
         for (index, row) in sourceRows.enumerated() {
             for cell in row where cell.rowRange.lowerBound == index {
                 let column = cell.columnRange.lowerBound
-                guard rows[index].indices.contains(column) else { continue }
-                // Merged cells occupy one value at their top-left corner in a rectangular paste.
+                guard rows[index].indices.contains(column), cell.columnRange.upperBound < columnCount,
+                      cell.rowRange.upperBound < rowCount else { continue }
+                // A merged cell contributes its outer edges and one value at its top-left corner.
                 rows[index][column] = cell.content.text.transcript
-                if cell.rowRange.count == 1 {
-                    let box = Self.rect(cell.content.boundingRegion, in: imageSize)
-                    if !box.isEmpty { extents[index] = extents[index].union(box) }
-                }
+                let box = Self.rect(cell.content.boundingRegion, in: imageSize).intersection(bounds)
+                guard !box.isEmpty else { continue }
+                xEdges[column].append(box.minX)
+                xEdges[cell.columnRange.upperBound + 1].append(box.maxX)
+                yEdges[index].append(box.minY)
+                yEdges[cell.rowRange.upperBound + 1].append(box.maxY)
             }
         }
 
-        // The whitespace between two lines is a usable row target too.
-        let centers = extents.enumerated().map { index, box in
-            box.isNull ? bounds.minY + bounds.height * (CGFloat(index) + 0.5) / CGFloat(rowCount) : box.midY
-        }
-        var edges = [bounds.minY]
-        for index in 1..<rowCount {
-            edges.append(min(bounds.maxY, max(edges[index - 1], (centers[index - 1] + centers[index]) / 2)))
-        }
-        edges.append(bounds.maxY)
         self.rows = rows
         self.bounds = bounds
+        let xs = Self.edges(xEdges, from: bounds.minX, to: bounds.maxX)
+        let ys = Self.edges(yEdges, from: bounds.minY, to: bounds.maxY)
         rowBounds = (0..<rowCount).map {
-            CGRect(x: bounds.minX, y: edges[$0], width: bounds.width, height: edges[$0 + 1] - edges[$0])
+            CGRect(x: bounds.minX, y: ys[$0], width: bounds.width, height: ys[$0 + 1] - ys[$0])
+        }
+        columnBounds = (0..<columnCount).map {
+            CGRect(x: xs[$0], y: bounds.minY, width: xs[$0 + 1] - xs[$0], height: bounds.height)
         }
         // Bind stored edits to both source content and location, including repeated tables.
         let encoded = (try? JSONEncoder().encode(rows)) ?? Data()
         id = "\(Int(bounds.midX.rounded())):\(Int(bounds.midY.rounded())):" +
             Data(SHA256.hash(data: encoded)).base64EncodedString()
+    }
+
+    /// Preserve the measured dividers of unequal cells. Interpolate positions only where
+    /// Vision supplied no usable edge, such as an entire column covered by merged cells.
+    private static func edges(_ samples: [[CGFloat]], from start: CGFloat, to end: CGFloat) -> [CGFloat] {
+        var edges = Array(repeating: start, count: samples.count)
+        var previous = 0
+        for index in 1..<samples.count {
+            let edge: CGFloat
+            if index == samples.count - 1 {
+                edge = end
+            } else {
+                let positions = samples[index].sorted()
+                guard !positions.isEmpty else { continue }
+                edge = (positions[(positions.count - 1) / 2] + positions[positions.count / 2]) / 2
+                guard edge > edges[previous], edge < end else { continue }
+            }
+            for missing in (previous + 1)..<index {
+                let fraction = CGFloat(missing - previous) / CGFloat(index - previous)
+                edges[missing] = edges[previous] + (edge - edges[previous]) * fraction
+            }
+            edges[index] = edge
+            previous = index
+        }
+        return edges
+    }
+
+    /// During a drag, an endpoint outside the table snaps to its nearest outer cell.
+    func cell(at point: CGPoint) -> (row: Int, column: Int) {
+        let row = rowBounds.firstIndex { point.y < $0.maxY } ?? rowBounds.count - 1
+        let column = columnBounds.firstIndex { point.x < $0.maxX } ?? columnBounds.count - 1
+        return (row, column)
+    }
+
+    func bounds(rows: ClosedRange<Int>, columns: ClosedRange<Int>) -> CGRect {
+        guard contains(rows: rows, columns: columns) else { return .null }
+        return rowBounds[rows.lowerBound].union(rowBounds[rows.upperBound])
+            .intersection(columnBounds[columns.lowerBound].union(columnBounds[columns.upperBound]))
+    }
+
+    func contains(rows: ClosedRange<Int>, columns: ClosedRange<Int>) -> Bool {
+        rowBounds.indices.contains(rows.lowerBound) && rowBounds.indices.contains(rows.upperBound) &&
+        columnBounds.indices.contains(columns.lowerBound) && columnBounds.indices.contains(columns.upperBound)
     }
 
     private static func rect(_ region: NormalizedRegion, in size: CGSize) -> CGRect {
@@ -106,14 +150,24 @@ private extension CGRect {
 struct TableSelection: Codable, Sendable {
     let tableID: String
     var rows: Set<Int> = []
+    /// A missing column range in a build 20 draft means that whole rows were selected.
+    var columns: ClosedRange<Int>?
     var isActive = true
-    var includesHeaders = true
+    var includesHeaders = false
     private var edits: [Int: [Int: String]] = [:]
 
     init(tableID: String) { self.tableID = tableID }
 
+    func selectedColumns(in table: DocumentTable) -> ClosedRange<Int>? {
+        guard table.id == tableID, !rows.isEmpty, rows.allSatisfy(table.rows.indices.contains) else { return nil }
+        let range = columns ?? 0...(table.columnBounds.count - 1)
+        guard table.columnBounds.indices.contains(range.lowerBound),
+              table.columnBounds.indices.contains(range.upperBound) else { return nil }
+        return range
+    }
+
     func previewRows(in table: DocumentTable) -> [Int] {
-        guard table.id == tableID, !rows.isEmpty else { return [] }
+        guard selectedColumns(in: table) != nil else { return [] }
         return table.rows.indices.filter { rows.contains($0) || (includesHeaders && $0 == 0) }
     }
 
@@ -133,8 +187,9 @@ struct TableSelection: Codable, Sendable {
     }
 
     func tsv(in table: DocumentTable) -> String {
-        previewRows(in: table).map { row in
-            table.rows[row].indices.map { column in
+        guard let columns = selectedColumns(in: table) else { return "" }
+        return previewRows(in: table).map { row in
+            columns.map { column in
                 let value = text(in: table, row: row, column: column)
                 if value.contains(where: { $0 == "\t" || $0.isNewline || $0 == "\"" }) {
                     return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""

@@ -63,47 +63,84 @@ enum TableChecks {
         try check(table.rows == sourceRows && table.rowBounds.count == 4, "Vision returns the original four rows and their cells")
         try check(zip(table.rowBounds, table.rowBounds.dropFirst()).allSatisfy { $0.maxY <= $1.minY + 0.01 },
                   "Row geometry runs top to bottom")
-        try check(!model.isSelectingRows, "Detecting a table keeps normal text selection active")
-        model.toggleRowSelection()
-        model.setTableRow(1, in: table.id, selected: true)
-        model.setTableRow(3, in: table.id, selected: true)
-        model.setTableRow(1, in: table.id, selected: false)
-        try check(model.previewRowIndices == [0,3], "The row menu adds and removes nonadjacent rows")
-        model.commitRows(tableID: table.id, rows: 3...3, additive: false)
-        model.commitRows(tableID: table.id, rows: 1...1, additive: true)
-        model.commitRows(tableID: table.id, rows: 1...1, additive: true)
-        try check(model.previewRowIndices == [0,1,3], "Disjoint selections stay in original row order with one header")
+        try check(!model.isSelectingCells, "Detecting a table keeps normal text selection active")
+        model.toggleCellSelection()
+        try check(!model.includesTableHeaders && !model.canCopyTable, "A new table starts without headers or a copy target")
+        let block = table.bounds(rows: 1...2, columns: 1...2)
+        let upperLeft = table.cell(at: CGPoint(x: block.minX + 1, y: block.minY + 1))
+        let lowerRight = table.cell(at: CGPoint(x: block.maxX - 1, y: block.maxY - 1))
+        try check(upperLeft == (1, 1) && lowerRight == (2, 2) && abs(block.minX - 405) < 16,
+                  "The selection fits the visible dividers of the source cells")
+        model.commitCells(tableID: table.id, rows: 1...2, columns: 1...2, additive: false)
+        model.copy(all: false)
+        try check(board.string(forType: .string) == "1\t$9\n5\t$29", "A two-by-two selection copies exactly four cells")
+        model.setIncludesTableHeaders(true)
+        model.copyTable()
+        try check(board.string(forType: .tabularText) == "Seats\tMonthly\n1\t$9\n5\t$29",
+                  "Include headers prepends only the selected column headings")
+        model.commitCells(tableID: table.id, rows: 0...0, columns: 1...2, additive: true)
+        model.setIncludesTableHeaders(false)
+        try check(model.previewRowIndices == [0,1,2], "Disabling headers retains an explicitly selected first row")
+        model.removeCells(tableID: table.id, rows: 0...1, columns: 1...2)
+        try check(model.previewRowIndices == [2], "The accessible range chooser removes only the requested rows")
+
+        model.commitCells(tableID: table.id, rows: 3...3, columns: 1...2, additive: false)
         model.editTableCell(row: 3, column: 2, text: "$49")
+        model.commitCells(tableID: table.id, rows: 1...1, columns: 0...1, additive: true)
+        model.copyTable()
+        try check(board.string(forType: .tabularText) == "12\t$49" && model.selectedColumnRange == 1...2,
+                  "A shifted block of equal width cannot overwrite selected cells or edits")
+        model.commitCells(tableID: table.id, rows: 1...1, columns: 1...2, additive: true)
+        model.commitCells(tableID: table.id, rows: 1...1, columns: 1...2, additive: true)
+        try check(model.previewRowIndices == [1,3], "Aligned blocks copy in screenshot order without repeated rows")
+        model.resizeCells(tableID: table.id, replacingRows: 3...3, rows: 2...3, columns: 0...2)
+        try check(model.previewRowIndices == [1,2,3] && model.selectedColumnRange == 0...2,
+                  "Resizing a band keeps disjoint rows and shares the new column bounds")
+        model.resizeCells(tableID: table.id, replacingRows: 3...3, rows: 3...3, columns: 1...1)
+        try check(model.selectedColumnRange == 0...2, "A stale resize cannot modify a now-merged band")
+        model.removeCells(tableID: table.id, rows: 2...2, columns: 0...2)
+        model.setIncludesTableHeaders(true)
         model.copy(all: false)
         let expected = "Plan\tSeats\tMonthly\nSolo\t1\t$9\nStudio\t12\t$49"
         try check(board.string(forType: .tabularText) == expected && board.string(forType: .string) == expected,
                   "Copy Table includes corrected cells as tabular and plain text")
         model.setIncludesTableHeaders(false)
-        model.editTableCell(row: 1, column: 0, text: "A\t\"quoted\"\nplan")
+        model.commitCells(tableID: table.id, rows: 1...1, columns: 1...2, additive: false)
+        model.commitCells(tableID: table.id, rows: 3...3, columns: 1...2, additive: true)
+        model.editTableCell(row: 1, column: 1, text: "A\t\"quoted\"\nseat")
         model.copyTable()
-        let escaped = "\"A\t\"\"quoted\"\"\nplan\"\t1\t$9\nStudio\t12\t$49"
+        let escaped = "\"A\t\"\"quoted\"\"\nseat\"\t$9\n12\t$49"
         try check(board.string(forType: .tabularText) == escaped, "Tabs, quotes and newlines in edited cells keep their boundaries")
-        model.toggleRowSelection()
-        model.toggleRowSelection()
-        try check(model.tableCellText(row: 3, column: 2) == "$49", "Leaving row mode preserves its corrections")
+        model.toggleCellSelection()
+        model.toggleCellSelection()
+        try check(model.tableCellText(row: 3, column: 2) == "$49", "Leaving cell selection preserves its corrections")
+        try checkLegacyDraft(in: table)
         try model.prepareForUpdateRelaunch()
         await model.finishHistory()
 
         let reopened = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp))
         reopened.opened()
-        try await waitUntil("restored table editing mode", timeout: .seconds(120)) { reopened.isSelectingRows }
-        try check(reopened.activeHistoryID == id && !reopened.includesTableHeaders && reopened.previewRowIndices == [1,3],
-                  "History restoration recovers the current table, selected rows and header choice")
+        try await waitUntil("restored table editing mode", timeout: .seconds(120)) { reopened.isSelectingCells }
+        try check(reopened.activeHistoryID == id && !reopened.includesTableHeaders && reopened.previewRowIndices == [1,3] &&
+                  reopened.selectedColumnRange == 1...2,
+                  "History restoration recovers selected bands, columns and header choice")
         reopened.copyTable()
         try check(board.string(forType: .tabularText) == escaped, "History restoration retains exact table edits")
         await reopened.finishHistory()
 
-        guard let document = model.result?.document else { throw CheckFailure("Missing recognized table") }
+        guard let result = model.result, var document = result.document else { throw CheckFailure("Missing recognized table") }
+        // Recognize the same values at another position to exercise distinct table identities.
+        let crop = CGRect(x: 32, y: 0, width: result.pixels.width - 32, height: result.pixels.height)
+        guard let cropped = result.pixels.cropping(to: crop),
+              let otherTable = try await DocumentLayout.recognize(in: cropped).tables.first,
+              otherTable.id != table.id else { throw CheckFailure("Missing second table identity") }
+        document.tables.append(otherTable)
+        let multipleTables = document
         let (gate, release) = AsyncStream<Void>.makeStream()
         defer { release.finish() }
         let delayed = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp)) { _ in
             for await _ in gate { break }
-            return document
+            return multipleTables
         }
         delayed.opened()
         try await waitUntil("character selection before table restoration") { delayed.result?.fragmentMap != nil }
@@ -112,11 +149,32 @@ enum TableChecks {
         delayed.editCopyPreview("My correction")
         release.yield(())
         try await waitUntil("delayed table result") { !delayed.tables.isEmpty }
-        try check(!delayed.isSelectingRows && delayed.selectionText == "My correction",
+        try check(!delayed.isSelectingCells && delayed.selectionText == "My correction",
                   "A late table result preserves a new text selection and its edited preview")
-        delayed.toggleRowSelection()
+        delayed.toggleCellSelection()
         try check(delayed.previewRowIndices == [1,3] && delayed.tableCellText(row: 3, column: 2) == "$49",
                   "Returning to table mode still restores the previously saved rows and cells")
+        delayed.commitCells(tableID: otherTable.id, rows: 2...2, columns: 1...2, additive: true)
+        try check(delayed.selectedTable?.id == table.id && delayed.previewRowIndices == [1,3] && delayed.notice != nil,
+                  "Command-drag across tables preserves the existing selection and explains the mismatch")
+        delayed.commitCells(tableID: otherTable.id, rows: 2...2, columns: 1...2, additive: false)
+        try check(delayed.selectedTable?.id == otherTable.id && delayed.previewRowIndices == [2] &&
+                  !delayed.includesTableHeaders, "A plain drag can start a fresh rectangle on another table")
         await delayed.finishHistory()
+    }
+
+    private static func checkLegacyDraft(in table: DocumentTable) throws {
+        // Build 20 saved only rows, source-coordinate edits and the explicit header preference.
+        let oldDraft: [String: Any] = ["tableID": table.id, "rows": [1,3], "isActive": true,
+                                       "includesHeaders": true, "edits": ["3": ["2": "$49"]]]
+        let raw = try JSONSerialization.data(withJSONObject: oldDraft)
+        let selection = try JSONDecoder().decode(TableSelection.self, from: raw)
+        try check(selection.selectedColumns(in: table) == 0...2 &&
+                  selection.tsv(in: table) == "Plan\tSeats\tMonthly\nSolo\t1\t$9\nStudio\t12\t$49",
+                  "Build 20 drafts retain whole rows, original headers and corrected cells")
+        var damaged = selection
+        damaged.columns = 7...9
+        try check(damaged.previewRows(in: table).isEmpty && damaged.tsv(in: table).isEmpty,
+                  "An invalid saved column range cannot silently copy extra cells")
     }
 }

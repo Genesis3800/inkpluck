@@ -316,7 +316,7 @@ final class PanelModel {
 
     var canCopySelection: Bool {
         guard case .idle = phase, result != nil else { return false }
-        if isSelectingRows { return canCopyTable }
+        if isSelectingCells { return canCopyTable }
         if mode == .verify && !fragments.isEmpty {
             return fragments.contains { !$0.text.isEmpty }
         }
@@ -384,7 +384,7 @@ final class PanelModel {
     }
 
     func commitFragment(_ span: FragmentSpan, additive: Bool) {
-        guard case .idle = phase, mode == .verify, !isSelectingRows, let result, let map = result.fragmentMap else { return }
+        guard case .idle = phase, mode == .verify, !isSelectingCells, let result, let map = result.fragmentMap else { return }
         if additive && savedImageRanges != nil {
             clearNotice()
             notice = "The saved text has no image highlight. Open its transcript, or drag without ⌘ to replace it."
@@ -434,7 +434,7 @@ final class PanelModel {
     var canUndoJoinedLines: Bool { previewBeforeJoining != nil && canEditCopyPreview }
 
     private var joinedPreviewParts: [String]? {
-        guard canEditCopyPreview, !isSelectingRows, let document = result?.document else { return nil }
+        guard canEditCopyPreview, !isSelectingCells, let document = result?.document else { return nil }
         let formatting = document.formatting
         if mode == .verify && !fragments.isEmpty {
             var changed = false
@@ -682,7 +682,7 @@ final class PanelModel {
 
     func copy(all: Bool) {
         guard case .idle = phase, let result else { return }
-        if !all && isSelectingRows { copyTable(); return }
+        if !all && isSelectingCells { copyTable(); return }
         let string = all ? result.analysis.transcript : selectionText
         writeToPasteboard(string, confirmation: all ? "Copied all text." : "Copied selection.")
     }
@@ -716,18 +716,23 @@ final class PanelModel {
 extension PanelModel {
     var tables: [DocumentTable] { result?.document?.tables ?? [] }
     var selectedTable: DocumentTable? { tables.first { $0.id == tableSelection?.tableID } }
-    var isSelectingRows: Bool { mode == .verify && tableSelection?.isActive == true && selectedTable != nil }
-    var includesTableHeaders: Bool { tableSelection?.includesHeaders ?? true }
+    var isSelectingCells: Bool { mode == .verify && tableSelection?.isActive == true && selectedTable != nil }
+    var includesTableHeaders: Bool { tableSelection?.includesHeaders ?? false }
     var previewRowIndices: [Int] {
         guard let selectedTable else { return [] }
         return tableSelection?.previewRows(in: selectedTable) ?? []
     }
+    var selectedColumnRange: ClosedRange<Int>? {
+        guard let selectedTable else { return nil }
+        return tableSelection?.selectedColumns(in: selectedTable)
+    }
+    var previewColumnIndices: [Int] { selectedColumnRange.map(Array.init) ?? [] }
     var canCopyTable: Bool {
-        guard case .idle = phase, isSelectingRows else { return false }
+        guard case .idle = phase, isSelectingCells else { return false }
         return !previewRowIndices.isEmpty
     }
 
-    func toggleRowSelection() {
+    func toggleCellSelection() {
         guard case .idle = phase, mode == .verify, let first = tables.first else { return }
         clearNotice()
         if selectedTable == nil { tableSelection = TableSelection(tableID: first.id) }
@@ -735,33 +740,54 @@ extension PanelModel {
         saveDraft()
     }
 
-    func commitRows(tableID: String, rows: ClosedRange<Int>, additive: Bool) {
-        guard case .idle = phase, isSelectingRows, let current = tableSelection,
+    func commitCells(tableID: String, rows: ClosedRange<Int>, columns: ClosedRange<Int>, additive: Bool) {
+        guard case .idle = phase, isSelectingCells, let current = tableSelection,
               let table = tables.first(where: { $0.id == tableID }),
-              table.rows.indices.contains(rows.lowerBound), table.rows.indices.contains(rows.upperBound) else { return }
-        // Rows from unrelated tables may have entirely different column meanings.
-        guard current.tableID == tableID || !additive || current.rows.isEmpty else { return }
+              table.contains(rows: rows, columns: columns) else { return }
+        if additive, !current.rows.isEmpty {
+            guard current.tableID == tableID, selectedColumnRange == columns else {
+                clearNotice()
+                notice = "To add cells, drag across the same columns in the same table."
+                return
+            }
+        }
         var next = current.tableID == tableID ? current : TableSelection(tableID: tableID)
+        next.columns = columns
         if additive { next.rows.formUnion(rows) } else { next.rows = Set(rows) }
         clearNotice()
         tableSelection = next
         saveDraft()
     }
 
+    /// Every selected band shares the same columns. Only the grabbed band's rows change.
+    func resizeCells(tableID: String, replacingRows original: ClosedRange<Int>, rows: ClosedRange<Int>,
+                     columns: ClosedRange<Int>) {
+        guard case .idle = phase, isSelectingCells, let table = selectedTable, table.id == tableID,
+              var current = tableSelection, let previousColumns = selectedColumnRange,
+              table.contains(rows: original, columns: previousColumns), table.contains(rows: rows, columns: columns),
+              current.rows.isSuperset(of: original), !current.rows.contains(original.lowerBound - 1),
+              !current.rows.contains(original.upperBound + 1) else { return }
+        current.rows.subtract(original)
+        current.rows.formUnion(rows)
+        current.columns = columns
+        clearNotice()
+        tableSelection = current
+        saveDraft()
+    }
+
     func setIncludesTableHeaders(_ enabled: Bool) {
-        guard isSelectingRows, includesTableHeaders != enabled else { return }
+        guard isSelectingCells, includesTableHeaders != enabled else { return }
         tableSelection?.includesHeaders = enabled
         saveDraft()
     }
 
-    func setTableRow(_ row: Int, in tableID: String, selected: Bool) {
-        if selected {
-            commitRows(tableID: tableID, rows: row...row, additive: tableSelection?.tableID == tableID)
-        } else if isSelectingRows, tableSelection?.tableID == tableID, tableSelection?.rows.contains(row) == true {
-            tableSelection?.rows.remove(row)
-            clearNotice()
-            saveDraft()
-        }
+    func removeCells(tableID: String, rows: ClosedRange<Int>, columns: ClosedRange<Int>) {
+        guard case .idle = phase, isSelectingCells, let table = selectedTable, table.id == tableID,
+              table.contains(rows: rows, columns: columns), selectedColumnRange == columns,
+              tableSelection?.rows.isSuperset(of: rows) == true else { return }
+        tableSelection?.rows.subtract(rows)
+        clearNotice()
+        saveDraft()
     }
 
     func tableCellText(row: Int, column: Int) -> String {
@@ -770,7 +796,9 @@ extension PanelModel {
     }
 
     func editTableCell(row: Int, column: Int, text: String) {
-        guard case .idle = phase, isSelectingRows, let selectedTable else { return }
+        guard case .idle = phase, isSelectingCells, let selectedTable,
+              selectedColumnRange?.contains(column) == true,
+              tableSelection?.rows.contains(row) == true || (row == 0 && includesTableHeaders) else { return }
         tableSelection?.setText(text, in: selectedTable, row: row, column: column)
         saveDraft()
     }

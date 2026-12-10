@@ -301,9 +301,17 @@ struct PanelContent: View {
                                         removeFragment: model.removeFragment,
                                         copyFragments: { model.copy(all: false) },
                                         unmappedAddition: model.reportUnmappedAddition,
-                                        rowSelection: model.isSelectingRows ? CanvasRowSelection(tables: model.tables,
+                                        cellSelection: model.isSelectingCells ? CanvasCellSelection(tables: model.tables,
                                             tableID: model.tableSelection?.tableID, rows: model.tableSelection?.rows ?? [],
-                                            commit: model.commitRows) : nil, zoom: zoom)
+                                            columns: model.selectedColumnRange,
+                                            commit: { table, rows, columns, additive in
+                                                guard model.result?.image === result.image else { return }
+                                                model.commitCells(tableID: table, rows: rows, columns: columns, additive: additive)
+                                            },
+                                            resize: { table, original, rows, columns in
+                                                guard model.result?.image === result.image else { return }
+                                                model.resizeCells(tableID: table, replacingRows: original, rows: rows, columns: columns)
+                                            }) : nil, zoom: zoom)
                     }
                 } else {
                     VStack(spacing: 7) {
@@ -335,22 +343,20 @@ struct CopyFooter: View {
             HStack {
                 Text("Copy Preview").font(.headline)
                 Spacer()
-                if model.isSelectingRows, model.canCopyTable {
+                if model.isSelectingCells, model.canCopyTable {
                     Toggle("Include headers", isOn: Binding(get: { model.includesTableHeaders },
                                                            set: model.setIncludesTableHeaders))
                         .toggleStyle(.checkbox)
                         .accessibilityIdentifier("includeTableHeaders")
                 }
                 if model.mode == .verify && !model.tables.isEmpty {
-                    Button(model.isSelectingRows ? "Select Text" : "Select Rows", action: model.toggleRowSelection)
-                        .accessibilityIdentifier("selectTableRows")
-                        .help(model.isSelectingRows ? "Return to text selection" : "Select whole rows from a detected table")
+                    TableModeControl(model: model)
                 }
-                if !model.isSelectingRows, model.canUndoClearFragments && !model.hasSelection {
+                if !model.isSelectingCells, model.canUndoClearFragments && !model.hasSelection {
                     Button("Undo", action: model.undoClearFragments)
                         .accessibilityIdentifier("undoClearFragments")
                         .help("Restore the cleared selections and your edited preview (⌘Z)")
-                } else if !model.isSelectingRows {
+                } else if !model.isSelectingCells {
                     Button("Clear All", action: model.clearAllFragments)
                         .disabled(!model.hasSelection)
                         .accessibilityIdentifier("clearAllFragments")
@@ -358,18 +364,18 @@ struct CopyFooter: View {
                 }
             }
             .buttonStyle(.borderless)
-            if model.isSelectingRows {
+            if model.isSelectingCells {
                 TableCopyPreview(model: model, focused: $previewFocused)
             } else {
                 CopyPreviewField(model: model, focused: $previewFocused)
             }
             HStack(spacing: 8) {
                 HStack(spacing: 0) {
-                    if !model.isSelectingRows && model.canUndoJoinedLines {
+                    if !model.isSelectingCells && model.canUndoJoinedLines {
                         Button("Undo", action: model.undoJoinedLines)
                             .accessibilityIdentifier("undoJoinWrappedLines")
                             .help("Restore the original line breaks (⌘Z)")
-                    } else if !model.isSelectingRows && model.canJoinWrappedLines {
+                    } else if !model.isSelectingCells && model.canJoinWrappedLines {
                         Button("Join Wrapped Lines", action: model.joinWrappedLines)
                             .accessibilityIdentifier("joinWrappedLines")
                             .help("Join wrapped text and preserve separate paragraphs")
@@ -379,7 +385,7 @@ struct CopyFooter: View {
                     }
                     Spacer(minLength: 0)
                 }
-                if model.isSelectingRows {
+                if model.isSelectingCells {
                     Button(action: model.copyTable) {
                         Label("Copy Table", systemImage: "doc.on.doc")
                     }
@@ -400,7 +406,7 @@ struct CopyFooter: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
-        .onChange(of: model.isSelectingRows) { previewFocused = false }
+        .onChange(of: model.isSelectingCells) { previewFocused = false }
     }
 }
 
@@ -409,12 +415,15 @@ private struct SelectionStatus: View {
 
     var body: some View {
         Group {
-            if let notice = model.notice {
+            if model.isSelectingCells {
+                HStack(spacing: 8) {
+                    TableRangeButton(model: model)
+                    if let notice = model.notice { Text(verbatim: notice).lineLimit(2).help(notice) }
+                }
+            } else if let notice = model.notice {
                 Text(verbatim: notice).lineLimit(2).help(notice)
             } else if let result = model.result, model.mode == .verify, case .idle = model.phase {
-                if model.isSelectingRows {
-                    TableRowMenu(model: model)
-                } else if result.preparingFragments {
+                if result.preparingFragments {
                     Text("Preparing selection…")
                 } else if !model.canCopyAll {
                     Text("No text found")
