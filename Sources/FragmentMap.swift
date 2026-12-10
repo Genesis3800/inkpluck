@@ -158,6 +158,13 @@ extension FragmentMap {
         return FragmentSpan(range: range, text: String(characters[range]), boxes: boxes, firstLine: firstLine)
     }
 
+    /// Whether a range holds letters whose position, and so whose reading, can't be trusted.
+    func hasUnlocatedText(in range: Range<Int>) -> Bool {
+        lines.contains { line in
+            range.clamped(to: line.start..<line.end).contains { line.boxes[$0 - line.start].isNull && !characters[$0].isWhitespace }
+        }
+    }
+
     func word(at point: CGPoint) -> FragmentSpan? {
         guard let (line, offset) = hit(at: point, nearest: false) else { return nil }
         let absoluteOffset = line.start + offset

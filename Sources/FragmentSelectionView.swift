@@ -23,6 +23,7 @@ final class FragmentSelectionView: NSView {
         didSet { needsDisplay = true }
     }
     var unmappedAddition: () -> Void = {}
+    var unlocatedText: () -> Void = {}
     var beginTextInteraction: () -> Void = {}
     var commitFragment: (FragmentSpan, Bool) -> Void = { _, _ in }
     var removeFragment: (UUID) -> Void = { _ in }
@@ -184,7 +185,12 @@ final class FragmentSelectionView: NSView {
         guard let current = drag else { return }
         cancelGesture()
         let selected = current.moved ? current.span : map?.word(at: pixels(at: current.start))
-        if let selected { commitFragment(selected, current.appending) }
+        if let selected {
+            commitFragment(selected, current.appending)
+        } else if current.moved, let end = current.lastEnd,
+                  map?.hasUnlocatedText(in: min(current.anchor, end)..<max(current.anchor, end)) == true {
+            unlocatedText()
+        }
     }
 
     func cancelGesture() {

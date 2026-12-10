@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import Synchronization
 
 enum UpdateCheckpointError: LocalizedError {
     case changingHistory, missingImage
@@ -26,6 +27,9 @@ final class ImageHistory {
     private(set) var isPaused = false
     private(set) var usedBytes: Int64 = 0
     private(set) var isReady = false
+    private(set) var needsRepair = false
+    /// The latest copy held more images than one copy may add.
+    private(set) var limitedCopy: (saved: Int, copied: Int)?
     let search: HistorySearch
     @ObservationIgnored var onMissingDraft: ((UUID) -> Void)?
     @ObservationIgnored var onHistoryCleared: ((Set<UUID>, Bool) -> Void)?
@@ -55,11 +59,20 @@ final class ImageHistory {
         var completion: CheckedContinuation<UUID?, Never>?
     }
 
+    /// Copied files can be copied again, so quitting doesn't wait for the ones still in the queue.
+    private final class Quitting: Sendable {
+        private let requested = Atomic(false)
+        var isRequested: Bool { requested.load(ordering: .relaxed) }
+        func request() { requested.store(true, ordering: .relaxed) }
+    }
+    @ObservationIgnored private let quitting = Quitting()
+
     private enum Command: Sendable {
         case capture(Capture)
         case drain(CheckedContinuation<Void, Never>)
         case change(HistoryChangePlan, HistoryClipboardVersion, clipboardWasDelivered: Bool, HistoryMoment, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case pause(Bool, HistoryClipboardVersion, UUID, CheckedContinuation<Void, any Error>)
+        case repair(CheckedContinuation<Void, any Error>)
     }
 
     private enum Update: Sendable {
@@ -68,6 +81,8 @@ final class ImageHistory {
         case changed(HistoryChangePlan, HistoryStore.Snapshot, HistoryChangeOutcome, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case changeFailed(HistoryChangePlan, HistoryStore.Snapshot?, any Error, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case paused(HistorySettings, UUID, CheckedContinuation<Void, any Error>)
+        case repaired(HistoryStore.Snapshot, CheckedContinuation<Void, any Error>)
+        case unavailable(any Error)
         case failure(String)
     }
 
@@ -84,14 +99,15 @@ final class ImageHistory {
         let (updates, output) = AsyncStream<Update>.makeStream()
         commands = input
         // The writer can drain during AppKit's termination modal loop, independently of the UI.
-        writer = Task(name: "Save image history in order") { @concurrent [store] in
+        writer = Task(name: "Save image history in order") { @concurrent [store, quitting] in
             do { output.yield(.initial(try await store.snapshot())) }
-            catch { output.yield(.failure("Couldn’t load image history. \(error.localizedDescription)")) }
+            catch { output.yield(.unavailable(error)) }
             for await command in stream {
                 switch command {
                 case .drain(let completion):
                     completion.resume()
                 case .capture(let capture):
+                    if case .clipboard(.file, _) = capture.source, quitting.isRequested { continue }
                     var id: UUID?
                     do {
                         let pixels: CGImage
@@ -123,6 +139,11 @@ final class ImageHistory {
                 case .pause(let paused, let clipboard, let request, let completion):
                     do { output.yield(.paused(try store.setPaused(paused, clipboard: clipboard), request, completion)) }
                     catch { completion.resume(throwing: error) }
+                case .repair(let completion):
+                    do {
+                        try await store.repairIndex { quitting.isRequested }
+                        output.yield(.repaired(try await store.snapshot(), completion))
+                    } catch { completion.resume(throwing: error) }
                 }
             }
             output.finish()
@@ -132,6 +153,11 @@ final class ImageHistory {
                 guard let self else { return }
                 switch update {
                 case .initial(let index):
+                    if needsRepair {
+                        // Another running copy repaired the index while this one was starting.
+                        needsRepair = false
+                        notice = nil
+                    }
                     publish(index)
                     entriesChanged()
                     await search.refreshStorageUsage()
@@ -160,8 +186,19 @@ final class ImageHistory {
                         monitor?.checkNow()
                     }
                     completion.resume()
+                case .repaired(let index, let completion):
+                    needsRepair = false
+                    notice = nil
+                    publish(index)
+                    entriesChanged()
+                    monitor?.checkNow()
+                    await search.refreshStorageUsage()
+                    completion.resume()
+                case .unavailable(let error):
+                    reportUnavailable(error, doing: "load image history")
+                    entriesChanged()
                 case .failure(let message):
-                    notice = message
+                    if !needsRepair { notice = message }
                     if !isReady { entriesChanged() }
                 }
             }
@@ -179,6 +216,8 @@ final class ImageHistory {
             let stamp = HistoryClipboardVersion(pasteboard, version: version)
             input.yield(.capture(Capture(source: .clipboard(data, stamp), date: date, promoteExisting: version != launchVersion,
                                          submittedAt: .now)))
+        }, onCopy: { [weak self] saved, skipped in
+            self?.limitedCopy = skipped > 0 ? (saved, saved + skipped) : nil
         }, onAccessChange: { [weak self] access in self?.access = access })
         // Read the small preference record before the monitor's first synchronous check.
         // This also permits a launch immediately followed by Quit to flush a new clipboard image.
@@ -186,15 +225,22 @@ final class ImageHistory {
             let settings = try store.settings()
             watcher.paused = settings.isPaused
             watcher.ignoredVersion = settings.ignoredClipboard
+            watcher.historyLimit = settings.limit
             isPaused = settings.isPaused
             limit = settings.limit
         } catch {
             watcher.paused = true
-            notice = "Couldn’t load capture preferences. \(error.localizedDescription)"
+            reportUnavailable(error, doing: "load capture preferences")
         }
         monitor = watcher
         watcher.suspendedForUpdate = restoringAfterUpdate
         watcher.start()
+    }
+
+    private func reportUnavailable(_ error: any Error, doing task: String) {
+        needsRepair = HistoryStore.needsRepair(error)
+        notice = needsRepair ? error.localizedDescription + " New copies aren’t saved. Open Manage History to repair it."
+            : "Couldn’t \(task). \(error.localizedDescription)"
     }
 
     private func publish(_ snapshot: HistoryStore.Snapshot, after plan: HistoryChangePlan, outcome: HistoryChangeOutcome? = nil) {
@@ -212,6 +258,7 @@ final class ImageHistory {
         search.updateEntries(entries.map(\.id))
         preferredID = snapshot.activeID
         limit = snapshot.settings.limit
+        monitor?.historyLimit = limit
         isPaused = snapshot.settings.isPaused
         if pauseRequest == nil {
             monitor?.paused = isPaused
@@ -307,6 +354,16 @@ final class ImageHistory {
         }
     }
 
+    /// Rebuilds a damaged list of images from the files that are still saved.
+    func repair() async throws {
+        try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
+            guard let commands, case .enqueued = commands.yield(.repair(completion)) else {
+                completion.resume(throwing: CancellationError())
+                return
+            }
+        }
+    }
+
     func checkClipboard() { monitor?.checkNow() }
     func pauseCaptureForUpdate() async {
         // Leave unread clipboard images for the relaunched app. Drain captures already queued
@@ -333,6 +390,7 @@ final class ImageHistory {
         if let monitor {
             monitor.checkNow()
             monitor.stop()
+            quitting.request()
             self.monitor = nil
             commands?.finish()
             commands = nil

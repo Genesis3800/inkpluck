@@ -638,14 +638,12 @@ final class HistoryStore: Sendable {
         guard try fileInfo(atPath: indexURL.path) != nil else {
             // Without an index, existing image folders cannot safely be classified as orphans.
             let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            if names.contains(where: { entryID(named: $0) != nil }) {
-                throw CocoaError(.fileReadCorruptFile, userInfo: [
-                    NSLocalizedDescriptionKey: "The history index is missing. Your saved images and edits are still on disk."
-                ])
-            }
+            if names.contains(where: { entryID(named: $0) != nil }) { throw Self.damaged("The history index is missing.") }
             return Index()
         }
-        var index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL))
+        var index: Index
+        do { index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL)) }
+        catch is DecodingError { throw Self.damaged("The history index can’t be read.") }
         let recovered = index.pendingRemoval != nil
         if let intent = index.pendingRemoval {
             let removed = intent.ids.filter { !FileManager.default.fileExists(atPath: entryDirectory($0).path) }
@@ -672,6 +670,52 @@ final class HistoryStore: Sendable {
         // Recovery and preference migration also work in memory on a read-only volume.
         if recovered || !limits.contains(oldLimit) { try? writeIndex(index) }
         return index
+    }
+
+    private static func damaged(_ reason: String) -> CocoaError {
+        CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: reason])
+    }
+
+    /// The saved images are intact, but the list that describes them is not.
+    static func needsRepair(_ error: any Error) -> Bool { (error as? CocoaError)?.code == .fileReadCorruptFile }
+
+    /// Rebuild a missing or unreadable index from the saved image folders. Every folder keeps its row, even
+    /// when its image can't be decoded, so ordinary orphan cleanup has nothing to remove.
+    @concurrent
+    func repairIndex(stopping: @Sendable () -> Bool = { false }) async throws {
+        func isDamaged() throws -> Bool {
+            do { _ = try readIndex() } catch where Self.needsRepair(error) { return true }
+            return false
+        }
+        let found = try withIndexLock { () -> [UUID] in
+            guard try isDamaged() else { return [] }
+            return try FileManager.default.contentsOfDirectory(atPath: directory.path).compactMap(entryID).filter { id in
+                // Keep a folder that can't be listed. Only an empty one has nothing to lose.
+                (try? FileManager.default.contentsOfDirectory(atPath: entryDirectory(id).path))?.isEmpty != true
+            }
+        }
+        // Hashing decodes each image, so keep it outside the lock.
+        var index = Index()
+        for id in found {
+            if stopping() { throw CancellationError() }
+            let image = entryDirectory(id).appending(path: "image.png")
+            let created = try? FileManager.default.attributesOfItem(atPath: image.path)[.creationDate] as? Date
+            let fingerprint = (try? Self.readImage(image)).flatMap { try? Self.fingerprint($0) }
+            index.entries.append(Record(id: id, date: created ?? .distantPast, fingerprint: fingerprint ?? "unreadable-\(id)"))
+        }
+        index.sortByRecency()
+        // The saved limit is gone. Use the smallest usual one that keeps every recovered image.
+        let limit = [HistorySettings().limit, 50, 100].first { $0 >= found.count } ?? found.count
+        index.preferences = HistorySettings(limit: min(limit, HistorySettings.imageLimits.upperBound))
+        try withIndexLock {
+            // Another running copy may have repaired the index first.
+            guard try isDamaged() else { return }
+            if try fileInfo(atPath: indexURL.path) != nil {
+                let aside = "index-damaged-\(Int(Date().timeIntervalSince1970)).json"
+                try FileManager.default.moveItem(at: indexURL, to: directory.appending(path: aside))
+            }
+            try writeIndex(index)
+        }
     }
 
     private func writeIndex(_ index: Index) throws {

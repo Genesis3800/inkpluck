@@ -114,7 +114,8 @@ private struct GeneralSettingsView: View {
             })) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Automatically collect copied images").fontWeight(.medium)
-                    Text(model.automaticCollection ? "Add new clipboard images to history while Inkpluck is running." :
+                    Text(model.historyNeedsRepair ? "New copies aren’t saved until you repair history in Storage." :
+                            model.automaticCollection ? "Add new clipboard images to history while Inkpluck is running." :
                             "Collection is paused. You can still paste images into Inkpluck.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -163,7 +164,9 @@ private struct StorageSettingsView: View {
                 Text(model.historySettingsReady ? imageCount(model.historyEntries.count) :
                         (model.historyNotice == nil ? "Loading history…" : "History unavailable"))
                     .font(.title2.bold())
-                if !model.historySettingsReady, let notice = model.historyNotice {
+                if model.historyNeedsRepair {
+                    Text("Your saved images and edits are still on this Mac.").font(.callout).foregroundStyle(.secondary)
+                } else if !model.historySettingsReady, let notice = model.historyNotice {
                     Text(verbatim: notice).font(.callout).foregroundStyle(.secondary)
                 }
                 if let bytes = model.storageBytes {
@@ -197,6 +200,25 @@ private struct StorageSettingsView: View {
             }
         }
         .frame(minHeight: 65)
+
+        if model.historyNeedsRepair {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Repair history").fontWeight(.medium)
+                    Text("Rebuild the list from your saved images. Nothing is deleted. New copies aren’t saved until then.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Button(model.isChangingHistory ? "Repairing…" : "Repair History") {
+                    Task { await model.repairHistory() }
+                }
+                .fixedSize()
+                .disabled(model.isChangingHistory)
+                .accessibilityIdentifier("repairHistory")
+            }
+            .modifier(SettingsGroup())
+        }
 
         VStack(alignment: .leading, spacing: 7) {
             Text("Image limit").fontWeight(.medium)

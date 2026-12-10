@@ -138,6 +138,7 @@ final class PanelModel {
     var needsHistoryTrim: Bool { historyEntries.count > HistorySettings.imageLimits.upperBound }
     var historyNotice: String? {
         if let notice = history?.notice { return notice }
+        if let copy = history?.limitedCopy { return "Saved the first \(copy.saved) of \(copy.copied) copied images." }
         return needsHistoryTrim ? "Review the trim in Manage History to save new images." : nil
     }
     var backgroundAccessAllowed: Bool {
@@ -181,8 +182,18 @@ final class PanelModel {
         guard let history, history.isReady else { return nil }
         return history.usedBytes + history.search.storageBytes
     }
-    var automaticCollection: Bool { !(history?.isPaused ?? false) }
+    var automaticCollection: Bool { !(history?.isPaused ?? false) && !historyNeedsRepair }
     var historySettingsReady: Bool { history?.isReady == true }
+    var historyNeedsRepair: Bool { history?.needsRepair == true }
+
+    func repairHistory() async {
+        guard let history, history.needsRepair, !isChangingHistory, !finishingUpdate else { return }
+        isChangingHistory = true
+        defer { isChangingHistory = false }
+        settingsError = nil
+        do { try await history.repair() }
+        catch { settingsError = "Couldn’t repair image history. \(error.localizedDescription)" }
+    }
 
     func setAutomaticCollection(_ enabled: Bool) async {
         guard let history, history.isReady, !isChangingHistory else { return }
@@ -525,6 +536,11 @@ final class PanelModel {
     func reportUnmappedAddition() {
         clearNotice()
         notice = "Couldn’t locate letters there. Your earlier selections are still available."
+    }
+
+    func reportUnlocatedText() {
+        clearNotice()
+        notice = "Part of that text couldn’t be located. Use Show Transcript."
     }
 
     func opened() {

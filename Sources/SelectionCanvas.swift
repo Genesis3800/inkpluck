@@ -12,6 +12,7 @@ struct SelectionCanvas: NSViewRepresentable {
     var removeFragment: (UUID) -> Void = { _ in }
     var copyFragments: () -> Void = {}
     var unmappedAddition: () -> Void = {}
+    var unlocatedText: () -> Void = {}
     var cellSelection: CanvasCellSelection?
     var zoom: CanvasZoom?
 
@@ -30,6 +31,7 @@ struct SelectionCanvas: NSViewRepresentable {
         view.fragments.removeFragment = { _ in }
         view.fragments.copyFragments = {}
         view.fragments.unmappedAddition = {}
+        view.fragments.unlocatedText = {}
         view.fragments.cellSelection = nil
     }
 }
@@ -132,6 +134,7 @@ final class SelectionScrollView: NSScrollView {
         fragments.removeFragment = canvas.removeFragment
         fragments.copyFragments = canvas.copyFragments
         fragments.unmappedAddition = canvas.unmappedAddition
+        fragments.unlocatedText = canvas.unlocatedText
         if expanded && framing == .opening {
             if let selection = canvas.cellSelection, let table = selection.tables.first(where: { $0.id == selection.tableID }),
                let row = selection.rows.min(), table.rows.indices.contains(row), let columns = selection.columns {

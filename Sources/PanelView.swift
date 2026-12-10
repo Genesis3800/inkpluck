@@ -308,6 +308,7 @@ struct PanelContent: View {
                                         removeFragment: model.removeFragment,
                                         copyFragments: { model.copy(all: false) },
                                         unmappedAddition: model.reportUnmappedAddition,
+                                        unlocatedText: model.reportUnlocatedText,
                                         cellSelection: model.isSelectingCells ? CanvasCellSelection(tables: model.tables,
                                             tableID: model.tableSelection?.tableID, rows: model.tableSelection?.rows ?? [],
                                             columns: model.selectedColumnRange,

@@ -39,9 +39,15 @@ final class HistorySearch {
         didSet {
             let normalized = TranscriptIndex.normalize(query)
             guard normalized != term else { return }
+            let starting = !isFiltering
             term = normalized
             matches = []
             lookup()
+            if starting, !failed.isEmpty {
+                // A single failed reading must not hide an image from every later search.
+                failed = []
+                startWorker()
+            }
             if indexUnavailable {
                 indexUnavailable = false
                 startWorker()

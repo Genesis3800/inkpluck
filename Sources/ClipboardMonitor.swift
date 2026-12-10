@@ -10,8 +10,12 @@ extension HistoryClipboardVersion {
 /// Polling the ownership count is enough while the pasteboard hasn't changed. This lives as long as the app.
 @MainActor
 final class ClipboardMonitor {
+    /// One copy can be a whole folder of photos. It must not replace the history.
+    private static let batchLimit = 5
+
     private let pasteboard: NSPasteboard
     private let onImage: (Int, ImageImport.Input) -> Void
+    private let onCopy: (_ saved: Int, _ skipped: Int) -> Void
     private let onAccessChange: (NSPasteboard.AccessBehavior) -> Void
     private let accessBehavior: (NSPasteboard) -> NSPasteboard.AccessBehavior
     private var polling: Task<Void, Never>?
@@ -22,15 +26,18 @@ final class ClipboardMonitor {
     var paused = false
     var suspendedForUpdate = false
     var ignoredVersion: HistoryClipboardVersion?
+    var historyLimit = HistorySettings().limit
 
     init(
         pasteboard: NSPasteboard,
         onImage: @escaping (Int, ImageImport.Input) -> Void,
+        onCopy: @escaping (_ saved: Int, _ skipped: Int) -> Void,
         onAccessChange: @escaping (NSPasteboard.AccessBehavior) -> Void,
         accessBehavior: @escaping (NSPasteboard) -> NSPasteboard.AccessBehavior = { $0.accessBehavior }
     ) {
         self.pasteboard = pasteboard
         self.onImage = onImage
+        self.onCopy = onCopy
         self.onAccessChange = onAccessChange
         self.accessBehavior = accessBehavior
     }
@@ -71,9 +78,10 @@ final class ClipboardMonitor {
         // An owner may have cleared the pasteboard but not yet advertised its new representations.
         guard pasteboard.types?.isEmpty == false else { return }
         examinedVersion = version
-        let inputs = ImageImport.historyInputs(from: pasteboard)
+        let (inputs, skipped) = ImageImport.historyInputs(from: pasteboard, limit: min(Self.batchLimit, historyLimit))
         guard !inputs.isEmpty, pasteboard.changeCount == version else { return }
         deliveredVersion = version
+        onCopy(inputs.count, skipped)
         // History puts new captures at the top. Deliver the first copied item last.
         for input in inputs.reversed() { onImage(version, input) }
     }

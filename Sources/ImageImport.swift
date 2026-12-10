@@ -36,24 +36,39 @@ enum ImageImport {
     }
 
     /// Snapshot one representation per image, preserving pasteboard item order.
+    /// Images past the limit are counted without reading their contents.
     @MainActor
-    static func historyInputs(from pasteboard: NSPasteboard) -> [Input] {
+    static func historyInputs(from pasteboard: NSPasteboard, limit: Int) -> (inputs: [Input], skipped: Int) {
         let types = pasteboard.types ?? []
         guard !types.contains(where: { excludedTypes.contains($0.rawValue) }),
               types.contains(where: { $0 == .fileURL || isImage($0.rawValue) }),
-              let items = pasteboard.pasteboardItems, !containsPrivateItem(items) else { return [] }
-        guard types.contains(.fileURL) else { return items.compactMap { try? imageBytes(from: $0) } }
+              let items = pasteboard.pasteboardItems, !containsPrivateItem(items) else { return ([], 0) }
+        var inputs: [Input] = []
+        var skipped = 0
+        func add(_ read: () throws -> Input?) {
+            if inputs.count >= limit { skipped += 1 } else if let input = try? read() { inputs.append(input) }
+        }
+        func add(_ item: NSPasteboardItem) {
+            if item.types.contains(where: { isImage($0.rawValue) }) { add { try imageBytes(from: item) } }
+        }
+        guard types.contains(.fileURL) else {
+            items.forEach { add($0) }
+            return (inputs, skipped)
+        }
 
         // AppKit reads each item as the first eligible class in this list: a scoped image-file
         // URL, or its original pasteboard item. Ignore bitmap icons attached to other files.
         let objects = pasteboard.readObjects(forClasses: [NSURL.self, NSPasteboardItem.self], options: [
             .urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.image.identifier]
         ]) ?? []
-        return objects.compactMap { object in
-            if let url = object as? URL { return try? localFile(url) }
-            guard let item = object as? NSPasteboardItem, !item.types.contains(.fileURL) else { return nil }
-            return try? imageBytes(from: item)
+        for object in objects {
+            if let url = object as? URL {
+                add { try localFile(url) }
+            } else if let item = object as? NSPasteboardItem, !item.types.contains(.fileURL) {
+                add(item)
+            }
         }
+        return (inputs, skipped)
     }
 
     @MainActor
