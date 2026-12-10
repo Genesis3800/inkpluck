@@ -329,13 +329,31 @@ def replace_draft(existing, tag, sha, files):
     release_id = existing["id"]
     endpoint = f"releases/{release_id}"
     expected = {file.name: "sha256:" + digest(file) for file in files}
+    installer = next(file for file in files if file.suffix == ".dmg")
+    build = int(installer.stem.removeprefix("Inkpluck-"))
+    previous = {asset["name"]: asset for asset in existing["assets"]}
+    previous_feeds = {asset["digest"] for name, asset in previous.items()
+                      if name in ("appcast.xml", "appcast-old.xml") and asset.get("digest")}
 
     def assets():
         draft = api(endpoint)
         check_draft(draft, release_id, tag)
+        require(draft["target_commitish"] in (existing["target_commitish"], sha), "Another writer retargeted the draft.")
         for asset in draft["assets"]:
-            require(re.fullmatch(r"Inkpluck-[0-9]+\.dmg|appcast(-new|-old)?\.xml", asset["name"]) and asset["state"] == "uploaded",
-                    f"Unexpected asset {asset['name']}; existing assets were preserved.")
+            name = asset["name"]
+            require(asset["state"] == "uploaded", f"Unfinished draft asset {name}; inspect the draft before retrying.")
+            if match := re.fullmatch(r"Inkpluck-([0-9]+)\.dmg", name):
+                require(int(match[1]) <= build, f"A newer installer {name} appeared in the draft.")
+                if name != installer.name:
+                    original = previous.get(name)
+                    require(original and (original["id"], original["digest"]) == (asset["id"], asset["digest"]),
+                            f"Another writer changed draft installer {name}.")
+            elif name == "appcast-new.xml":
+                require(asset["digest"] == expected.get("appcast.xml"), "Another replacement has a staged update feed.")
+            else:
+                require(name in ("appcast.xml", "appcast-old.xml") and
+                        (asset["digest"] in previous_feeds or asset["digest"] == expected.get("appcast.xml")),
+                        f"Unexpected asset {name}; existing assets were preserved.")
         return {asset["name"]: asset for asset in draft["assets"]}
 
     def delete(asset):
@@ -350,19 +368,26 @@ def replace_draft(existing, tag, sha, files):
         if file.name in current and current[file.name].get("digest") == expected[file.name]:
             continue
         name = file.name
+        if name == "appcast.xml" and name not in current and "appcast-new.xml" in current:
+            # The previous run had already moved the old canonical feed aside.
+            rename(current["appcast-new.xml"], name)
+            continue
         if name in current:
             require(file.suffix == ".xml", f"{name} is already in {tag} with different contents. Raise the build number.")
             # Names are unique in a release. Upload the new feed beside the old one, then exchange them.
             name = f"{file.stem}-new{file.suffix}"
-            for leftover in (name, f"{file.stem}-old{file.suffix}"):
-                if leftover in current:
-                    delete(current[leftover])
-        upload_asset(endpoint, file, name)
+        if name not in current:
+            upload_asset(endpoint, file, name)
         current = assets()
         require(current.get(name, {}).get("digest") == expected[file.name], f"GitHub stored {name} incorrectly.")
         if name != file.name:
-            rename(current[file.name], f"{file.stem}-old{file.suffix}")
+            backup = f"{file.stem}-old{file.suffix}"
+            if backup in current:
+                delete(current[backup])
+            rename(current[file.name], backup)
             rename(current[name], file.name)
+    current = assets()
+    require(all(current.get(name, {}).get("digest") == value for name, value in expected.items()), "GitHub asset verification failed.")
     # GitHub may substitute its internal untagged-* name when a draft edit omits tag_name.
     draft = api(endpoint, "-X", "PATCH", "-f", f"tag_name={tag}", "-f", f"target_commitish={sha}")
     check_draft(draft, release_id, tag, sha)

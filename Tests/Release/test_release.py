@@ -312,6 +312,44 @@ class ReleaseChecks(unittest.TestCase):
                     release.replace_draft(github.release(), "v1.0.0", "new", [dmg])
                 run.assert_not_called()
 
+    def test_replacement_keeps_a_newer_installer_that_arrives_before_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dmg, feed = [Path(directory) / name for name in ("Inkpluck-26.dmg", "appcast.xml")]
+            dmg.write_bytes(b"new installer")
+            feed.write_bytes(b"new feed")
+            github = Draft({"Inkpluck-25.dmg": "sha256:old-installer", "appcast.xml": "sha256:old-feed"})
+            original = github.api
+
+            def concurrent_upload(endpoint, *options):
+                response = original(endpoint, *options)
+                if endpoint == "releases/42" and options:
+                    github.assets["Inkpluck-27.dmg"] = "sha256:newer-installer"
+                return response
+
+            with patch.object(release, "verify_target"), patch.object(release, "api", side_effect=concurrent_upload), \
+                    patch.object(release, "run", side_effect=github.run), self.assertRaisesRegex(release.ReleaseError, "newer installer"):
+                release.replace_draft(github.release(), "v1.0.0", "new", [dmg, feed])
+            self.assertEqual(github.assets["Inkpluck-27.dmg"], "sha256:newer-installer")
+            self.assertIn("Inkpluck-25.dmg", github.assets)
+
+    def test_replacement_preserves_a_foreign_feed_or_new_draft_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dmg, feed = [Path(directory) / name for name in ("Inkpluck-26.dmg", "appcast.xml")]
+            dmg.write_bytes(b"new installer")
+            feed.write_bytes(b"new feed")
+            for change in ("appcast-new.xml", "appcast.xml", "target"):
+                github = Draft({"Inkpluck-25.dmg": "sha256:old-installer", "appcast.xml": "sha256:old-feed"})
+                before = github.release()
+                if change == "target":
+                    github.target = "someone-else"
+                else:
+                    github.assets[change] = "sha256:someone-else"
+                with self.subTest(change=change), patch.object(release, "verify_target"), \
+                        patch.object(release, "api", side_effect=github.api), patch.object(release, "run") as run, \
+                        self.assertRaises(release.ReleaseError):
+                    release.replace_draft(before, "v1.0.0", "new", [dmg, feed])
+                run.assert_not_called()
+
     def test_replacement_needs_a_build_number_at_least_as_new_as_the_draft(self):
         draft = record("v1.0.0", build=25)
         self.assertEqual(release.release_plan("1.0.0", [draft], 26, replace=True), (draft, 26))
