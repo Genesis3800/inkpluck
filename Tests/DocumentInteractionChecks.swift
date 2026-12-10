@@ -1,13 +1,14 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 @MainActor
 enum DocumentInteractionChecks {
     static func run() async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        let model = PanelModel(pasteboard: board)
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         let host = NSHostingView(rootView: PanelView(model: model).environment(\.accessibilityEnabled, true))
         let panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: host.fittingSize),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -16,7 +17,7 @@ enum DocumentInteractionChecks {
         defer { panel.orderOut(nil) }
         try await Task.sleep(for: .milliseconds(200))
         let image = try Data(contentsOf: URL(fileURLWithPath: "Tests/Fixtures/room-rates.png"))
-        model.paste([NSItemProvider(item: image as NSData, typeIdentifier: UTType.png.identifier)])
+        try await collectAndOpen(image, in: model, on: board)
         try await waitUntil("table detection and source geometry", timeout: .seconds(120)) {
             model.result?.fragmentMap != nil && !model.tables.isEmpty
         }
@@ -100,7 +101,7 @@ enum DocumentInteractionChecks {
         let url = URL(fileURLWithPath: "Tests/Fixtures/wrapped-paragraphs.png")
         let bytes = try Data(contentsOf: url)
         let previous = model.result?.image
-        model.paste([NSItemProvider(item: bytes as NSData, typeIdentifier: UTType.png.identifier)])
+        try await collectAndOpen(bytes, in: model, on: clipboard)
         try await waitUntil("paragraph image and character geometry") {
             model.result?.image !== previous && model.result?.fragmentMap != nil
         }
@@ -137,8 +138,8 @@ enum DocumentInteractionChecks {
             }
             try check(host.fittingSize == panelSize, "The compact panel keeps its size while showing " + message)
         }
-        model.paste([])
-        try await checkFooters("Copy an image, then paste it here.", alongside: "joinWrappedLines")
+        model.reportUnlocatedText()
+        try await checkFooters("Part of that text couldn’t be located. Use Show Transcript.", alongside: "joinWrappedLines")
         try await pressButton("joinWrappedLines", in: host)
         let paragraphs = model.selectionText.split(separator: "\n", omittingEmptySubsequences: true)
         try check(paragraphs.count == 2 && paragraphs[0].contains("path stays dry") &&

@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct CheckFailure: Error, CustomStringConvertible {
     let description: String
@@ -19,6 +18,21 @@ func waitUntil(_ label: String, timeout: Duration = .seconds(30), _ predicate: (
         guard ContinuousClock.now < deadline else { throw CheckFailure("Timed out waiting for \(label).") }
         try await Task.sleep(for: .milliseconds(20))
     }
+}
+
+/// Exercise the same private-pasteboard capture and sidebar selection that the app uses.
+@MainActor
+func collectAndOpen(_ png: Data, in model: PanelModel, on board: NSPasteboard) async throws {
+    model.opened()
+    try await waitUntil("private history ready") { model.historySettingsReady }
+    let existing = Set(model.historyEntries.map(\.id))
+    board.clearContents()
+    guard board.setData(png, forType: .png) else { throw CheckFailure("Could not copy fixture image.") }
+    model.opened()
+    try await waitUntil("new history image") { model.historyEntries.first.map { !existing.contains($0.id) } == true }
+    guard let id = model.historyEntries.first?.id else { throw CheckFailure("Missing captured fixture.") }
+    model.selectHistory(id)
+    try await waitUntil("fixture opened") { model.activeHistoryID == id && model.result != nil }
 }
 
 @MainActor
@@ -166,7 +180,10 @@ struct FragmentCopyChecks {
         NSApplication.shared.setActivationPolicy(.prohibited)
         Task { @MainActor in
             do {
-                if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "cleanup" {
+                if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "copy-image" {
+                    try await CopyImageChecks.run(fixture: URL(fileURLWithPath: CommandLine.arguments[1]),
+                                                  directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "cleanup" {
                     try await StorageCleanupChecks.run(fixture: URL(fileURLWithPath: CommandLine.arguments[1]),
                                                        directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "flow" {
@@ -201,9 +218,9 @@ struct FragmentCopyChecks {
     @MainActor static func run() async throws {
         let clipboard = NSPasteboard.withUniqueName()
         defer { clipboard.releaseGlobally() }
-        clipboard.clearContents()
-        clipboard.setString("existing clipboard", forType: .string)
-        let model = PanelModel(pasteboard: clipboard)
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PanelModel(pasteboard: clipboard, historyStore: HistoryStore(directory: directory))
         let panel = NSPanel(contentRect: NSRect(x: -16000, y: -16000, width: 428, height: 240),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         let host = NSHostingView(rootView: PanelView(model: model).environment(\.accessibilityEnabled, true))
@@ -217,13 +234,11 @@ struct FragmentCopyChecks {
             host.layoutSubtreeIfNeeded()
         }
         fitPanel()
-        // Allow the panel's on-open clipboard check to run before the explicit paste.
-        try await Task.sleep(for: .milliseconds(200))
         let bytes = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
-        model.paste([NSItemProvider(item: bytes as NSData, typeIdentifier: UTType.png.identifier)])
+        try await collectAndOpen(bytes, in: model, on: clipboard)
         try await waitUntil("fixture recognition") { model.result?.fragmentMap != nil && model.canCopyAll }
         guard let result = model.result, let map = result.fragmentMap else { throw CheckFailure("No geometry.") }
-        try check(clipboard.string(forType: .string) == "existing clipboard", "Opening and recognizing preserve clipboard contents")
+        try check(clipboard.data(forType: .png) == bytes, "Opening and recognizing preserve clipboard contents")
         fitPanel()
         func imageView() -> NSImageView? { descendant(of: host) { $0.image === result.image } }
         try await waitUntil("panel image") { imageView() != nil }
@@ -271,9 +286,15 @@ struct FragmentCopyChecks {
         model.dismissed()
         model.opened()
         try check(model.selectionText == "WAYKey", "Reopening keeps edits for the displayed screenshot")
-        model.paste([NSItemProvider(item: Data([0, 1, 2]) as NSData, typeIdentifier: UTType.png.identifier)])
-        try await waitUntil("failed paste") { model.canCopySelection && model.notice != nil }
-        try check(model.selectionText == "WAYKey", "An invalid paste preserves edited fragments")
+        let savedIDs = model.historyEntries.map(\.id)
+        clipboard.clearContents()
+        try check(clipboard.setData(Data([0, 1, 2]), forType: .png), "The private board accepts a malformed image fixture")
+        model.opened()
+        // Pausing drains the capture already accepted by the monitor.
+        await model.setAutomaticCollection(false)
+        try check(model.historyEntries.map(\.id) == savedIDs && model.canCopySelection && model.selectionText == "WAYKey",
+                  "An invalid clipboard image preserves the open image and edited fragments")
+        await model.setAutomaticCollection(true)
         fitPanel()
         try await waitUntil("restored image") { imageView() != nil }
         guard let restoredSurface = imageView() else { throw CheckFailure("No restored image.") }

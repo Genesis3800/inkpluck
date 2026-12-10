@@ -1,6 +1,5 @@
 import AppKit
 import Sparkle
-import UniformTypeIdentifiers
 
 /// Compiled only into the two disposable smoke-test bundles, never into Inkpluck.
 @MainActor
@@ -296,11 +295,14 @@ enum UpdateTrial {
         guard model.historyEntries.isEmpty,
               let icon = NSApplication.shared.applicationIconImage.tiffRepresentation,
               let png = Data(base64Encoded: trialFixture) else { throw Failure("Invalid fresh trial") }
-        for (bytes, type, count) in [(png, UTType.png, 1), (icon, UTType.tiff, 2)] {
-            model.paste([NSItemProvider(item: bytes as NSData, typeIdentifier: type.identifier)])
-            try await wait("pasted history image \(count)") {
-                model.historyEntries.count == count && model.activeHistoryID == model.historyEntries.first?.id
-            }
+        for (bytes, type, count) in [(png, NSPasteboard.PasteboardType.png, 1), (icon, .tiff, 2)] {
+            board.clearContents()
+            guard board.setData(bytes, forType: type) else { throw Failure("Could not write private fixture image.") }
+            model.opened()
+            try await wait("captured history image \(count)") { model.historyEntries.count == count }
+            guard let id = model.historyEntries.first?.id else { throw Failure("Missing captured image.") }
+            model.selectHistory(id)
+            try await wait("opened history image \(count)") { model.activeHistoryID == id }
         }
         guard let olderImage = model.historyEntries.last?.id else { throw Failure("Missing older image") }
         model.selectHistory(olderImage)

@@ -2,7 +2,6 @@ import AppKit
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 import Synchronization
-import UniformTypeIdentifiers
 
 /// Link buttons: which addresses get one, where it goes, and what a click does. No check opens a browser.
 @MainActor
@@ -15,7 +14,7 @@ enum LinkChecks {
         try await checkClicks()
         try await checkUnreadLink()
         try await checkPanel(directory: directory.appending(path: "panel"))
-        try await checkTable()
+        try await checkTable(directory: directory.appending(path: "table"))
     }
 
     // MARK: Addresses
@@ -354,7 +353,7 @@ enum LinkChecks {
         }, openAddress: { opened.append($0); return opens })
         let stage = Stage(PanelView(model: model).environment(\.accessibilityEnabled, true))
         defer { stage.close() }
-        model.paste([NSItemProvider(item: try page([sentence, bare, coded], code: "https://example.com/map") as NSData, typeIdentifier: UTType.png.identifier)])
+        try await collectAndOpen(page([sentence, bare, coded], code: "https://example.com/map"), in: model, on: board)
         try await waitUntil("links") { model.links.count == 3 }
         try await waitUntil("document reader") { gate.arrivals == 1 }
         try check(model.result?.document == nil, "Buttons come from Live Text without waiting for the document reader")
@@ -505,7 +504,7 @@ enum LinkChecks {
 
         // Going back to a recent image needs neither reader again.
         guard let first = model.activeHistoryID else { throw CheckFailure("The image was not saved.") }
-        model.paste([NSItemProvider(item: try Self.page(["Nothing to open here"]) as NSData, typeIdentifier: UTType.png.identifier)])
+        try await collectAndOpen(Self.page(["Nothing to open here"]), in: model, on: board)
         try await waitUntil("second image", timeout: .seconds(120)) { model.activeHistoryID != first && model.result?.document != nil }
         func shownActions() -> Int? {
             guard stage.hasCanvas, let image = model.result?.image else { return nil }
@@ -527,12 +526,12 @@ enum LinkChecks {
         await model.finishHistory()
     }
 
-    private static func checkTable() async throws {
+    private static func checkTable(directory: URL) async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        let model = PanelModel(pasteboard: board, openAddress: { _ in false })
+        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), openAddress: { _ in false })
         model.opened()
-        model.paste([NSItemProvider(item: try table() as NSData, typeIdentifier: UTType.png.identifier)])
+        try await collectAndOpen(table(), in: model, on: board)
         try await waitUntil("table", timeout: .seconds(120)) { model.result?.document != nil && model.canCopyAll }
         try check(!model.tables.isEmpty && model.links.map(\.url.absoluteString) == ["https://example.com/garden"], "A link in a table cell has a button")
         model.toggleCellSelection()

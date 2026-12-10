@@ -107,7 +107,6 @@ final class PanelModel {
     // Going back to a recent screenshot does not repeat recognition. The latest is last.
     @ObservationIgnored private var located: [(id: UUID, found: Located)] = []
     private static let locatedLimit = 20
-    @ObservationIgnored private var lastClipboardVersion: Int?
     @ObservationIgnored private var savedImageRanges: [NSRange]?
     @ObservationIgnored private var confirmation: Task<Void, Never>?
 
@@ -248,6 +247,41 @@ final class PanelModel {
         storageConfirmation = StorageConfirmation(plan: plan, numberedEntries: zip(numbers, entries).map(NumberedHistoryEntry.init))
     }
 
+    /// Returns true only if making room would remove the source and its edits.
+    @discardableResult
+    func copyImage(_ id: UUID, allowingSourceRemoval: Bool = false) async -> Bool {
+        guard let history, history.isReady, !isChangingHistory, !finishingUpdate, storageConfirmation == nil else { return false }
+        isChangingHistory = true
+        defer { isChangingHistory = false }
+        clearNotice()
+        let transcript = history.search.original(for: id)
+        let geometry = located.last { $0.id == id }?.found
+        do {
+            switch try await history.copyImage(id, allowingSourceRemoval: allowingSourceRemoval) {
+            case .requiresConfirmation:
+                return true
+            case .missing:
+                notice = "This image is no longer in history."
+            case .copied(let newID, let clipboard):
+                // The copies share OCR results. Each editor still loads its own saved draft.
+                if let transcript { history.search.offerOriginal(transcript, for: newID) }
+                if let geometry { remember(geometry, for: newID) }
+                history.search.query = ""
+                selectHistory(newID)
+                switch clipboard {
+                case .written: break
+                case .superseded:
+                    notice = "Created a history copy. Your newer clipboard item was kept."
+                case .failed:
+                    notice = "Created a history copy, but couldn’t copy the image to the clipboard."
+                }
+            }
+        } catch {
+            notice = "Couldn’t copy this image. \(error.localizedDescription)"
+        }
+        return false
+    }
+
     /// Deletes one image after the user has confirmed it in the sidebar.
     func deleteImage(_ id: UUID) async {
         guard historySettingsReady, !isChangingHistory, !finishingUpdate, storageConfirmation == nil,
@@ -376,10 +410,7 @@ final class PanelModel {
             invalidateWork()
             return
         }
-        start(historyID: id) {
-            let pixels = try await history.image(for: id)
-            return (pixels, id)
-        }
+        loadImage(id, from: history)
     }
 
     func changeMode(_ mode: ResultViewMode) {
@@ -601,38 +632,14 @@ final class PanelModel {
         let appearing = !panelVisible
         panelVisible = true
         prepareFragmentsIfNeeded()
-        if let history {
-            startHistory()
-            history.checkClipboard()
-            if appearing {
-                followsCopiesUntil = keepsEditorOnOpen ? nil : Date()
-                keepsEditorOnOpen = false
-            }
-            showHistory()
-            return
-        }
-        guard pasteboard.accessBehavior == .alwaysAllow else { return }
-        let version = pasteboard.changeCount
-        guard lastClipboardVersion != version else { return }
-        start(automaticVersion: version) { [pasteboard] in
-            let input = try ImageImport.input(from: pasteboard)
-            return (try await ImageImport.decode(input), nil)
-        }
-    }
-
-    func paste(_ providers: [NSItemProvider]) {
-        guard !finishingUpdate else { return }
-        followsCopiesUntil = nil
+        guard let history else { return }
         startHistory()
-        let date = Date()
-        let submittedAt = HistoryMoment.now
-        start { [history] in
-            let input = try await ImageImport.input(from: providers)
-            let pixels = try await ImageImport.decode(input)
-            try Task.checkCancellation()
-            let id = await history?.record(pixels, at: date, submittedAt: submittedAt)
-            return (pixels, id)
+        history.checkClipboard()
+        if appearing {
+            followsCopiesUntil = keepsEditorOnOpen ? nil : Date()
+            keepsEditorOnOpen = false
         }
+        showHistory()
     }
 
     func dismissed() {
@@ -683,11 +690,7 @@ final class PanelModel {
         notice = nil
     }
 
-    private func start(
-        automaticVersion: Int? = nil,
-        historyID: UUID? = nil,
-        load: @escaping @MainActor () async throws -> (CGImage, UUID?)
-    ) {
+    private func loadImage(_ id: UUID, from history: ImageHistory) {
         invalidateWork()
         clearNotice()
         guard ImageAnalyzer.isSupported else {
@@ -696,7 +699,7 @@ final class PanelModel {
             return
         }
         phase = .reading
-        loadingHistoryID = historyID
+        loadingHistoryID = id
         historySearch?.prioritizeEditor(true)
         work = Task(name: "Import and recognize image") { [weak self] in
             guard !Task.isCancelled, let self else { return }
@@ -707,18 +710,16 @@ final class PanelModel {
                     work = nil
                     loadingHistoryID = nil
                     historySearch?.prioritizeEditor(false)
-                    if let automaticVersion { lastClipboardVersion = automaticVersion }
                     finishUpdateRestoration()
                 }
             }
             do {
-                let (pixels, id) = try await load()
+                let pixels = try await history.image(for: id)
                 try Task.checkCancellation()
-                loadingHistoryID = id
                 let image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
                 let analysis: Recognition
                 // Background indexing has usually read a copied screenshot before the panel opens.
-                if let id, let known = historySearch?.original(for: id) {
+                if let known = historySearch?.original(for: id) {
                     analysis = Recognition(transcript: known)
                 } else {
                     phase = .recognizing(image)
@@ -726,12 +727,12 @@ final class PanelModel {
                     analysis = try await Self.recognize(pixels)
                     try Task.checkCancellation()
                 }
-                if let id { historySearch?.offerOriginal(analysis.transcript, for: id) }
+                historySearch?.offerOriginal(analysis.transcript, for: id)
                 geometryTask?.cancel()
                 geometryTask = nil
                 documentTask?.cancel()
                 documentTask = nil
-                let draft = id.flatMap { history?.draft(for: $0) } ?? SavedSelection()
+                let draft = history.draft(for: id)
                 clearedSelection = nil
                 previewBeforeJoining = nil
                 mode = draft.mode
@@ -740,7 +741,7 @@ final class PanelModel {
                 restoreNativeText(draft, transcript: analysis.transcript)
                 activeHistoryID = id
                 missingDraftID = nil
-                if let id { history?.activate(id) }
+                history.activate(id)
                 let earlier = located.last { $0.id == id }?.found
                 let geometry: Result.Geometry = if analysis.transcript.isEmpty { .ready(nil) }
                     else if let earlier { .ready(earlier.map) } else { .pending }
@@ -753,14 +754,8 @@ final class PanelModel {
                 // A cancelled import has already released its reading, and a newer one may now own it.
                 guard !Task.isCancelled else { return }
                 cancelReading()
-                if automaticVersion != nil, let failure = error as? ImageImport.Failure {
-                    switch failure {
-                    case .sensitive, .noImage: return
-                    default: break
-                    }
-                }
                 notice = (error as? LocalizedError)?.errorDescription
-                    ?? "Couldn’t read the text. Try copying and pasting the screenshot again."
+                    ?? "Couldn’t read the text in this image."
             }
         }
     }
@@ -789,7 +784,7 @@ final class PanelModel {
             self.geometryTask = nil
             if let links = found?.links {
                 self.result?.links = links
-                self.remember(Located(map: self.result?.fragmentMap, links: links))
+                self.remember(Located(map: self.result?.fragmentMap, links: links), for: self.activeHistoryID)
             }
             if self.restoreImageRangesIfPossible() { self.saveDraft() }
             self.prepareDocumentIfNeeded()
@@ -810,7 +805,9 @@ final class PanelModel {
             self.documentTask = nil
             // Locating characters can fail. Remember tables only alongside a real result, so the next opening tries again.
             let isLocated = result.analysis.transcript.isEmpty || self.located.contains { $0.id == self.activeHistoryID }
-            if let document, isLocated { self.remember(Located(map: self.result?.fragmentMap, links: links, document: document)) }
+            if let document, isLocated {
+                self.remember(Located(map: self.result?.fragmentMap, links: links, document: document), for: self.activeHistoryID)
+            }
         }
     }
 
@@ -830,8 +827,8 @@ final class PanelModel {
         } onCancel: { started?.cancel() }
     }
 
-    private func remember(_ found: Located) {
-        guard let id = activeHistoryID else { return }
+    private func remember(_ found: Located, for id: UUID?) {
+        guard let id else { return }
         // Forget this ID's earlier result and any image that has left history.
         located.removeAll { old in old.id == id || history?.entries.contains { $0.id == old.id } != true }
         located.append((id, found))
@@ -897,7 +894,6 @@ final class PanelModel {
             notice = "Couldn’t write to the clipboard. Try copying again."
             return false
         }
-        lastClipboardVersion = pasteboard.changeCount
         notice = message
         confirmation = Task(name: "Clear copy confirmation") { [weak self] in
             try? await Task.sleep(for: .seconds(2))

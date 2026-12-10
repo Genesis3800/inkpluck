@@ -283,6 +283,12 @@ final class HistoryStore: Sendable {
         var evicted: Set<UUID> = []
     }
 
+    enum CopyImageOutcome: Sendable {
+        case copied(insertion: Insertion, png: Data)
+        case requiresConfirmation
+        case missing
+    }
+
     @concurrent
     func insert(_ pixels: CGImage, at date: Date = Date(), promoteExisting: Bool = true,
                 automaticClipboard: HistoryClipboardVersion? = nil, submittedAt: HistoryMoment = .now) async throws -> HistoryEntry? {
@@ -330,25 +336,91 @@ final class HistoryStore: Sendable {
             index.sortByRecency()
             let evicted = Set(index.entries.dropFirst(index.settings.limit).map(\.id))
             if evicted.contains(record.id) { return nil }
-            let destination = entryDirectory(record.id)
-            try files.moveItem(at: staged, to: destination)
-            do {
-                let settings = index.settings
-                try commit(&index, removing: evicted, settings: settings, clearing: false, addedID: record.id)
-            } catch {
-                // The durable intent may already own the new image after an interrupted final
-                // index write. Only discard it when recovery confirms that it was not committed.
-                if let existing = try? readIndex(), !existing.entries.contains(where: { $0.id == record.id }) {
-                    try? files.removeItem(at: destination)
-                }
-                throw error
-            }
-            if let version = try? fileVersion(of: thumbnailURL(record.id)) {
-                cachedThumbnails.withLock { $0[record.id] = CachedThumbnail(version: version, image: thumbnail) }
-            }
-            let entry = HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: try byteCount(for: record.id))
-            return Insertion(entry: entry, evicted: evicted)
+            return try install(staged, record: record, thumbnail: thumbnail, in: &index, evicting: evicted)
         }
+    }
+
+    /// A deliberate copy has independent edits, even when ordinary clipboard captures deduplicate these pixels.
+    @concurrent
+    func copyImage(_ id: UUID, allowingSourceRemoval: Bool) async throws -> CopyImageOutcome {
+        enum Plan {
+            case ready(Record, evicting: Set<UUID>)
+            case blocked(CopyImageOutcome)
+        }
+        func plan(in index: Index) throws -> Plan {
+            guard let source = index.entries.first(where: { $0.id == id }) else { return .blocked(.missing) }
+            let limit = index.settings.limit
+            guard index.entries.count <= limit else {
+                throw CocoaError(.validationNumberTooLarge, userInfo: [
+                    NSLocalizedDescriptionKey: "Review your image limit in Storage before making a copy."
+                ])
+            }
+            let evicted = Set(index.entries.dropFirst(limit - 1).map(\.id))
+            if evicted.contains(id), !allowingSourceRemoval { return .blocked(.requiresConfirmation) }
+            return .ready(source, evicting: evicted)
+        }
+        if case .blocked(let outcome) = try withIndexLock({ try plan(in: readIndex()) }) { return outcome }
+        let files = FileManager.default
+        let staged = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: directory, create: true)
+        defer { try? files.removeItem(at: staged) }
+        let stagedImage = staged.appending(path: "image.png")
+        let png: Data
+        let thumbnail: CGImage
+        do {
+            // Copy the original compressed bytes. On APFS clonefile shares their storage until a write.
+            let source = entryDirectory(id).appending(path: "image.png")
+            if clonefile(source.path, stagedImage.path, 0) != 0 {
+                try files.copyItem(at: source, to: stagedImage)
+            }
+            png = try Data(contentsOf: stagedImage, options: .mappedIfSafe)
+            // Verify that the source image is readable before evicting an entry. A retained
+            // thumbnail alone cannot establish that the original screenshot is still usable.
+            thumbnail = try Self.thumbnail(of: stagedImage)
+            try Self.writePNG(thumbnail, to: staged.appending(path: "thumbnail.png"))
+        } catch {
+            if try !withIndexLock({ try contains(id) }) { return .missing }
+            throw error
+        }
+        return try withIndexLock {
+            var index = try readIndex()
+            // Another running copy may have changed the source or quota while we prepared the files.
+            switch try plan(in: index) {
+            case .blocked(let outcome): return outcome
+            case .ready(let source, let evicted):
+                // A clock adjustment or equal timestamps must still put the explicit copy at #1.
+                let newest = index.entries[0].date.timeIntervalSinceReferenceDate.nextUp
+                let date = max(Date(), Date(timeIntervalSinceReferenceDate: newest))
+                let record = Record(id: UUID(), date: date, fingerprint: source.fingerprint)
+                index.entries.insert(record, at: 0)
+            index.activeID = record.id
+                let insertion = try install(staged, record: record, thumbnail: thumbnail, in: &index, evicting: evicted)
+                return .copied(insertion: insertion, png: png)
+            }
+        }
+    }
+
+    /// Both capture paths install only prepared files and share the same quota and recovery transaction.
+    private func install(_ staged: URL, record: Record, thumbnail: CGImage, in index: inout Index,
+                         evicting evicted: Set<UUID>) throws -> Insertion {
+        let bytes = try fileSize(staged.appending(path: "image.png")) + fileSize(staged.appending(path: "thumbnail.png"))
+        let destination = entryDirectory(record.id)
+        try FileManager.default.moveItem(at: staged, to: destination)
+        do {
+            let settings = index.settings
+            try commit(&index, removing: evicted, settings: settings, clearing: false, addedID: record.id)
+        } catch {
+            // The durable intent may already own the new image after an interrupted final
+            // index write. Only discard it when recovery confirms that it was not committed.
+            if let existing = try? readIndex(), !existing.entries.contains(where: { $0.id == record.id }) {
+                try? FileManager.default.removeItem(at: destination)
+            }
+            throw error
+        }
+        if let version = try? fileVersion(of: thumbnailURL(record.id)) {
+            cachedThumbnails.withLock { $0[record.id] = CachedThumbnail(version: version, image: thumbnail) }
+        }
+        let entry = HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: bytes)
+        return Insertion(entry: entry, evicted: evicted)
     }
 
     @concurrent
@@ -422,6 +494,14 @@ final class HistoryStore: Sendable {
 
     func indexedImageIDs() throws -> Set<UUID> {
         try withIndexLock { Set(try readIndex().entries.map(\.id)) }
+    }
+
+    func matchesSidebar(_ entries: [HistoryEntry], limit: Int, isPaused: Bool) throws -> Bool {
+        try withIndexLock {
+            let index = try readIndex()
+            return index.settings.limit == limit && index.settings.isPaused == isPaused
+                && index.entries.elementsEqual(entries) { $0.id == $1.id && $0.date == $1.date }
+        }
     }
 
     // Index writes atomically replace its inode. Repeated keystrokes only stat the index

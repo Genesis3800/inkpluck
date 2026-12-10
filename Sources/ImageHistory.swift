@@ -47,15 +47,11 @@ final class ImageHistory {
     @ObservationIgnored private var deferredDrafts: [UUID: SavedSelection] = [:]
 
     private struct Capture: Sendable {
-        enum Source: Sendable {
-            case clipboard(ImageImport.Input, HistoryClipboardVersion)
-            case decoded(CGImage)
-        }
-        let source: Source
+        let input: ImageImport.Input
+        let version: HistoryClipboardVersion
         let date: Date
         let promoteExisting: Bool
         let submittedAt: HistoryMoment
-        var completion: CheckedContinuation<UUID?, Never>?
     }
 
     /// Copied files can be copied again, so quitting doesn't wait for the ones still in the queue.
@@ -66,8 +62,19 @@ final class ImageHistory {
     }
     @ObservationIgnored private let quitting = Quitting()
 
+    enum ClipboardWrite: Sendable {
+        case written, superseded, failed
+    }
+
+    enum CopyImageResult: Sendable {
+        case copied(UUID, clipboard: ClipboardWrite)
+        case requiresConfirmation, missing
+    }
+
     private enum Command: Sendable {
         case capture(Capture)
+        case copyImage(UUID, allowingSourceRemoval: Bool, entries: [HistoryEntry], limit: Int, isPaused: Bool, clipboardVersion: Int,
+                       CheckedContinuation<CopyImageResult, any Error>)
         case drain(CheckedContinuation<Void, Never>)
         case change(HistoryChangePlan, HistoryClipboardVersion, clipboardWasDelivered: Bool, HistoryMoment, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case pause(Bool, HistoryClipboardVersion, UUID, CheckedContinuation<Void, any Error>)
@@ -76,6 +83,7 @@ final class ImageHistory {
 
     private enum Update: Sendable {
         case inserted(HistoryStore.Insertion)
+        case copyFinished(CopyImageResult, CheckedContinuation<CopyImageResult, any Error>)
         case initial(HistoryStore.Snapshot)
         case changed(HistoryChangePlan, HistoryStore.Snapshot, HistoryChangeOutcome, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case changeFailed(HistoryChangePlan, HistoryStore.Snapshot?, any Error, CheckedContinuation<HistoryChangeOutcome, any Error>)
@@ -98,7 +106,7 @@ final class ImageHistory {
         let (updates, output) = AsyncStream<Update>.makeStream()
         commands = input
         // The writer can drain during AppKit's termination modal loop, independently of the UI.
-        writer = Task(name: "Save image history in order") { @concurrent [store, quitting] in
+        writer = Task(name: "Save image history in order") { @concurrent [store, quitting, boardName = pasteboard.name] in
             do { output.yield(.initial(try await store.snapshot())) }
             catch { output.yield(.unavailable(error)) }
             for await command in stream {
@@ -106,22 +114,11 @@ final class ImageHistory {
                 case .drain(let completion):
                     completion.resume()
                 case .capture(let capture):
-                    if case .clipboard(.file, _) = capture.source, quitting.isRequested { continue }
-                    var id: UUID?
+                    if case .file = capture.input, quitting.isRequested { continue }
                     do {
-                        let pixels: CGImage
-                        let version: HistoryClipboardVersion?
-                        switch capture.source {
-                        case .clipboard(let data, let stamp):
-                            pixels = try await ImageImport.decode(data)
-                            version = stamp
-                        case .decoded(let image):
-                            pixels = image
-                            version = nil
-                        }
+                        let pixels = try await ImageImport.decode(capture.input)
                         if let insertion = try await store.capture(pixels, at: capture.date, promoteExisting: capture.promoteExisting,
-                                                              automaticClipboard: version, submittedAt: capture.submittedAt) {
-                            id = insertion.entry.id
+                                                                   automaticClipboard: capture.version, submittedAt: capture.submittedAt) {
                             output.yield(.inserted(insertion))
                         }
                     } catch is ImageImport.Failure {
@@ -129,7 +126,29 @@ final class ImageHistory {
                     } catch {
                         output.yield(.failure("Couldn’t save the image in history. \(error.localizedDescription)"))
                     }
-                    capture.completion?.resume(returning: id)
+                case .copyImage(let id, let allowRemoval, var expected, let limit, let paused, let version, let completion):
+                    do {
+                        let result = try await store.copyImage(id, allowingSourceRemoval: allowRemoval)
+                        let response: CopyImageResult
+                        switch result {
+                        case .copied(let insertion, let png):
+                            expected.removeAll { insertion.evicted.contains($0.id) }
+                            expected.insert(insertion.entry, at: 0)
+                            let clipboard = await Self.writeImage(png, to: boardName, ifVersion: version)
+                            response = .copied(insertion.entry.id, clipboard: clipboard)
+                        case .requiresConfirmation: response = .requiresConfirmation
+                        case .missing: response = .missing
+                        }
+                        // Another running copy may have reordered the list, removed the clicked
+                        // row, or changed the quota. Only scan thumbnails when the sidebar is stale.
+                        if (try? store.matchesSidebar(expected, limit: limit, isPaused: paused)) != true,
+                           let current = try? await store.snapshot() {
+                            output.yield(.initial(current))
+                        } else if case .copied(let insertion, _) = result {
+                            output.yield(.inserted(insertion))
+                        }
+                        output.yield(.copyFinished(response, completion))
+                    } catch { completion.resume(throwing: error) }
                 case .change(let plan, let clipboard, let delivered, let date, let completion):
                     do {
                         let outcome = try store.apply(plan, clipboard: clipboard, clipboardWasDelivered: delivered, requestedAt: date)
@@ -165,6 +184,8 @@ final class ImageHistory {
                     search.updateEntries(entries.map(\.id))
                     entriesChanged()
                     await search.refreshStorageUsage()
+                case .copyFinished(let outcome, let completion):
+                    completion.resume(returning: outcome)
                 case .changed(let plan, let index, let outcome, let completion):
                     publish(index, after: plan, outcome: outcome)
                     search.reloadIndex()
@@ -213,7 +234,7 @@ final class ImageHistory {
             lastVersion = version
             lastDate = date
             let stamp = HistoryClipboardVersion(pasteboard, version: version)
-            input.yield(.capture(Capture(source: .clipboard(data, stamp), date: date, promoteExisting: version != launchVersion,
+            input.yield(.capture(Capture(input: data, version: stamp, date: date, promoteExisting: version != launchVersion,
                                          submittedAt: .now)))
         }, onCopy: { [weak self] skipped in
             self?.skippedFromLastCopy = skipped
@@ -402,12 +423,41 @@ final class ImageHistory {
         await displayUpdates?.value
     }
 
-    func record(_ pixels: CGImage, at date: Date, submittedAt: HistoryMoment = .now) async -> UUID? {
-        guard let commands else { return nil }
-        return await withCheckedContinuation { completion in
-            let capture = Capture(source: .decoded(pixels), date: date, promoteExisting: true,
-                                  submittedAt: submittedAt, completion: completion)
-            if case .terminated = commands.yield(.capture(capture)) { completion.resume(returning: nil) }
+    // Quit drains the writer in a nested AppKit run loop. Deliver the PNG before the writer
+    // finishes, including when a menu action has blocked the main dispatch queue in terminate().
+    private nonisolated static func writeImage(_ png: Data, to name: NSPasteboard.Name, ifVersion version: Int) async -> ClipboardWrite {
+        await withCheckedContinuation { completion in
+            let loop = CFRunLoopGetMain()
+            let modes = [RunLoop.Mode.common.rawValue, RunLoop.Mode.modalPanel.rawValue] as CFArray
+            CFRunLoopPerformBlock(loop, modes) {
+                MainActor.assumeIsolated {
+                    let item = NSPasteboardItem()
+                    guard item.setData(png, forType: .png), item.setString("1", forType: ImageImport.historyCopyType) else {
+                        completion.resume(returning: .failed)
+                        return
+                    }
+                    let board = NSPasteboard(name: name)
+                    guard board.changeCount == version else {
+                        completion.resume(returning: .superseded)
+                        return
+                    }
+                    board.clearContents()
+                    completion.resume(returning: board.writeObjects([item]) ? .written : .failed)
+                }
+            }
+            CFRunLoopWakeUp(loop)
+        }
+    }
+
+    func copyImage(_ id: UUID, allowingSourceRemoval: Bool) async throws -> CopyImageResult {
+        monitor?.checkNow()
+        return try await withCheckedThrowingContinuation { completion in
+            let command = Command.copyImage(id, allowingSourceRemoval: allowingSourceRemoval, entries: entries,
+                                            limit: limit, isPaused: isPaused, clipboardVersion: pasteboard.changeCount, completion)
+            guard let commands, case .enqueued = commands.yield(command) else {
+                completion.resume(throwing: CancellationError())
+                return
+            }
         }
     }
 

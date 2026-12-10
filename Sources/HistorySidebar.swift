@@ -1,11 +1,15 @@
 import Accessibility
 import SwiftUI
 
+enum HistorySidebarAction: Equatable {
+    case copying(UUID), confirmCopy(UUID), confirmDelete(UUID)
+}
+
 struct HistorySidebar: View {
     let model: PanelModel
     let horizontal: Bool
     let searching: FocusState<Bool>.Binding
-    @Binding var deleting: UUID?
+    @Binding var action: HistorySidebarAction?
     var manageHistory: () -> Void = {}
 
     var body: some View {
@@ -51,13 +55,7 @@ struct HistorySidebar: View {
                 .frame(height: horizontal ? 59 : nil)
             }
             if !horizontal { Spacer(minLength: 0) }
-            if let id = deleting, let position = model.historyEntries.firstIndex(where: { $0.id == id }) {
-                // An alert can take focus from a menu bar panel and close it, so ask in place.
-                DeleteConfirmation(number: position + 1, horizontal: horizontal, cancel: { deleting = nil }) {
-                    deleting = nil
-                    Task { await model.deleteImage(id) }
-                }
-            }
+            confirmation
             if model.automaticCollection && !model.backgroundAccessAllowed {
                 Button("Open Clipboard Settings", action: model.requestHistoryAccess)
                     .buttonStyle(.link)
@@ -88,10 +86,44 @@ struct HistorySidebar: View {
         }
     }
 
+    // Ask in place: a separate alert can take focus and close a menu-bar panel.
+    @ViewBuilder private var confirmation: some View {
+        switch action {
+        case .confirmDelete(let id):
+            if let index = model.historyEntries.firstIndex(where: { $0.id == id }) {
+                HistoryConfirmation(message: "Delete #\(index + 1) and its edits?", button: "Delete", actionID: "DeleteImage",
+                                    horizontal: horizontal, cancel: { action = nil }) {
+                    action = nil
+                    Task { await model.deleteImage(id) }
+                }
+            }
+        case .confirmCopy(let id):
+            if let index = model.historyEntries.firstIndex(where: { $0.id == id }) {
+                HistoryConfirmation(message: "History is full. Replace #\(index + 1) and discard its edits?", button: "Copy Image",
+                                    actionID: "CopyImage", horizontal: horizontal, cancel: { action = nil }) {
+                    copy(id, allowingSourceRemoval: true)
+                }
+            }
+        default:
+            EmptyView()
+        }
+    }
+
+    private func copy(_ id: UUID, allowingSourceRemoval: Bool = false) {
+        guard !model.isChangingHistory else { return }
+        action = .copying(id)
+        searching.wrappedValue = false
+        Task {
+            let needsConfirmation = await model.copyImage(id, allowingSourceRemoval: allowingSourceRemoval)
+            guard action == .copying(id) else { return }
+            action = needsConfirmation ? .confirmCopy(id) : nil
+        }
+    }
+
     private func thumbnails(_ entries: [NumberedHistoryEntry]) -> some View {
         ForEach(entries) { item in
             HistoryThumbnail(entry: item.entry, position: item.number, horizontal: horizontal, selected: item.id == model.activeHistoryID,
-                             delete: { deleting = item.id }) {
+                             copy: { copy(item.id) }, delete: { action = .confirmDelete(item.id) }) {
                 searching.wrappedValue = false
                 model.selectHistory(item.id)
             }
@@ -99,24 +131,26 @@ struct HistorySidebar: View {
     }
 }
 
-private struct DeleteConfirmation: View {
-    let number: Int
+private struct HistoryConfirmation: View {
+    let message: LocalizedStringKey
+    let button: LocalizedStringKey
+    let actionID: String
     let horizontal: Bool
     let cancel: () -> Void
-    let delete: () -> Void
+    let confirm: () -> Void
 
     var body: some View {
         let layout = horizontal ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
         layout {
-            Text("Delete #\(number) and its edits?")
+            Text(message)
                 .font(.caption).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 6) {
                 Button("Cancel", action: cancel)
                     .keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("cancelDeleteImage")
-                Button("Delete", role: .destructive, action: delete)
+                    .accessibilityIdentifier("cancel" + actionID)
+                Button(button, role: .destructive, action: confirm)
                     .buttonStyle(.borderedProminent).tint(.red)
-                    .accessibilityIdentifier("confirmDeleteImage")
+                    .accessibilityIdentifier("confirm" + actionID)
             }
             .controlSize(.small)
         }
@@ -193,6 +227,7 @@ private struct HistoryThumbnail: View {
     let position: Int
     let horizontal: Bool
     let selected: Bool
+    let copy: () -> Void
     let delete: () -> Void
     let select: () -> Void
 
@@ -238,7 +273,11 @@ private struct HistoryThumbnail: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .contextMenu { Button("Delete Image…", role: .destructive, action: delete) }
+        .contextMenu {
+            Button("Copy Image", action: copy)
+            Button("Delete Image…", role: .destructive, action: delete)
+        }
+        .accessibilityAction(named: "Copy Image", copy)
         .accessibilityAction(named: "Delete Image…", delete)
         .accessibilityLabel("Image \(position), copied \(entry.date.formatted(date: .abbreviated, time: .standard))")
         .accessibilityIdentifier("historyImage-\(entry.id.uuidString)")

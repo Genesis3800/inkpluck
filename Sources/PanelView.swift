@@ -13,7 +13,7 @@ struct PanelView: View {
     @State private var screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1024, height: 768)
     @FocusState private var searching: Bool
     @State private var previewFocused = false
-    @State private var deletingImage: UUID?
+    @State private var historyAction: HistorySidebarAction?
 
     var body: some View {
         let width = min(model.hasHistory ? 800 : 620, screenSize.width - 16)
@@ -22,13 +22,13 @@ struct PanelView: View {
         let layout = useStrip ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         layout {
             if model.hasHistory {
-                HistorySidebar(model: model, horizontal: useStrip, searching: $searching, deleting: $deletingImage,
+                HistorySidebar(model: model, horizontal: useStrip, searching: $searching, action: $historyAction,
                                manageHistory: { showSettings(.storage) })
                     .frame(width: useStrip ? nil : 166)
                 Divider()
             }
             VStack(spacing: 0) {
-                PanelToolbar(model: model, updates: updates, textInputFocused: searching || previewFocused,
+                PanelToolbar(model: model, updates: updates,
                              openSettings: { showSettings(.general) }, openFullView: {
                                  openFullView()
                                  dismiss()
@@ -54,7 +54,6 @@ struct PanelView: View {
         }
         .frame(width: width, height: height, alignment: .topLeading)
         .background(PanelPalette.window)
-        .onPasteCommand(of: searching || previewFocused ? [] : ImageImport.acceptedTypes, perform: model.paste)
         .background {
             PanelVisibility(changed: setOpen, openSettings: { showSettings(.general) }, copyTableAtCaret: {
                 guard previewFocused, model.canCopyTable else { return false }
@@ -82,7 +81,7 @@ struct PanelView: View {
             model.opened()
         } else {
             searching = false
-            deletingImage = nil
+            historyAction = nil
             model.dismissed()
         }
     }
@@ -92,7 +91,6 @@ private struct PanelToolbar: View {
     let model: PanelModel
     let updates: (any UpdateChecking)?
     @Environment(\.dismiss) private var dismiss
-    let textInputFocused: Bool
     let openSettings: () -> Void
     let openFullView: () -> Void
     let openAbout: () -> Void
@@ -107,10 +105,6 @@ private struct PanelToolbar: View {
                 .accessibilityHidden(true)
             Text("Inkpluck").font(.headline)
             Spacer(minLength: 4)
-            PasteButton(supportedContentTypes: ImageImport.acceptedTypes, payloadAction: model.paste)
-                .labelStyle(.titleAndIcon)
-                .keyboardShortcut(textInputFocused ? nil : KeyboardShortcut("v", modifiers: .command))
-                .help("Paste the current clipboard image (⌘V)")
             Button(action: openFullView) {
                 Label("Open Full View", systemImage: "arrow.up.left.and.arrow.down.right")
             }
@@ -329,11 +323,7 @@ struct PanelContent: View {
                 } else {
                     VStack(spacing: 7) {
                         Image(systemName: "photo.on.rectangle").font(.title).foregroundStyle(PanelPalette.secondaryText)
-                        Text("Paste a screenshot").font(.headline)
-                        Text("Press ⌃⇧⌘4 and drag to copy part of your screen.\nThen choose Paste or press ⌘V here.")
-                            .multilineTextAlignment(.center)
-                            .foregroundStyle(PanelPalette.secondaryText)
-                            .accessibilityLabel("Press Control Shift Command 4 and drag to copy part of your screen. Then choose Paste or press Command V here.")
+                        Text("No image selected").font(.headline)
                     }
                 }
             }

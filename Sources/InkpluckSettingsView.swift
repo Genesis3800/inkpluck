@@ -116,7 +116,7 @@ private struct GeneralSettingsView: View {
                     Text("Automatically collect copied images").fontWeight(.medium)
                     Text(model.historyNeedsRepair ? "Repair history in Storage before turning on collection." :
                             model.automaticCollection ? "Add new clipboard images to history while Inkpluck is running." :
-                            "Collection is paused. You can still paste images into Inkpluck.")
+                            "Collection is paused.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

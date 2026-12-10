@@ -98,6 +98,5 @@ struct FullImageView: View {
         }
         .background(PanelPalette.window)
         .ignoresSafeArea(.container, edges: .top)
-        .onPasteCommand(of: previewFocused ? [] : ImageImport.acceptedTypes, perform: model.paste)
     }
 }

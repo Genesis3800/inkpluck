@@ -1,5 +1,4 @@
 import AppKit
-import UniformTypeIdentifiers
 
 @MainActor
 enum TableChecks {
@@ -55,7 +54,7 @@ enum TableChecks {
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.opened()
         try await waitUntil("fresh private table history") { model.historySettingsReady }
-        model.paste([NSItemProvider(item: try fixturePNG() as NSData, typeIdentifier: UTType.png.identifier)])
+        try await collectAndOpen(fixturePNG(), in: model, on: board)
         try await waitUntil("document analysis of table fixture", timeout: .seconds(120)) { model.result?.document != nil }
         guard let table = model.tables.first, let id = model.activeHistoryID else {
             throw CheckFailure("Vision did not detect the source table in the screenshot")

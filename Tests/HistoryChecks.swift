@@ -284,11 +284,12 @@ extension HistoryChecks {
                    "Paused collection ignores copied images even with the panel open")
         model.clearAllFragments()
         try expect(model.canUndoClearFragments, "The current image can undo a clear even after history eviction")
-        model.paste([NSItemProvider(item: original as NSData, typeIdentifier: UTType.png.identifier)])
-        try await wait("manual paste while paused") { model.canCopyAll && model.activeHistoryID == model.historyEntries.first?.id && model.activeHistoryID != keep.first }
+        model.selectHistory(keep[0])
+        try await wait("open history while paused") { model.canCopyAll && model.activeHistoryID == keep[0] }
         model.undoClearFragments()
         try expect(!model.canUndoClearFragments && model.fragments.isEmpty, "Opening another history entry expires the previous image’s Undo")
-        try expect(!model.automaticCollection && model.historyEntries.count == 2, "Manual Paste Image still works while collection is paused")
+        try expect(!model.automaticCollection && model.historyEntries.map(\.id) == keep,
+                   "Opening a saved image while collection is paused preserves its history position")
         let pausedIDs = model.historyEntries.map(\.id)
         await model.finishHistory()
 

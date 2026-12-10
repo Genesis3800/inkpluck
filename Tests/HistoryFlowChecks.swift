@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 import Synchronization
-import UniformTypeIdentifiers
 
 /// The everyday loop: copy screenshots, open them, go back to one, and clean up.
 @MainActor
@@ -49,13 +48,13 @@ enum HistoryFlowChecks {
         }
         try check(word.text == "AMBER", "Reused character positions still belong to the screenshot on display")
 
-        // Neither image is in history yet, so both start reading characters alongside their text.
-        for text in ["COPPER MEADOW", "SILVER LAGOON"] {
-            model.paste([NSItemProvider(item: try screenshot(text) as NSData, typeIdentifier: UTType.png.identifier)])
-            if text.hasPrefix("COPPER") {
-                try await waitUntil("first pasted image to start reading") { if case .recognizing = model.phase { true } else { false } }
-            }
-        }
+        // Hold background indexing so the first selection has to run OCR while the user switches images.
+        model.historySearch?.prioritizeEditor(true)
+        let copper = try await copy("COPPER MEADOW", to: board, in: model)
+        let silver = try await copy("SILVER LAGOON", to: board, in: model)
+        model.selectHistory(copper)
+        try await waitUntil("first selected image to start reading") { if case .recognizing = model.phase { true } else { false } }
+        model.selectHistory(silver)
         try await waitUntil("replacement image") { model.result?.analysis.transcript.contains("SILVER") == true && model.result?.fragmentMap != nil }
         let map = model.result?.fragmentMap
         let first = map?.firstTextBounds.flatMap { map?.word(at: CGPoint(x: $0.minX + 12, y: $0.midY)) }
