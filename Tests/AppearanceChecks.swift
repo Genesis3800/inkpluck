@@ -40,7 +40,10 @@ enum AppearanceChecks {
         var opened: URL?
         let view = AboutView(version: "1.0.0")
             .environment(\.accessibilityEnabled, true)
-            .environment(\.openURL, OpenURLAction { url in opened = url; return .handled })
+            .environment(\.openURL, OpenURLAction { url in
+                opened = url
+                return .handled
+            })
         let host = NSHostingView(rootView: view)
         let panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: host.fittingSize),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -71,13 +74,11 @@ enum AppearanceChecks {
         try check(text.filter { $0.hasPrefix("Version") } == ["Version 1.0.0"],
                   "About shows only the marketing version")
         let destinations = [("Website", "https://inkpluck.app"), ("GitHub", "https://github.com/Genesis3800/inkpluck"),
-                            ("Support", "mailto:support@inkpluck.app"), ("X", "https://x.com/PriyankGupta03")]
+                            ("Support", "mailto:support@inkpluck.app"), ("Priyank Gupta on X", "https://x.com/PriyankGupta03")]
         let visibleBounds = panel.convertToScreen(host.convert(host.bounds, to: nil))
         for (label, destination) in destinations {
             let action = contents.first { element in
-                let title = element.accessibilityLabel?() ?? ""
-                return [.link, .button].contains(element.accessibilityRole?()) &&
-                    (label == "X" ? title.split(separator: " ").contains("X") : title == label)
+                [.link, .button].contains(element.accessibilityRole?()) && element.accessibilityLabel?() == label
             }
             opened = nil
             guard let action, let frame = action.accessibilityFrame?(), !frame.isEmpty, visibleBounds.contains(frame),
