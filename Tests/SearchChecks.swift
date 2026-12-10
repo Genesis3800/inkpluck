@@ -81,6 +81,8 @@ enum SearchChecks {
         search.query = "superseded lookup"
         try await filter("PrOjEcT   NOVA", equals: [first])
         try check(model.activeHistoryID == ids[0], "A phrase matches the original OCR across a line break")
+        try await filter("approval", equals: [second])
+        try check(model.filteredHistoryEntries.first?.number == 2, "A lone search result keeps its full-history number for Clear Custom")
         try await filter("QuillEdit", equals: [])
         try check(model.selectionText == "WAYQuillEdit", "Edited fragment text is excluded from search")
         try await filter("ova", equals: [first, second])

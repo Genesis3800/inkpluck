@@ -55,13 +55,6 @@ struct InkpluckSettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             loginItem.refresh()
         }
-        .sheet(isPresented: Binding(get: { model.storageConfirmation != nil }, set: { _ in })) {
-            if let proposal = model.storageConfirmation {
-                StorageChangeSheet(model: model, count: proposal.removedCount, change: proposal.plan.change)
-                    .id(proposal.id)
-                    .interactiveDismissDisabled()
-            }
-        }
     }
 
     private func paneButton(_ pane: SettingsPane, title: LocalizedStringKey, icon: String) -> some View {
@@ -158,6 +151,7 @@ private struct StorageSettingsView: View {
     @State private var showingCustom = false
     @State private var customText = ""
     @State private var validationError = false
+    @State private var frozenEntries: [HistoryEntry]?
     @FocusState private var editingCustom: Bool
 
     private let presets = [10, 20, 50, 100]
@@ -175,6 +169,13 @@ private struct StorageSettingsView: View {
                 if let bytes = model.storageBytes {
                     Text("\(bytes.formatted(.byteCount(style: .file, spellsOutZero: false))) on this Mac")
                         .font(.callout).foregroundStyle(.secondary)
+                }
+                if let frozenEntries, !frozenEntries.elementsEqual(model.historyEntries, by: { $0.id == $1.id }) {
+                    Text("Numbers still use the original order (1–\(frozenEntries.count)).")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if model.historyEntries.count > 1 {
+                    Text("#1 is newest · #\(model.historyEntries.count) is oldest")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             Spacer()
@@ -247,7 +248,7 @@ private struct StorageSettingsView: View {
             showingCustom = false
             validationError = false
         }
-        HistoryCleanupView(model: model)
+        HistoryCleanupView(model: model, frozenEntries: $frozenEntries)
     }
 
     private func choice(_ title: Text, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -280,72 +281,225 @@ private struct StorageSettingsView: View {
 
 private struct HistoryCleanupView: View {
     let model: PanelModel
-    @State private var enteredCount: String?
+    @Binding var frozenEntries: [HistoryEntry]?
+    @State private var mode: CustomClearMode = .single
+    @State private var start = ""
+    @State private var end = ""
+    @State private var narrow = false
+    @FocusState private var editingStart: Bool
+
+    private var available: Int { frozenEntries?.count ?? model.historyEntries.count }
 
     var body: some View {
-        let total = model.historyEntries.count
-        let defaultCount = min(5, total)
-        let text = enteredCount ?? String(defaultCount)
-        let count = validCount(text, available: total)
-        let title = Text("Clear oldest images").fontWeight(.medium)
-        let controls = HStack(spacing: 5) {
-            TextField("Count", text: Binding(get: { text }, set: { enteredCount = $0 }))
-                .frame(width: 44)
-                .accessibilityLabel("Number of oldest images to clear")
-                .accessibilityIdentifier("oldestImageCount")
-                .help(total > 0 ? "Enter a whole number from 1 to \(total)." : "History is empty.")
-            Stepper("Number of oldest images to clear", value: Binding(
-                get: { count ?? max(1, defaultCount) }, set: { enteredCount = String($0) }
-            ), in: 1...max(1, total))
-            .labelsHidden()
-            Button(count.map { "Clear \($0.formatted()) Oldest…" } ?? "Clear Oldest…") {
-                if let count { Task { await model.requestClearOldest(count) } }
+        let input = validatedInput
+        let layout = narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                            : AnyLayout(HStackLayout(spacing: 8))
+        VStack(alignment: .leading, spacing: 8) {
+            layout {
+                HStack(spacing: 8) {
+                    Text("Clear Custom").fontWeight(.medium).fixedSize()
+                    CustomClearPicker(mode: $mode, rangeAvailable: available > 1) { editingStart = true }
+                }
+                HStack(spacing: 6) {
+                    if mode == .single {
+                        TextField("Enter number", text: captureOnEdit($start))
+                            .focused($editingStart)
+                            .accessibilityLabel("Image number")
+                            .accessibilityIdentifier("clearCustomNumber")
+                    } else {
+                        TextField("Start", text: captureOnEdit($start))
+                            .focused($editingStart)
+                            .accessibilityLabel("Start")
+                            .accessibilityIdentifier("clearCustomStart")
+                        Text("to").foregroundStyle(.secondary)
+                        TextField("End", text: captureOnEdit($end))
+                            .accessibilityLabel("End")
+                            .accessibilityIdentifier("clearCustomEnd")
+                    }
+                    Button("Clear…", action: review)
+                        .fixedSize()
+                        .accessibilityLabel("Clear custom images")
+                        .accessibilityIdentifier("clearCustomImages")
+                        .disabled(input.numbers == nil)
+                }
+                .onSubmit(review)
             }
-            .accessibilityIdentifier("clearOldestImages")
-            .disabled(count == nil)
-        }
-        .fixedSize()
-        VStack(alignment: .leading, spacing: 6) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 4) {
-                    title.fixedSize()
-                    Spacer(minLength: 4)
-                    controls
-                }
-                VStack(alignment: .leading, spacing: 5) {
-                    title
-                    controls
-                }
+            .onGeometryChange(for: Bool.self) { $0.size.width < 380 } action: { narrow = $0 }
+            if let error = input.error {
+                Text(error).font(.caption).foregroundStyle(.red)
             }
             Divider()
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Clear entire history").fontWeight(.medium)
-                    Text("Removes all saved images and their edits.").font(.caption).foregroundStyle(.secondary)
-                }
+                Text("Clear entire history").fontWeight(.medium)
                 Spacer(minLength: 4)
                 Button("Clear History…", role: .destructive) {
                     Task { await model.requestClearHistory() }
                 }
                 .foregroundStyle(.red)
                 .fixedSize()
+                .accessibilityIdentifier("clearEntireHistory")
             }
         }
         .modifier(SettingsGroup())
-        .disabled(!model.historySettingsReady || model.isChangingHistory || total == 0)
-        .onChange(of: total) { previous, current in
-            if current == 0 {
-                enteredCount = nil
-            } else if let enteredCount, let value = Int(enteredCount), value <= previous && value > current {
-                self.enteredCount = String(current)
+        .disabled(!model.historySettingsReady || model.isChangingHistory || model.historyEntries.isEmpty)
+        .onChange(of: mode) { resetInput() }
+        .onChange(of: model.historyEntries.count) {
+            if model.historyEntries.isEmpty { resetInput() }
+            if available < 2 { mode = .single }
+        }
+        .sheet(isPresented: Binding(get: { model.storageConfirmation != nil }, set: { _ in })) {
+            if let proposal = model.storageConfirmation {
+                StorageChangeSheet(model: model, proposal: proposal) {
+                    resetInput()
+                    Task { await model.confirmStorageChange() }
+                }
+                .id(proposal.id)
+                .interactiveDismissDisabled()
             }
         }
     }
 
-    private func validCount(_ text: String, available: Int) -> Int? {
-        guard text.utf8.allSatisfy({ (48...57).contains($0) }),
-              let count = Int(text), count > 0, count <= available else { return nil }
-        return count
+    // Capture at the actual edit, before a clipboard capture can reorder the next render.
+    private func captureOnEdit(_ field: Binding<String>) -> Binding<String> {
+        Binding(get: { field.wrappedValue }, set: { text in
+            if frozenEntries == nil && !text.isEmpty { frozenEntries = model.historyEntries }
+            field.wrappedValue = text
+            if start.isEmpty && end.isEmpty {
+                frozenEntries = nil
+                if available < 2 { mode = .single }
+            }
+        })
+    }
+
+    private var validatedInput: (numbers: ClosedRange<Int>?, error: String?) {
+        func number(_ text: String) -> Int? {
+            guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return Int(text)
+        }
+        let first = number(start), last = number(end)
+        let maxStart = mode == .range ? available - 1 : available
+        if !start.isEmpty, first.map({ $0 > 0 && $0 <= maxStart }) != true {
+            return (nil, "Enter a whole number from 1 to \(maxStart).")
+        }
+        if mode == .single { return (first.map { $0...$0 }, nil) }
+        if !end.isEmpty, last.map({ $0 > 1 && $0 <= available }) != true {
+            return (nil, "Enter an end number from 2 to \(available).")
+        }
+        guard let first, let last else { return (nil, nil) }
+        guard first < last else { return (nil, "End must be greater than Start.") }
+        return (first...last, nil)
+    }
+
+    private func review() {
+        guard let numbers = validatedInput.numbers, let frozenEntries else { return }
+        model.requestClearCustom(numbers, in: frozenEntries)
+        if model.settingsError != nil { resetInput() }
+    }
+
+    private func resetInput() {
+        start = ""
+        end = ""
+        frozenEntries = nil
+        if available < 2 { mode = .single }
+    }
+}
+
+private enum CustomClearMode: CaseIterable {
+    case single, range
+
+    var title: LocalizedStringKey { self == .single ? "Single Image" : "Range" }
+}
+
+private struct CustomClearPicker: View {
+    @Binding var mode: CustomClearMode
+    let rangeAvailable: Bool
+    let focusInput: () -> Void
+    @State private var isOpen = false
+    @State private var keyboardNavigation = false
+    @State private var hovered: CustomClearMode?
+    @State private var choseMode = false
+    @FocusState private var focused: CustomClearMode?
+
+    var body: some View {
+        Button {
+            let event = NSApp.currentEvent?.type
+            keyboardNavigation = event == .keyDown || event == .keyUp
+            hovered = nil
+            choseMode = false
+            isOpen.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Text(mode.title)
+                    .fixedSize()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8).frame(width: 117, height: 25)
+            .background(Color(nsColor: .controlColor), in: RoundedRectangle(cornerRadius: 6))
+            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.separator) }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Clear Custom mode")
+        .accessibilityValue(Text(mode.title))
+        .accessibilityIdentifier("clearCustomMode")
+        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+            VStack(spacing: 2) {
+                ForEach(CustomClearMode.allCases, id: \.self) { choice in
+                    Button { choose(choice) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark").font(.caption.bold()).foregroundStyle(.tint)
+                                .opacity(mode == choice ? 1 : 0).accessibilityHidden(true)
+                            Text(choice.title)
+                                .fixedSize()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 7).frame(height: 25)
+                        .background(.primary.opacity(mode == choice || hovered == choice ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 5))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focused($focused, equals: choice)
+                    .focusEffectDisabled()
+                    .overlay {
+                        if keyboardNavigation && focused == choice {
+                            RoundedRectangle(cornerRadius: 5).strokeBorder(.tint).allowsHitTesting(false)
+                        }
+                    }
+                    .onHover { inside in
+                        if inside { hovered = choice }
+                        else if hovered == choice { hovered = nil }
+                    }
+                    .accessibilityAddTraits(mode == choice ? .isSelected : [])
+                    .accessibilityIdentifier(choice == .single ? "clearCustomSingleMode" : "clearCustomRangeMode")
+                    .disabled(choice == .range && !rangeAvailable)
+                }
+            }
+            .padding(5).frame(width: 137)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .presentationBackground(Color(nsColor: .windowBackgroundColor))
+            .onAppear { focused = mode }
+            .onDisappear { if choseMode { focusInput() } }
+            .onMoveCommand { direction in
+                if rangeAvailable, direction == .up || direction == .down {
+                    keyboardNavigation = true
+                    focused = (focused ?? mode) == .single ? .range : .single
+                }
+            }
+            .onKeyPress(.tab) { keyboardNavigation = true; return .ignored }
+            .onKeyPress(.return) {
+                choose(focused ?? mode)
+                return .handled
+            }
+            .onExitCommand { isOpen = false }
+        }
+    }
+
+    private func choose(_ choice: CustomClearMode) {
+        guard choice == .single || rangeAvailable else { return }
+        choseMode = true
+        mode = choice
+        isOpen = false
     }
 }
 
@@ -364,9 +518,11 @@ private func imageCount(_ count: Int) -> String {
 
 private struct StorageChangeSheet: View {
     let model: PanelModel
-    let count: Int
-    let change: HistoryChange
+    let proposal: StorageConfirmation
+    let confirm: () -> Void
     @FocusState private var focusCancel: Bool
+    private var count: Int { proposal.removedCount }
+    private var change: HistoryChange { proposal.plan.change }
 
     var body: some View {
         VStack(alignment: .center, spacing: 12) {
@@ -374,18 +530,32 @@ private struct StorageChangeSheet: View {
                 .resizable().frame(width: 48, height: 48).accessibilityHidden(true)
             Text(title).font(.headline)
             Text(message).font(.callout).multilineTextAlignment(.center)
+            if case .clearCustom = change {
+                let entries = proposal.numberedEntries
+                VStack(alignment: .leading, spacing: 4) {
+                    if entries.count > 3, let first = entries.first, let last = entries.last {
+                        preview(first)
+                        Text("\(imageCount(entries.count - 2)) between").font(.caption).foregroundStyle(.secondary)
+                        preview(last)
+                    } else {
+                        ForEach(entries) { item in preview(item) }
+                    }
+                }
+            }
             HStack {
                 Button("Cancel", role: .cancel, action: model.cancelStorageChange)
                     .keyboardShortcut(.defaultAction).focused($focusCancel)
-                Button(change == .clear ? "Clear History" : "Remove \(imageCount(count))", role: .destructive) {
-                    Task { await model.confirmStorageChange() }
-                }
-                .buttonStyle(.borderedProminent).tint(.red)
+                    .accessibilityIdentifier("cancelStorageChange")
+                Button(actionTitle, role: .destructive, action: confirm)
+                    .buttonStyle(.borderedProminent).tint(.red)
+                    .accessibilityIdentifier("confirmStorageChange")
             }
             .disabled(model.isChangingHistory)
         }
         .padding(20)
         .frame(width: 330)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .presentationBackground(Color(nsColor: .windowBackgroundColor))
         .onAppear { focusCancel = true }
         .background {
             ConfirmationEscapeShortcut { if !model.isChangingHistory { model.cancelStorageChange() } }
@@ -393,17 +563,48 @@ private struct StorageChangeSheet: View {
         }
     }
 
+    private func preview(_ item: NumberedHistoryEntry) -> some View {
+        HStack(spacing: 8) {
+            Group {
+                if let thumbnail = item.entry.thumbnail {
+                    Image(decorative: thumbnail, scale: 1).resizable().scaledToFit()
+                } else {
+                    Image(systemName: "photo").foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 48, height: 30)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+            .accessibilityHidden(true)
+            Text("#\(item.number)").font(.callout.bold())
+            Text(item.entry.date, format: .dateTime.month(.abbreviated).day().hour().minute())
+                .font(.callout).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var actionTitle: String {
+        switch change {
+        case .clearCustom: count == 1 ? "Clear Image" : "Clear \(count.formatted()) Images"
+        case .clear: "Clear History"
+        case .limit: "Remove \(imageCount(count))"
+        }
+    }
+
     private var title: String {
-        if change == .clear { return "Clear image history?" }
-        return count == 1 ? "Remove the oldest image?" : "Remove the \(count.formatted()) oldest images?"
+        switch change {
+        case .clearCustom(let numbers):
+            count == 1 ? "Clear image #\(numbers.lowerBound)?" : "Clear images #\(numbers.lowerBound)–#\(numbers.upperBound)?"
+        case .clear: "Clear entire history?"
+        case .limit: count == 1 ? "Remove the oldest image?" : "Remove the \(count.formatted()) oldest images?"
+        }
     }
 
     private var message: String {
         switch change {
         case .limit(let limit):
             "Keep the newest \(imageCount(limit)). The removed images’ saved selections and text edits will also be deleted."
-        case .clearOldest:
-            "The removed images’ saved selections and text edits will also be deleted."
+        case .clearCustom:
+            count == 1 ? "This saved image and its edits will be removed." : "These \(imageCount(count)) and their edits will be removed."
         case .clear:
             "This deletes all \(imageCount(count)) and their saved edits from history. The open screenshot will close."
         }

@@ -248,7 +248,7 @@ final class ImageHistory {
         }
         // Queue any available batch before removal, then distinguish a delivered batch
         // from an owner that has claimed the pasteboard but not advertised its images yet.
-        if case .clearOldest = plan.change { monitor?.checkNow() }
+        if case .clearCustom = plan.change { monitor?.checkNow() }
         let version = HistoryClipboardVersion(pasteboard)
         let delivered = monitor?.deliveredVersion == version.version
         return try await withCheckedThrowingContinuation { completion in

@@ -13,6 +13,12 @@ struct HistoryEntry: Identifiable, Sendable {
     var byteCount: Int64 = 0
 }
 
+struct NumberedHistoryEntry: Identifiable, Sendable {
+    let number: Int
+    let entry: HistoryEntry
+    var id: UUID { entry.id }
+}
+
 struct SelectedFragment: Codable, Identifiable, Sendable {
     let id: UUID
     let span: FragmentSpan
@@ -76,13 +82,17 @@ struct SavedSelection: Codable, Sendable {
 }
 
 enum HistoryChange: Equatable, Sendable {
-    case limit(Int), clearOldest(Int), clear
+    case limit(Int), clearCustom(ClosedRange<Int>), clear
 
     func plan(for orderedIDs: [UUID]) -> HistoryChangePlan {
         switch self {
-        case .clear: HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs))
-        case .clearOldest(let count): HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs.suffix(max(0, count))))
-        case .limit(let limit): HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs.dropFirst(max(0, limit))))
+        case .clear: return HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs))
+        case .clearCustom(let numbers):
+            guard numbers.lowerBound >= 1, numbers.upperBound <= orderedIDs.count else {
+                return HistoryChangePlan(change: self, affectedIDs: [])
+            }
+            return HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs[(numbers.lowerBound - 1)..<numbers.upperBound]))
+        case .limit(let limit): return HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs.dropFirst(max(0, limit))))
         }
     }
 }
@@ -93,7 +103,7 @@ struct HistoryChangePlan: Equatable, Sendable {
 }
 
 enum HistoryChangeOutcome: Equatable, Sendable {
-    case applied, stale(HistoryChangePlan)
+    case applied, stale(HistoryChangePlan), targetsMissing
 }
 
 struct HistoryClipboardVersion: Codable, Equatable, Sendable {
@@ -459,31 +469,32 @@ final class HistoryStore: Sendable {
             if case .limit(let value) = plan.change, !HistorySettings.imageLimits.contains(value) {
                 throw CocoaError(value < HistorySettings.imageLimits.lowerBound ? .validationNumberTooSmall : .validationNumberTooLarge)
             }
-            if case .clearOldest(let count) = plan.change, count <= 0 {
-                throw CocoaError(.validationNumberTooSmall)
-            }
             let orderedIDs = index.entries.map(\.id)
-            if case .clearOldest(let count) = plan.change, count > index.entries.count {
-                // The original count is no longer available. Require a new confirmation
-                // explicitly naming the smaller count before removing any remaining rows.
-                return .stale(HistoryChange.clearOldest(index.entries.count).plan(for: orderedIDs))
+            if case .clearCustom(let numbers) = plan.change {
+                guard numbers.lowerBound >= 1, numbers.count == plan.affectedIDs.count else {
+                    throw CocoaError(.validationMissingMandatoryProperty)
+                }
+                // Numbers refer to the user's original view. Under the write lock check
+                // membership only; applying those numbers to the latest order could delete replacements.
+                guard plan.affectedIDs.isSubset(of: Set(orderedIDs)) else { return .targetsMissing }
+            } else {
+                let current = plan.change.plan(for: orderedIDs)
+                guard current == plan else { return .stale(current) }
             }
-            let current = plan.change.plan(for: orderedIDs)
-            guard current == plan else { return .stale(current) }
             var settings = index.settings
             let clearing: Bool
             switch plan.change {
             case .limit(let limit):
                 settings.limit = limit
                 clearing = false
-            case .clearOldest, .clear:
-                clearing = current.affectedIDs.count == index.entries.count
+            case .clearCustom, .clear:
+                clearing = plan.affectedIDs.count == index.entries.count
                 if clearing { settings.clearedAt = requestedAt }
                 // A delivered batch can contain removed images. An undelivered version
                 // may still publish a new image, which a partial clear must preserve.
                 if clearing || clipboardWasDelivered { settings.ignoredClipboard = clipboard }
             }
-            try commit(&index, removing: current.affectedIDs, settings: settings, clearing: clearing)
+            try commit(&index, removing: plan.affectedIDs, settings: settings, clearing: clearing)
             return .applied
         }
     }

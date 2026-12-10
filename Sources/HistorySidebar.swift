@@ -80,11 +80,11 @@ struct HistorySidebar: View {
         }
     }
 
-    private func thumbnails(_ entries: [HistoryEntry]) -> some View {
-        ForEach(entries.enumerated(), id: \.element.id) { index, entry in
-            HistoryThumbnail(entry: entry, position: index + 1, horizontal: horizontal, selected: entry.id == model.activeHistoryID) {
+    private func thumbnails(_ entries: [NumberedHistoryEntry]) -> some View {
+        ForEach(entries) { item in
+            HistoryThumbnail(entry: item.entry, position: item.number, horizontal: horizontal, selected: item.id == model.activeHistoryID) {
                 searching.wrappedValue = false
-                model.selectHistory(entry.id)
+                model.selectHistory(item.id)
             }
         }
     }
@@ -183,10 +183,13 @@ private struct HistoryThumbnail: View {
                             .padding(2)
                     }
                 }
-                Text(entry.date, format: .dateTime.month(.abbreviated).day().hour().minute())
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(PanelPalette.secondaryText)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text("#\(position)").fixedSize()
+                    Text(entry.date, format: .dateTime.month(.abbreviated).day().hour().minute())
+                        .lineLimit(1)
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(PanelPalette.secondaryText)
             }
             .padding(4)
             .frame(width: horizontal ? 112 : nil)

@@ -80,19 +80,21 @@ func previewUndo(in window: NSWindow, redo: Bool = false) throws {
 }
 
 @MainActor
-func pressButton(_ id: String, in host: NSView) async throws {
-    func find(in element: AnyObject) -> AnyObject? {
-        if element.accessibilityRole?() == .button, element.accessibilityIdentifier?() == id { return element }
-        for child in element.accessibilityChildren?() ?? [] {
-            if let match = find(in: child as AnyObject) { return match }
-        }
-        return nil
+func accessibilityButton(_ id: String, in element: AnyObject) -> AnyObject? {
+    if element.accessibilityRole?() == .button, element.accessibilityIdentifier?() == id { return element }
+    for child in element.accessibilityChildren?() ?? [] {
+        if let match = accessibilityButton(id, in: child as AnyObject) { return match }
     }
+    return nil
+}
+
+@MainActor
+func pressButton(_ id: String, in host: NSView) async throws {
     try await waitUntil(id) {
         host.layoutSubtreeIfNeeded()
-        return find(in: host) != nil
+        return accessibilityButton(id, in: host) != nil
     }
-    guard find(in: host)?.accessibilityPerformPress?() == true else {
+    guard accessibilityButton(id, in: host)?.accessibilityPerformPress?() == true else {
         throw CheckFailure("Could not press \(id).")
     }
 }
@@ -164,7 +166,10 @@ struct FragmentCopyChecks {
         NSApplication.shared.setActivationPolicy(.prohibited)
         Task { @MainActor in
             do {
-                if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "document" {
+                if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "cleanup" {
+                    try await StorageCleanupChecks.run(fixture: URL(fileURLWithPath: CommandLine.arguments[1]),
+                                                       directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "document" {
                     try await TableChecks.run()
                     try await ParagraphChecks.run()
                     try await DocumentInteractionChecks.run()

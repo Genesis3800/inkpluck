@@ -19,6 +19,7 @@ enum ResultViewMode: String, Codable, Sendable {
 struct StorageConfirmation: Identifiable {
     let id = UUID()
     let plan: HistoryChangePlan
+    var numberedEntries: [NumberedHistoryEntry] = []
     var removedCount: Int { plan.affectedIDs.count }
 }
 
@@ -97,10 +98,13 @@ final class PanelModel {
     var hasHistory: Bool { history != nil }
     var historyEntries: [HistoryEntry] { history?.entries ?? [] }
     var historySearch: HistorySearch? { history?.search }
-    var filteredHistoryEntries: [HistoryEntry] {
-        guard let history, history.search.isFiltering else { return historyEntries }
-        let hits = history.search.matches
-        return history.entries.filter { hits.contains($0.id) }
+    var filteredHistoryEntries: [NumberedHistoryEntry] {
+        guard let history else { return [] }
+        let matches = history.search.isFiltering ? history.search.matches : nil
+        return history.entries.enumerated().compactMap { offset, entry in
+            guard matches?.contains(entry.id) != false else { return nil }
+            return NumberedHistoryEntry(number: offset + 1, entry: entry)
+        }
     }
     var needsHistoryTrim: Bool { historyEntries.count > HistorySettings.imageLimits.upperBound }
     var historyNotice: String? {
@@ -170,9 +174,19 @@ final class PanelModel {
         await requestChange(history.plan(.clear))
     }
 
-    func requestClearOldest(_ count: Int) async {
-        guard let history, count > 0, count <= history.entries.count else { return }
-        await requestChange(history.plan(.clearOldest(count)))
+    private let missingCustomImages = "Some selected images are no longer in history. Enter the numbers again."
+
+    func requestClearCustom(_ numbers: ClosedRange<Int>, in frozenEntries: [HistoryEntry]) {
+        guard historySettingsReady, !isChangingHistory, !finishingUpdate, let history,
+              numbers.lowerBound >= 1, numbers.upperBound <= frozenEntries.count else { return }
+        let entries = frozenEntries[(numbers.lowerBound - 1)..<numbers.upperBound]
+        let plan = HistoryChangePlan(change: .clearCustom(numbers), affectedIDs: Set(entries.map(\.id)))
+        guard plan.affectedIDs.isSubset(of: Set(history.entries.map(\.id))) else {
+            settingsError = missingCustomImages
+            return
+        }
+        settingsError = nil
+        storageConfirmation = StorageConfirmation(plan: plan, numberedEntries: zip(numbers, entries).map(NumberedHistoryEntry.init))
     }
 
     private func requestChange(_ plan: HistoryChangePlan) async {
@@ -201,25 +215,29 @@ final class PanelModel {
         let session = settingsSession
         isChangingHistory = true
         switch plan.change {
-        case .clearOldest, .clear: clearingHistory = true
+        case .clearCustom, .clear: clearingHistory = true
         case .limit: clearingHistory = false
         }
         defer { isChangingHistory = false; clearingHistory = false }
         var proposal = plan
         do {
             while true {
-                switch try await history.apply(proposal) {
-                case .applied:
-                    if clearingHistory {
-                        discardRemovedImages(proposal.affectedIDs, clearAll: proposal.change == .clear || history.entries.isEmpty)
+                let outcome = try await history.apply(proposal)
+                if clearingHistory {
+                    // The refreshed archive also includes removals made by other copies.
+                    let missing = [activeHistoryID, loadingHistoryID].compactMap { $0 }.filter { id in
+                        !history.entries.contains { $0.id == id }
                     }
+                    let clearedAll = outcome == .applied && proposal.change == .clear
+                    discardRemovedImages(Set(missing), clearAll: clearedAll || history.entries.isEmpty)
+                }
+                switch outcome {
+                case .applied:
+                    return
+                case .targetsMissing:
+                    if session == settingsSession { settingsError = missingCustomImages }
                     return
                 case .stale(let updated):
-                    if clearingHistory {
-                        // Another copy may have already removed some of the confirmed images.
-                        let removed = proposal.affectedIDs.subtracting(history.entries.lazy.map(\.id))
-                        discardRemovedImages(removed, clearAll: history.entries.isEmpty)
-                    }
                     guard session == settingsSession else { return }
                     if !updated.affectedIDs.isEmpty {
                         storageConfirmation = StorageConfirmation(plan: updated)
