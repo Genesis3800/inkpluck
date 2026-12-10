@@ -19,6 +19,44 @@ def record(tag="v0.8.1", build=None, draft=True):
     return dict(tag_name=tag, id=42, draft=draft, prerelease=False, target_commitish="old", assets=assets)
 
 
+class Draft:
+    """The parts of GitHub's draft API used for a replacement. It can stop after any number of writes."""
+    def __init__(self, assets, remaining=None):
+        self.assets, self.remaining, self.target = dict(assets), remaining, "old"
+
+    def release(self):
+        assets = [dict(id=name, name=name, digest=value, state="uploaded") for name, value in self.assets.items()]
+        return dict(record("v1.0.0"), target_commitish=self.target, assets=assets, html_url="draft-url")
+
+    def write(self):
+        if self.remaining == 0:
+            raise InterruptedError
+        if self.remaining is not None:
+            self.remaining -= 1
+
+    def api(self, endpoint, *options):
+        fields = dict(option.split("=", 1) for option in options if "=" in option)
+        if options:
+            self.write()
+        if endpoint.startswith("releases/assets/"):
+            if fields["name"] in self.assets:
+                raise AssertionError("GitHub rejects a name that is already in use")
+            self.assets[fields["name"]] = self.assets.pop(endpoint.rsplit("/", 1)[1])
+            return {}
+        self.target = fields.get("target_commitish", self.target)
+        return self.release()
+
+    def run(self, *command, **kwargs):
+        self.write()
+        if "DELETE" in command:
+            del self.assets[command[4].rsplit("/", 1)[1]]
+            return
+        name = command[4].split("name=", 1)[1]
+        if name in self.assets:
+            raise AssertionError("GitHub rejects a name that is already in use")
+        self.assets[name] = "sha256:" + release.digest(command[command.index("--input") + 1])
+
+
 class ReleaseChecks(unittest.TestCase):
     def test_non_notarized_archive_keeps_the_production_identity_and_sandbox(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -230,6 +268,57 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual(release.stage_draft(old, "v0.8.1", "new", []), "draft-url")
         api.assert_any_call("releases/42", "-X", "PATCH", "-f", "tag_name=v0.8.1",
                             "-f", "target_commitish=new")
+
+    def test_replacement_survives_an_interruption_at_every_github_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dmg, feed = [Path(directory) / name for name in ("Inkpluck-26.dmg", "appcast.xml")]
+            dmg.write_bytes(b"new installer")
+            feed.write_bytes(b"new feed")
+            stop_after = 0
+            while True:
+                github = Draft({"Inkpluck-25.dmg": "sha256:old-installer", "appcast.xml": "sha256:old-feed"}, stop_after)
+                with patch.object(release, "verify_target"), patch.object(release, "api", side_effect=github.api), \
+                        patch.object(release, "run", side_effect=github.run):
+                    try:
+                        release.replace_draft(github.release(), "v1.0.0", "new", [dmg, feed])
+                        interrupted = False
+                    except InterruptedError:
+                        interrupted = True
+                        # At least one complete old or new pair must still be in the draft.
+                        kept = set(github.assets.values())
+                        self.assertTrue({"sha256:old-installer", "sha256:old-feed"} <= kept or
+                                        {"sha256:" + release.digest(file) for file in (dmg, feed)} <= kept)
+                        github.remaining = None
+                        release.replace_draft(github.release(), "v1.0.0", "new", [dmg, feed])
+                self.assertEqual(github.assets, {file.name: "sha256:" + release.digest(file) for file in (dmg, feed)})
+                self.assertEqual(github.target, "new")
+                if not interrupted:
+                    break
+                stop_after += 1
+            self.assertGreaterEqual(stop_after, 7)
+
+    def test_replacement_refuses_public_releases_and_reused_build_numbers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dmg = Path(directory) / "Inkpluck-26.dmg"
+            dmg.write_bytes(b"different installer")
+            for changes, message in [({"draft": False}, "no longer the expected draft"), ({}, "Raise the build number")]:
+                github = Draft({"Inkpluck-26.dmg": "sha256:other"})
+                original = github.release
+                github.release = lambda: dict(original(), **changes)
+                with self.subTest(message=message), patch.object(release, "verify_target"), \
+                        patch.object(release, "api", side_effect=github.api), \
+                        patch.object(release, "run", side_effect=github.run) as run, \
+                        self.assertRaisesRegex(release.ReleaseError, message):
+                    release.replace_draft(github.release(), "v1.0.0", "new", [dmg])
+                run.assert_not_called()
+
+    def test_replacement_needs_a_build_number_at_least_as_new_as_the_draft(self):
+        draft = record("v1.0.0", build=25)
+        self.assertEqual(release.release_plan("1.0.0", [draft], 26, replace=True), (draft, 26))
+        resumed = dict(draft, assets=[{"name": "Inkpluck-25.dmg"}, {"name": "Inkpluck-26.dmg"}])
+        self.assertEqual(release.release_plan("1.0.0", [resumed], 26, replace=True), (resumed, 26))
+        with self.assertRaisesRegex(release.ReleaseError, "above 25"):
+            release.release_plan("1.0.0", [draft], 24, replace=True)
 
     def test_notary_retry_reuses_submission_and_detects_changed_payload(self):
         with tempfile.TemporaryDirectory() as directory:

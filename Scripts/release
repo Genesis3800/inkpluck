@@ -65,7 +65,7 @@ def matching_draft(tag, releases):
     return None
 
 
-def release_plan(version, releases, project_build):
+def release_plan(version, releases, project_build, replace=False):
     """Keep retries on their original build number. Reserve higher numbers for newer versions."""
     tag = "v" + version
     target = matching_draft(tag, releases)
@@ -83,11 +83,14 @@ def release_plan(version, releases, project_build):
             if match:
                 number = int(match[1])
                 if release_tag == tag:
-                    require(assigned is None, f"{tag} contains multiple installer assets.")
-                    assigned = number
+                    # An interrupted replacement leaves the old installer beside the new one.
+                    require(replace or assigned is None, f"{tag} contains multiple installer assets.")
+                    assigned = max(number, assigned or 0)
                 else:
                     build = max(build, number + 1)
-    if assigned is not None:
+    if assigned is not None and replace:
+        require(build >= assigned, f"Raise the project's build number above {assigned} to replace {tag}.")
+    elif assigned is not None:
         require(assigned >= build, f"{tag} already has an obsolete build number.")
         build = assigned
     return target, build
@@ -283,6 +286,13 @@ def verified_assets(draft, expected):
     return names
 
 
+def upload_asset(endpoint, file, name):
+    upload_url = f"https://uploads.github.com/{API}/{endpoint}/assets?{urlencode({'name': name})}"
+    content_type = "application/xml" if file.suffix == ".xml" else "application/octet-stream"
+    run("gh", "api", "--hostname", "github.com", upload_url, "-X", "POST", "--input", file,
+        "-H", f"Content-Type: {content_type}", "--silent")
+
+
 def stage_draft(existing, tag, sha, files):
     expected = {file.name: "sha256:" + digest(file) for file in files}
     verify_target(tag, sha)
@@ -305,15 +315,64 @@ def stage_draft(existing, tag, sha, files):
     for file in files:
         if file.name in names:
             continue
-        query = urlencode({"name": file.name})
-        upload_url = f"https://uploads.github.com/{API}/{endpoint}/assets?{query}"
-        content_type = "application/xml" if file.suffix == ".xml" else "application/octet-stream"
-        run("gh", "api", "--hostname", "github.com", upload_url, "-X", "POST", "--input", file,
-            "-H", f"Content-Type: {content_type}", "--silent")
+        upload_asset(endpoint, file, file.name)
         draft = api(endpoint)
         check_draft(draft, release_id, tag, sha)
         names = verified_assets(draft, expected)
     require(names == set(expected), "GitHub asset verification failed.")
+    verify_target(tag, sha)
+    return draft["html_url"]
+
+
+def replace_draft(existing, tag, sha, files):
+    """Put newer files in a populated draft. The old ones stay until the new ones are verified."""
+    release_id = existing["id"]
+    endpoint = f"releases/{release_id}"
+    expected = {file.name: "sha256:" + digest(file) for file in files}
+
+    def assets():
+        draft = api(endpoint)
+        check_draft(draft, release_id, tag)
+        for asset in draft["assets"]:
+            require(re.fullmatch(r"Inkpluck-[0-9]+\.dmg|appcast(-new|-old)?\.xml", asset["name"]) and asset["state"] == "uploaded",
+                    f"Unexpected asset {asset['name']}; existing assets were preserved.")
+        return {asset["name"]: asset for asset in draft["assets"]}
+
+    def delete(asset):
+        run("gh", "api", "--hostname", "github.com", f"{API}/releases/assets/{asset['id']}", "-X", "DELETE", "--silent")
+
+    def rename(asset, name):
+        api(f"releases/assets/{asset['id']}", "-X", "PATCH", "-f", f"name={name}")
+
+    verify_target(tag, sha)
+    for file in files:
+        current = assets()
+        if file.name in current and current[file.name].get("digest") == expected[file.name]:
+            continue
+        name = file.name
+        if name in current:
+            require(file.suffix == ".xml", f"{name} is already in {tag} with different contents. Raise the build number.")
+            # Names are unique in a release. Upload the new feed beside the old one, then exchange them.
+            name = f"{file.stem}-new{file.suffix}"
+            for leftover in (name, f"{file.stem}-old{file.suffix}"):
+                if leftover in current:
+                    delete(current[leftover])
+        upload_asset(endpoint, file, name)
+        current = assets()
+        require(current.get(name, {}).get("digest") == expected[file.name], f"GitHub stored {name} incorrectly.")
+        if name != file.name:
+            rename(current[file.name], f"{file.stem}-old{file.suffix}")
+            rename(current[name], file.name)
+    # GitHub may substitute its internal untagged-* name when a draft edit omits tag_name.
+    draft = api(endpoint, "-X", "PATCH", "-f", f"tag_name={tag}", "-f", f"target_commitish={sha}")
+    check_draft(draft, release_id, tag, sha)
+    current = assets()
+    require(all(current.get(name, {}).get("digest") == value for name, value in expected.items()), "GitHub asset verification failed.")
+    for name in current.keys() - expected.keys():
+        delete(current[name])
+    draft = api(endpoint)
+    check_draft(draft, release_id, tag, sha)
+    require(verified_assets(draft, expected) == set(expected), "GitHub asset verification failed.")
     verify_target(tag, sha)
     return draft["html_url"]
 
@@ -326,13 +385,13 @@ def digest(file):
     return checksum.hexdigest()
 
 
-def prepare(version, rehearsal, base, *, non_notarized=False, local_only=False, expected_commit=None):
+def prepare(version, rehearsal, base, *, non_notarized=False, local_only=False, expected_commit=None, replace=False):
     main_sha = api("commits/main")["sha"]
     require(re.fullmatch(r"[0-9a-f]{40}", main_sha), "GitHub returned an unexpected main commit.")
     tag = "v" + version
     releases = github_releases()
     existing = matching_draft(tag, releases)
-    sha = release_commit(main_sha, existing)
+    sha = main_sha if replace else release_commit(main_sha, existing)
     if expected_commit is not None:
         require(sha == expected_commit, f"Resolved commit {sha} differs from expected {expected_commit}.")
     verify_target(tag, sha)
@@ -344,7 +403,7 @@ def prepare(version, rehearsal, base, *, non_notarized=False, local_only=False, 
         floors = set(re.findall(r"CURRENT_PROJECT_VERSION = (\d+);", project))
         require(len(floors) == 1, "Expected one numeric project build number.")
         project_build = int(floors.pop())
-        _, build = release_plan(version, releases, project_build)
+        _, build = release_plan(version, releases, project_build, replace)
         print(f"{'Rehearsing' if rehearsal else 'Preparing'} {tag}, build {build}, commit {sha}", flush=True)
         packages = ROOT / "build/SourcePackages"
         profile = os.getenv("INKPLUCK_NOTARY_PROFILE", "InkpluckNotary")
@@ -393,11 +452,12 @@ def prepare(version, rehearsal, base, *, non_notarized=False, local_only=False, 
         elif local_only:
             print("Verified local release assets:", channel)
         else:
-            latest_draft, latest_build = release_plan(version, github_releases(), project_build)
+            latest_draft, latest_build = release_plan(version, github_releases(), project_build, replace)
             require(latest_build == build, "Another release changed the next build number. Rerun to rebuild.")
             require((latest_draft or {}).get("id") == (existing or {}).get("id"),
                     f"The draft for {tag} changed while preparing the release. Rerun to verify it.")
-            print("Verified unpublished GitHub draft:", stage_draft(latest_draft, tag, sha, [channel / name, channel / "appcast.xml"]))
+            stage = replace_draft if replace and latest_draft else stage_draft
+            print("Verified unpublished GitHub draft:", stage(latest_draft, tag, sha, [channel / name, channel / "appcast.xml"]))
 
 
 def main():
@@ -408,6 +468,8 @@ def main():
     signing.add_argument("--non-notarized", action="store_true",
                          help="create an ad-hoc signed release with the permanent Sparkle key")
     parser.add_argument("--local-only", action="store_true", help="keep the verified assets locally without staging a draft")
+    parser.add_argument("--replace-draft", action="store_true",
+                        help="replace the files in an unpublished draft with a build of the latest main")
     parser.add_argument("--expected-commit", metavar="SHA", help="require this exact release commit")
     args = parser.parse_args()
     if not VERSION.fullmatch(args.version):
@@ -423,7 +485,7 @@ def main():
         except BlockingIOError:
             raise ReleaseError("Another Inkpluck release command is running on this Mac.")
         prepare(args.version, args.rehearse, base, non_notarized=args.non_notarized,
-                local_only=args.local_only, expected_commit=args.expected_commit)
+                local_only=args.local_only, expected_commit=args.expected_commit, replace=args.replace_draft)
 
 
 if __name__ == "__main__":
