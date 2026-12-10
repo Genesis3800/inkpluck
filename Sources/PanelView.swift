@@ -112,17 +112,22 @@ private struct PanelToolbar: View {
             }
             .layoutPriority(-1)
             Spacer(minLength: 4)
-            if model.result != nil, case .idle = model.phase {
-                if model.mode != .transcript || !model.canCopyAll {
+            // These stay in place during every load, greyed out until they can be used, so nothing moves.
+            if model.result != nil || model.loadProgress != nil {
+                ZStack {
+                    if let load = model.loadProgress { ProgressRing(load: load) }
+                }
+                .frame(width: ProgressRing.diameter, height: ProgressRing.diameter)
+                if !model.showsTranscript {
                     CanvasZoomControls(zoom: zoom)
+                        .disabled(model.result == nil)
                 }
-                if model.canCopyAll {
-                    Button(model.mode == .transcript ? "Show Image" : "Show Transcript") {
-                        model.changeMode(model.mode == .transcript ? .verify : .transcript)
-                    }
-                    .fixedSize()
-                    .accessibilityIdentifier("toggleTranscript")
+                Button(model.showsTranscript ? "Show Image" : "Show Transcript") {
+                    model.changeMode(model.mode == .transcript ? .verify : .transcript)
                 }
+                .fixedSize()
+                .disabled(!model.showsTranscript && !model.canCopyAll)
+                .accessibilityIdentifier("toggleTranscript")
             }
             if let updates, let offer = presentedOffer ?? updates.availableUpdate {
                 Button { presentedOffer = offer } label: {
@@ -209,7 +214,8 @@ private struct CanvasZoomControls: View {
                 .accessibilityLabel("Zoom out").accessibilityIdentifier("zoomOut")
                 .help("Zoom out").keyboardShortcut("-", modifiers: .command)
             Button(action: zoom.actualSize) {
-                Text(verbatim: "\(zoom.percent)%").monospacedDigit()
+                // A fixed width keeps the buttons in place when the number gains or loses a digit.
+                Text(verbatim: "\(zoom.percent)%").monospacedDigit().frame(minWidth: 38)
             }
             .accessibilityLabel("Actual size, current zoom \(zoom.percent) percent").accessibilityIdentifier("actualSize")
             .help("Actual size (100%)")
@@ -309,18 +315,12 @@ private struct PanelContent: View {
 
     var body: some View {
         Group {
+            // The previous image stays until the new picture is decoded, and then everything switches at once. So what the
+            // panel shows is the same in both phases.
             switch model.phase {
-            case .reading:
-                ProgressView("Reading image…")
-            case .recognizing(let image):
-                SelectionCanvas(image: image, zoom: zoom)
-                    .overlay(alignment: .bottom) {
-                        ProgressView("Recognizing text…").controlSize(.small)
-                            .padding(8).background(PanelPalette.window, in: Capsule()).padding(8)
-                    }
-            case .idle:
+            case .idle, .reading:
                 if let result = model.result {
-                    if model.mode == .transcript && model.canCopyAll {
+                    if model.showsTranscript {
                         ReadableTranscript(text: result.analysis.transcript, restoredRanges: model.nativeRanges,
                                            copySelection: { model.copy(all: false) }) { text, ranges in
                             model.selectNative(text, ranges: ranges, image: result.image, mode: .transcript)
@@ -350,6 +350,9 @@ private struct PanelContent: View {
                                         copyLink: { model.result?.image === result.image && model.copyLink($0) },
                                         openLink: { model.result?.image === result.image && model.openLink($0) }, zoom: zoom)
                     }
+                } else if model.loadProgress != nil {
+                    // The first image is still being decoded. Leave the area empty meanwhile.
+                    Color.clear
                 } else {
                     VStack(spacing: 7) {
                         Image(systemName: "photo.on.rectangle").font(.title).foregroundStyle(PanelPalette.secondaryText)
@@ -458,11 +461,11 @@ private struct SelectionStatus: View {
     let model: PanelModel
 
     var body: some View {
-        if let result = model.result, model.mode == .verify, case .idle = model.phase {
-            if result.preparingFragments {
-                Text("Preparing selection…")
-            } else if !model.canCopyAll {
-                Text("No text found")
+        // While the ring runs, no status takes the place of the old loading messages.
+        if let result = model.result, model.mode == .verify, case .idle = model.phase, !model.isPreparingImage {
+            if !model.canCopyAll {
+                // Only an image that was really read has no text.
+                if !result.awaitingText && !result.readFailed { Text("No text found") }
             } else if result.fragmentMap == nil || (model.fragments.isEmpty && model.hasSelection) {
                 Text("Use Show Transcript to select text")
             } else {

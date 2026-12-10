@@ -55,7 +55,7 @@ enum HistoryFlowChecks {
         let copper = try await copy("COPPER MEADOW", to: board, in: model)
         let silver = try await copy("SILVER LAGOON", to: board, in: model)
         model.selectHistory(copper)
-        try await waitUntil("first selected image to start reading") { if case .recognizing = model.phase { true } else { false } }
+        try await waitUntil("first selected image to start reading") { model.activeHistoryID == copper && model.result?.awaitingText == true }
         model.selectHistory(silver)
         try await waitUntil("replacement image") { model.result?.analysis.transcript.contains("SILVER") == true && model.result?.fragmentMap != nil }
         let map = model.result?.fragmentMap
@@ -375,7 +375,7 @@ enum HistoryFlowChecks {
         model.selectHistory(id)
         let deadline = ContinuousClock.now + .seconds(30)
         while model.activeHistoryID != id || !model.canCopyAll {
-            if case .recognizing = model.phase { recognized = true }
+            if model.activeHistoryID == id, model.result?.awaitingText == true { recognized = true }
             guard ContinuousClock.now < deadline else { throw CheckFailure("Timed out opening a saved image.") }
             try await Task.sleep(for: .milliseconds(1))
         }

@@ -12,7 +12,8 @@ import os
 final class ImageReadings {
     enum Update: Sendable, Equatable {
         /// Live Text's text. Copy All, the transcript and search work. Dragging, links and tables wait for the document reader.
-        case backup(String)
+        /// `final` says that no document reading is coming for now: it failed, timed out or the reader couldn't be prepared.
+        case backup(String, final: Bool)
         /// The document reader's result. It may have no text.
         case document(TextReading)
         /// Both readers failed.
@@ -237,6 +238,7 @@ final class ImageReadings {
         watch.documentFailed = true
         if watch.reason == nil || watch.reason == .tooSlow { watch.reason = .failed }
         if watch.liveText != nil {
+            if watch.shownBackup, let text = watch.liveText { watch.handler(.backup(text, final: true)) }
             showBackup(watch)
         } else if watch.liveTextTask == nil, !watch.liveTextFailed {
             startLiveText(for: watch)
@@ -289,7 +291,7 @@ final class ImageReadings {
         watch.shownBackup = true
         let seconds = readers.clock.now - watch.opened
         log.notice("Live Text stood in (\(watch.reason?.rawValue ?? "failed", privacy: .public)) after \(seconds, format: .fixed(precision: 2), privacy: .public) s for a \(watch.pixels.width, privacy: .public) x \(watch.pixels.height, privacy: .public) image")
-        watch.handler(.backup(text))
+        watch.handler(.backup(text, final: watch.documentFailed))
     }
 
     // MARK: Background reading
@@ -429,6 +431,11 @@ final class ImageReadings {
     // MARK: Readiness
 
     private func readinessChanged() {
+        if !readiness.isReady, !readiness.isPreparing {
+            // The reader couldn't be prepared. Until it is tried again, Live Text's text is all there is.
+            for watch in watches.values where watch.reason == .notReady { documentFailed(for: watch) }
+            return
+        }
         guard readiness.isReady, !readiness.isPreparing else { return }
         // Images read while a preparation that turned out bad was in use are read again, like those that only have Live
         // Text's text.

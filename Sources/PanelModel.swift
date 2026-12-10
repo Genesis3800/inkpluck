@@ -28,8 +28,8 @@ struct StorageConfirmation: Identifiable {
 final class PanelModel {
     enum Phase {
         case idle
+        /// A newly chosen picture is being decoded. The panel still shows the previous image.
         case reading
-        case recognizing(NSImage)
     }
 
     struct Result {
@@ -49,6 +49,8 @@ final class PanelModel {
         var usesBackup = false
         /// No text has arrived yet.
         var awaitingText = false
+        /// Both readers failed.
+        var readFailed = false
 
         var preparingFragments: Bool {
             if case .pending = geometry { return true }
@@ -107,6 +109,12 @@ final class PanelModel {
     @ObservationIgnored private var failedHistoryID: UUID?
     @ObservationIgnored private var tableRecovery: Task<Void, Never>?
     @ObservationIgnored private var tableRecoveryTried: Set<UUID> = []
+    /// The ring beside the zoom buttons: one load, from choosing an image until dragging, links and tables are ready.
+    private(set) var loadProgress: LoadProgress?
+    @ObservationIgnored private var loadProgressImage: UUID?
+    @ObservationIgnored private var loadProgressEnd: Task<Void, Never>?
+    /// The ring of the image on display while another image loads. It comes back if that load doesn't happen.
+    @ObservationIgnored private var displayedProgress: (image: UUID, progress: LoadProgress)?
     @ObservationIgnored private var savedImageRanges: [NSRange]?
     @ObservationIgnored private var confirmation: Task<Void, Never>?
 
@@ -346,9 +354,16 @@ final class PanelModel {
     }
 
     private func discardRemovedImages(_ removed: Set<UUID>, clearAll: Bool) {
+        if let stashed = displayedProgress?.image, clearAll || removed.contains(stashed) { displayedProgress = nil }
         if clearAll || loadingHistoryID.map(removed.contains) == true {
             invalidateWork()
             finishUpdateRestoration()
+        }
+        // A removed image's ring goes at once.
+        if let shown = loadProgressImage, clearAll || removed.contains(shown) {
+            loadProgressEnd?.cancel()
+            loadProgress = nil
+            loadProgressImage = nil
         }
         guard clearAll || activeHistoryID.map(removed.contains) == true else { return }
         stopFollowingReading()
@@ -625,11 +640,14 @@ final class PanelModel {
     }
 
     func reportUnmappedAddition() {
+        // While the ring runs the letters aren't located yet, so there is nothing to report.
+        guard !isPreparingImage else { return }
         clearNotice()
         notice = "Couldn’t locate letters there. Your earlier selections are still available."
     }
 
     func reportUnlocatedText() {
+        guard !isPreparingImage else { return }
         clearNotice()
         notice = "Part of that text couldn’t be located. Use Show Transcript."
     }
@@ -663,16 +681,15 @@ final class PanelModel {
     private func invalidateWork() {
         work?.cancel()
         work = nil
-        if loadingHistoryID != nil, case .reading = phase { phase = phaseOfDisplayedImage }
+        if let cancelled = loadingHistoryID {
+            // The panel stays on the image it shows.
+            endProgress(ofCancelledLoad: cancelled)
+            if case .reading = phase { phase = .idle }
+        }
         loadingHistoryID = nil
         historySearch?.prioritizeEditor(false)
     }
 
-    /// After a load ends without changing images, the image on display shows whether its text is still on its way.
-    private var phaseOfDisplayedImage: Phase {
-        if let result, result.awaitingText { return .recognizing(result.image) }
-        return .idle
-    }
 
     private func clearNotice() {
         confirmation?.cancel()
@@ -687,6 +704,7 @@ final class PanelModel {
         clearNotice()
         phase = .reading
         loadingHistoryID = id
+        startProgress(for: id, estimate: history.readingEstimate(for: id))
         historySearch?.prioritizeEditor(true)
         work = Task(name: "Open image") { [weak self] in
             guard !Task.isCancelled, let self else { return }
@@ -707,7 +725,9 @@ final class PanelModel {
                 switchTo(id, pixels: pixels, saved: saved, from: history)
             } catch {
                 guard !Task.isCancelled else { return }
-                if case .reading = phase { phase = phaseOfDisplayedImage }
+                // The picture can't be opened. The panel stays on the previous image.
+                if case .reading = phase { phase = .idle }
+                endProgress(ofCancelledLoad: id)
                 notice = (error as? LocalizedError)?.errorDescription ?? Self.unreadable
             }
         }
@@ -717,6 +737,8 @@ final class PanelModel {
     /// or later from the document reader or, while that isn't ready, Live Text.
     private func switchTo(_ id: UUID, pixels: CGImage, saved: TextReading?, from history: ImageHistory) {
         stopFollowingReading()
+        // The previous image's reading carries on in the background, without a ring.
+        displayedProgress = nil
         let image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
         let draft = history.draft(for: id)
         clearedSelection = nil
@@ -740,7 +762,7 @@ final class PanelModel {
             phase = .idle
             applyDocument(saved, for: id)
         } else {
-            phase = .recognizing(image)
+            phase = .idle
             watchedID = id
             history.readings.watch(id, pixels: pixels) { [weak self] update in self?.receive(update, for: id) }
         }
@@ -749,22 +771,25 @@ final class PanelModel {
     private func receive(_ update: ImageReadings.Update, for id: UUID) {
         guard activeHistoryID == id, watchedID == id, result != nil else { return }
         switch update {
-        case .backup(let text):
-            guard result?.awaitingText == true || result?.usesBackup == true else { return }
-            result?.analysis = Recognition(transcript: text)
-            result?.usesBackup = true
-            result?.awaitingText = false
-            if case .recognizing = phase { phase = .idle }
-            textArrived(text)
-            historySearch?.supplyText(text, for: id)
+        case .backup(let text, let final):
+            if result?.awaitingText == true || (result?.usesBackup == true && result?.analysis.transcript != text) {
+                result?.analysis = Recognition(transcript: text)
+                result?.usesBackup = true
+                result?.awaitingText = false
+                textArrived(text)
+                historySearch?.supplyText(text, for: id)
+            }
+            // No document reading is coming for now, so the ring ends. A late one still turns on dragging.
+            if final { finishProgress(for: id) }
         case .document(let reading):
             applyDocument(reading, for: id)
         case .failed:
+            finishProgress(for: id)
             guard result?.awaitingText == true else { return }
             result?.awaitingText = false
+            result?.readFailed = true
             result?.geometry = .ready(nil)
             failedHistoryID = id
-            if case .recognizing = phase { phase = .idle }
             notice = Self.unreadable
         }
     }
@@ -780,6 +805,7 @@ final class PanelModel {
         current.links = reading.links
         current.document = DocumentLayout(reading)
         current.awaitingText = false
+        current.readFailed = false
         if keepsBackupText {
             documentTextAfterLeaving = reading
         } else {
@@ -791,7 +817,7 @@ final class PanelModel {
             failedHistoryID = nil
             if notice == Self.unreadable { clearNotice() }
         }
-        if case .recognizing = phase { phase = .idle }
+        finishProgress(for: id)
         if !keepsBackupText { textArrived(reading.text) }
         if restoreImageRangesIfPossible() { saveDraft() }
         stopFollowingReading(keepingTableRecovery: true)
@@ -806,6 +832,56 @@ final class PanelModel {
         let savedImageText = draft.preservesImageText == true || draft.mode == .verify
         savedImageRanges = savedImageText && fragments.isEmpty && !selection.isEmpty ? draft.nativeRanges : nil
         if result?.usesBackup == false { savedDraft = nil }
+    }
+
+    /// Whether the ring is still waiting for the image to become ready.
+    var isPreparingImage: Bool { loadProgress != nil && loadProgress?.finished == nil }
+
+    /// The panel shows the transcript, also while its text is still on its way.
+    var showsTranscript: Bool {
+        mode == .transcript && result != nil && (canCopyAll || result?.awaitingText == true)
+    }
+
+    /// Every load starts a new ring from empty, with its own times.
+    private func startProgress(for id: UUID, estimate: Double) {
+        loadProgressEnd?.cancel()
+        loadProgressEnd = nil
+        // The image on display may still be preparing. Its ring comes back if this load doesn't happen.
+        if let shown = loadProgressImage, shown == activeHistoryID, let progress = loadProgress, progress.finished == nil {
+            displayedProgress = (shown, progress)
+        }
+        loadProgressImage = id
+        loadProgress = LoadProgress(started: Date().timeIntervalSinceReferenceDate, estimate: estimate)
+    }
+
+    /// The image is ready, or nothing more is coming. The ring closes, stays at least its shortest time, and fades out.
+    private func finishProgress(for id: UUID) {
+        if displayedProgress?.image == id { displayedProgress = nil }
+        guard loadProgressImage == id, var progress = loadProgress, progress.finished == nil else { return }
+        progress.finished = Date().timeIntervalSinceReferenceDate
+        loadProgress = progress
+        let token = progress.id
+        let remaining = (progress.ends ?? 0) - Date().timeIntervalSinceReferenceDate
+        loadProgressEnd = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, remaining)))
+            guard !Task.isCancelled, let self, loadProgress?.id == token else { return }
+            loadProgress = nil
+            loadProgressImage = nil
+        }
+    }
+
+    /// A load ended without changing images. If the image on display is still being prepared, its own ring comes back and
+    /// carries on. Otherwise the ring of the load ends.
+    private func endProgress(ofCancelledLoad id: UUID) {
+        if let stashed = displayedProgress, stashed.image == activeHistoryID, loadProgressImage == id {
+            displayedProgress = nil
+            loadProgressEnd?.cancel()
+            loadProgressEnd = nil
+            loadProgressImage = stashed.image
+            loadProgress = stashed.progress
+        } else {
+            finishProgress(for: id)
+        }
     }
 
     private func noteBackupInUse() {

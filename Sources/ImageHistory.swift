@@ -473,6 +473,7 @@ final class ImageHistory {
     }
 
     func image(for id: UUID) async throws -> CGImage { try await store.image(for: id) }
+    func readingEstimate(for id: UUID) -> Double { store.readingEstimate(for: id) }
 
     func draft(for id: UUID) -> SavedSelection {
         if let draft = deferredDrafts[id] { return draft }

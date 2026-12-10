@@ -1,0 +1,386 @@
+import AppKit
+import SwiftUI
+
+/// The progress ring beside the zoom buttons, and the panel switching images in one step.
+@MainActor
+enum RingChecks {
+    static func run(directory: URL) async throws {
+        try checkShape()
+        try await checkEveryLoadEnds(directory.appending(path: "ends"))
+        try await checkClicksAndPanel(directory.appending(path: "clicks"))
+        try await checkBackToPreparing(directory.appending(path: "back"))
+        try await checkWorkWhileRunning(directory.appending(path: "work"))
+        try await checkButtonsStayPut(directory.appending(path: "buttons"))
+        try await checkLooks(directory.appending(path: "looks"))
+    }
+
+    // MARK: The ring's shape over time
+
+    private static func checkShape() throws {
+        for estimate in [0.1, 0.5, 1.4, 3] {
+            let load = LoadProgress(started: 0, estimate: estimate)
+            var last = -1.0, smooth = true
+            for step in 0...300 {
+                let shape = RingShape.at(Double(step) / 100, of: load, reduceMotion: false)
+                if shape.length < last - 0.000_001 || shape.turn != 0 { smooth = false }
+                last = shape.length
+            }
+            try check(smooth && last < 0.93, "For three seconds the ring fills without moving back and stops short of the top (estimate \(estimate) s)")
+        }
+        let load = LoadProgress(started: 0, estimate: 0.6)
+        var head = -1.0, steady = true, previous = RingShape.at(2.99, of: load, reduceMotion: false)
+        for step in 300...420 {
+            let shape = RingShape.at(Double(step) / 100, of: load, reduceMotion: false)
+            let position = shape.turn + shape.length
+            if position < head - 0.000_001 || abs(shape.length - previous.length) > 0.03 || shape.opacity != 1 { steady = false }
+            head = position
+            previous = shape
+        }
+        try check(steady && RingShape.at(4.2, of: load, reduceMotion: false).length < 0.3,
+                  "After three seconds it changes smoothly into a spinning ring that never turns back")
+        for ready in [2.95, 3.0, 3.25] {
+            var finished = load
+            finished.finished = ready
+            let before = RingShape.at(ready, of: load, reduceMotion: false), after = RingShape.at(ready, of: finished, reduceMotion: false)
+            var grows = true, length = after.length
+            for step in 1...16 {
+                let shape = RingShape.at(ready + Double(step) / 100, of: finished, reduceMotion: false)
+                if shape.length < length - 0.000_001 { grows = false }
+                length = shape.length
+            }
+            let ends = finished.ends ?? 0
+            try check(abs(before.length - after.length) < 0.000_001 && abs(before.turn - after.turn) < 0.000_001 && grows &&
+                      RingShape.at(ready + LoadProgress.closing, of: finished, reduceMotion: false).length > 0.999 &&
+                      RingShape.at(ends, of: finished, reduceMotion: false).opacity < 0.001,
+                      "Ready at \(ready) s, it closes from where it was into a full ring and fades out")
+        }
+        var quick = LoadProgress(started: 0, estimate: 0.1)
+        quick.finished = 0.01
+        try check(RingShape.at(0.34, of: quick, reduceMotion: false).opacity > 0.999 && (quick.ends ?? 0) <= LoadProgress.shortest + LoadProgress.fading + 0.001,
+                  "A load that is ready at once still shows one smooth ring for 0.35 seconds")
+        let still = (300...700).map { RingShape.at(Double($0) / 100, of: load, reduceMotion: true) }
+        try check(still.allSatisfy { $0.turn == 0 && abs($0.length - still[0].length) < 0.000_001 } &&
+                  (still.map(\.opacity).min() ?? 1) < 0.65 && (still.map(\.opacity).max() ?? 0) > 0.99,
+                  "With Reduce Motion it stays still and slowly dims and brightens instead of spinning")
+    }
+
+    // MARK: Every load shows one ring, and it always ends
+
+    private static func checkEveryLoadEnds(_ root: URL) async throws {
+        // Saved reading: ready at once.
+        let saved = try await ReadingStage(root.appending(path: "saved"), images: 1)
+        try await saved.open(0)
+        saved.document.answer(with: saved.reading(0))
+        try await waitUntil("saved first") { saved.model.result?.fragmentMap != nil && saved.model.loadProgress == nil }
+        await saved.finish()
+        let again = try await ReadingStage(root.appending(path: "saved"), images: 0)
+        try await again.open(0)
+        let quickRing = again.model.loadProgress?.id
+        try await waitUntil("quick ring ends") { again.model.loadProgress == nil }
+        try check(quickRing != nil && again.document.calls == 0, "Opening a saved image shows one short ring, which ends")
+        await again.finish()
+
+        // New image: ends with the document reader's result, with or without text.
+        let fresh = try await ReadingStage(root.appending(path: "fresh"), images: 2)
+        try await fresh.open(0)
+        let first = fresh.model.loadProgress?.id
+        try check(fresh.model.isPreparingImage, "A new image starts the ring")
+        fresh.document.answer(with: .empty(size: fresh.size(0)))
+        try await waitUntil("ring after no text") { fresh.model.loadProgress == nil }
+        try check(first != nil && fresh.model.result?.awaitingText == false, "The ring ends when the document reader finds no text")
+        await fresh.finish()
+
+        // Both readers fail.
+        let failing = try await ReadingStage(root.appending(path: "failing"), images: 1, liveText: .failing)
+        try await failing.open(0)
+        failing.document.answer(failure: true)
+        try await waitUntil("ring after both failed") { failing.model.loadProgress == nil }
+        try check(failing.model.notice == "Couldn’t read the text in this image.", "The ring ends when both readers have failed")
+        await failing.finish()
+
+        // The document reader fails and Live Text's text is all there is.
+        let backup = try await ReadingStage(root.appending(path: "backup"), images: 1)
+        try await backup.open(0)
+        backup.document.answer(failure: true)
+        try await waitUntil("ring after the backup") { backup.model.loadProgress == nil }
+        try check(backup.model.canCopyAll, "The ring ends when the document reader failed and Live Text finished")
+
+        // A picture that can't be decoded: the panel stays on the previous image.
+        backup.document.releaseAll()
+        await backup.finish()
+        let broken = try await ReadingStage(root.appending(path: "broken"), images: 2)
+        try await broken.open(1)
+        broken.document.answer(with: broken.reading(1), width: broken.width(1))
+        try await waitUntil("first image ready") { broken.model.result?.fragmentMap != nil && broken.model.loadProgress == nil }
+        try Data("not a picture".utf8).write(to: broken.folder(0).appending(path: "image.png"))
+        broken.model.selectHistory(broken.ids[0])
+        try await waitUntil("ring after a broken picture") { broken.model.loadProgress == nil && broken.model.notice != nil }
+        try check(broken.model.activeHistoryID == broken.ids[1], "A picture that can't be opened ends the ring and keeps the previous image")
+        await broken.finish()
+
+        // While macOS prepares the document reader, the ring keeps running, also with Live Text's text shown.
+        let preparing = try await ReadingStage(root.appending(path: "preparing"), images: 1, ready: false)
+        try await preparing.open(0)
+        try await waitUntil("Live Text while preparing") { preparing.model.canCopyAll }
+        try await ReadingChecks.settle(0.6)
+        try check(preparing.model.isPreparingImage, "While the reader is being prepared, the ring keeps running")
+        preparing.preparation.answer(losesText: false)
+        try await waitUntil("reading once ready") { preparing.document.waiting == 1 }
+        preparing.document.answer(with: preparing.reading(0))
+        try await waitUntil("ring after preparation") { preparing.model.loadProgress == nil }
+        try check(preparing.model.result?.fragmentMap != nil, "It ends when the prepared reader's result arrives")
+        await preparing.finish()
+
+        // A reading that never finishes: after two minutes Live Text's text is final.
+        let hanging = try await ReadingStage(root.appending(path: "hanging"), images: 1)
+        try await hanging.open(0)
+        try await hanging.clock.pass(3)
+        try await waitUntil("backup") { hanging.model.canCopyAll }
+        try check(hanging.model.isPreparingImage, "With Live Text's text shown, the ring keeps running while the document reader works")
+        try await hanging.clock.pass(117)
+        try await waitUntil("ring after the time limit") { hanging.model.loadProgress == nil }
+        try check(true, "After two minutes without a result the ring ends")
+        await hanging.finish()
+
+        // Choosing another image while it runs: the old image's result doesn't close the new ring.
+        let switching = try await ReadingStage(root.appending(path: "switching"), images: 2)
+        try await switching.open(0)
+        let ringA = switching.model.loadProgress?.id
+        try await switching.open(1)
+        let ringB = switching.model.loadProgress?.id
+        switching.document.answer(with: switching.reading(0), width: switching.width(0))
+        try await ReadingChecks.settle(0.5)
+        try check(ringA != ringB && switching.model.loadProgress?.id == ringB && switching.model.isPreparingImage,
+                  "Another image starts a new ring, and the old image's result doesn't close it")
+        switching.document.answer(with: switching.reading(1), width: switching.width(1))
+        try await waitUntil("new ring ends") { switching.model.loadProgress == nil }
+        await switching.finish()
+    }
+
+    // MARK: Clicks, double-clicks and closing the panel
+
+    private static func checkClicksAndPanel(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 2, liveText: .failing)
+        try await stage.open(0)
+        let ring = stage.model.loadProgress?.id
+        stage.model.selectHistory(stage.ids[1])
+        stage.model.selectHistory(stage.ids[1])
+        try await waitUntil("second image") { stage.model.activeHistoryID == stage.ids[1] }
+        let second = stage.model.loadProgress
+        stage.model.selectHistory(stage.ids[1])
+        try await ReadingChecks.settle()
+        try check(second?.id != ring && stage.model.loadProgress?.id == second?.id && stage.document.calls == 2,
+                  "A double-click is one load, and clicking the image while its ring runs doesn't start another")
+        stage.model.dismissed()
+        try await ReadingChecks.settle()
+        stage.model.opened()
+        try check(stage.model.loadProgress?.id == second?.id && stage.model.loadProgress?.started == second?.started,
+                  "Closing and opening the panel while it runs keeps the same ring")
+        stage.document.answer(failure: true, width: stage.width(1))
+        try await waitUntil("error") { stage.model.notice != nil && stage.model.loadProgress == nil }
+        stage.model.selectHistory(stage.ids[1])
+        try await waitUntil("new attempt") { stage.document.calls == 3 }
+        try check(stage.model.isPreparingImage, "After a failed reading, clicking the image tries again with a new ring")
+        await stage.finish()
+    }
+
+    // MARK: Going back to an image that is still being prepared
+
+    static func checkBackToPreparing(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 2)
+        try await stage.open(0)
+        let ring = stage.model.loadProgress
+        stage.model.reportUnmappedAddition()
+        try check(stage.model.notice == nil, "While the ring runs, a ⌘-click on the image shows no message about letters")
+        // Another image is chosen, and the first one again before the other appears.
+        stage.model.selectHistory(stage.ids[1])
+        try check(stage.model.loadProgress?.id != ring?.id, "Choosing another image starts its own ring")
+        stage.model.selectHistory(stage.ids[0])
+        try check(stage.model.activeHistoryID == stage.ids[0] && stage.model.loadProgress?.id == ring?.id &&
+                  stage.model.loadProgress?.started == ring?.started && stage.model.isPreparingImage,
+                  "Going back to an image that is still being prepared, before the other one appears, brings back its own ring")
+        // The other picture can't be opened: the panel stays on the first image, and its ring carries on.
+        try Data("not a picture".utf8).write(to: stage.folder(1).appending(path: "image.png"))
+        stage.model.selectHistory(stage.ids[1])
+        try await waitUntil("error for the broken picture") { stage.model.notice != nil }
+        try check(stage.model.activeHistoryID == stage.ids[0] && stage.model.loadProgress?.id == ring?.id && stage.model.isPreparingImage,
+                  "When another picture can't be opened, the image still being prepared keeps its ring")
+        stage.document.answer(with: stage.reading(0))
+        try await waitUntil("ring ends when ready") { stage.model.loadProgress == nil && stage.model.result?.fragmentMap != nil }
+        await stage.finish()
+    }
+
+    // MARK: Work while the ring runs
+
+    private static func checkWorkWhileRunning(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 2)
+        let drags = { (text: String) in
+            SavedSelection(fragments: [SelectedFragment(FragmentSpan(range: 0..<5, text: text,
+                                                                      boxes: [CGRect(x: 10, y: 10, width: 50, height: 20)], firstLine: 1))])
+        }
+        try stage.store.saveSelection(drags("ALPHA"), for: stage.ids[0])
+        try stage.store.saveSelection(drags("OTHER"), for: stage.ids[1])
+        try await stage.open(0)
+        try check(stage.model.isPreparingImage && stage.model.selectionText == "ALPHA" && stage.model.canEditCopyPreview,
+                  "While the ring runs, saved drags are back and their preview can be edited")
+        stage.model.editCopyPreview("ALPHA, edited")
+        try check((try stage.store.selection(for: stage.ids[0])).fragments.first?.text == "ALPHA, edited", "The edit is saved to its image")
+        stage.model.clearAllFragments()
+        try check(stage.model.selectionText.isEmpty && stage.model.canUndoClearFragments, "Clear All works while the ring runs")
+        stage.model.undoClearFragments()
+        try check(stage.model.selectionText == "ALPHA, edited", "So does Undo")
+        try stage.model.copyShortcutWhileLoading(on: stage.board, expected: "ALPHA, edited")
+        try await stage.open(1)
+        stage.model.editCopyPreview("OTHER, edited")
+        try check((try stage.store.selection(for: stage.ids[1])).fragments.first?.text == "OTHER, edited" &&
+                  (try stage.store.selection(for: stage.ids[0])).fragments.first?.text == "ALPHA, edited",
+                  "After choosing another image, edits go to the new image and the first keeps its own")
+        try await stage.clock.pass(3)
+        try await waitUntil("Live Text's text") { stage.model.canCopyAll }
+        stage.model.copy(all: true)
+        try check(stage.board.string(forType: .string) == ReadingStage.liveWords && stage.model.isPreparingImage,
+                  "Copy All works while the ring runs, as soon as there is text")
+        await stage.finish()
+    }
+
+    // MARK: Buttons stay in place
+
+    private static func checkButtonsStayPut(_ root: URL) async throws {
+        for (name, width, update) in [("wide", 892.0, false), ("narrow", 560.0, false), ("update", 892.0, true)] {
+            // Live Text finds nothing either, so the third image really has no text.
+            let stage = try await ReadingStage(root.appending(path: name), images: 3, liveText: .empty)
+            let updates = update ? StandInUpdates() : nil
+            let window = PanelWindow(PanelView(model: stage.model, updates: updates), width: width)
+            defer { window.close() }
+            try await stage.open(0)
+            stage.document.answer(with: stage.reading(0), width: stage.width(0))
+            try await waitUntil("ready") { stage.model.result?.fragmentMap != nil && stage.model.loadProgress == nil }
+            let before = try await window.buttonFrames()
+            try await stage.open(1)
+            let during = try await window.buttonFrames()
+            try check(stage.model.isPreparingImage, "The ring runs (\(name))")
+            stage.document.answer(with: stage.reading(1), width: stage.width(1))
+            try await waitUntil("ready again") { stage.model.loadProgress == nil }
+            let after = try await window.buttonFrames()
+            try await stage.open(2)
+            stage.document.answer(with: .empty(size: stage.size(2)), width: stage.width(2))
+            try await waitUntil("no text") { stage.model.loadProgress == nil && stage.model.result?.awaitingText == false }
+            let empty = try await window.buttonFrames()
+            // Accessibility frames of centred labels can round a point either way, so allow one point.
+            func same(_ a: [String: CGRect], _ b: [String: CGRect]) -> Bool {
+                a.count == b.count && a.allSatisfy { id, frame in
+                    guard let other = b[id] else { return false }
+                    return abs(frame.minX - other.minX) <= 1 && abs(frame.maxX - other.maxX) <= 1 && abs(frame.minY - other.minY) <= 1
+                }
+            }
+            try check(same(before, during) && same(during, after) && same(after, empty) && before.count == 5,
+                      "No button moves before, during or after a load, also for an image without text (\(name))")
+            try check(window.isEnabled("toggleTranscript") == false, "For an image without text, Show Transcript stays greyed out (\(name))")
+            await stage.finish()
+        }
+    }
+
+    // MARK: Light, dark and VoiceOver
+
+    private static func checkLooks(_ root: URL) async throws {
+        let shots = root.appending(path: "shots")
+        try FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
+        let stage = try await ReadingStage(root, images: 1)
+        let window = PanelWindow(PanelView(model: stage.model), width: 892)
+        defer { window.close() }
+        try await stage.open(0)
+        try await waitUntil("VoiceOver label") { window.hasElement(labelled: "Preparing image") }
+        try check(true, "VoiceOver calls the ring “Preparing image”")
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            window.panel.appearance = NSAppearance(named: appearance)
+            try await ReadingChecks.settle(0.3)
+            try window.save(to: shots.appending(path: "filling-\(appearance.rawValue).png"))
+        }
+        try await Task.sleep(for: .seconds(3.5))
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            window.panel.appearance = NSAppearance(named: appearance)
+            try await ReadingChecks.settle(0.3)
+            try window.save(to: shots.appending(path: "spinning-\(appearance.rawValue).png"))
+        }
+        try check(stage.model.isPreparingImage, "The ring is drawn while it fills and while it spins, in light and dark")
+        // With Reduce Motion, in a separate window rather than by changing the Mac's settings.
+        let still = PanelWindow(PanelView(model: stage.model).environment(\.ringReducesMotion, true), width: 892)
+        defer { still.close() }
+        try await ReadingChecks.settle(0.3)
+        try still.save(to: shots.appending(path: "reduce-motion-NSAppearanceNameAqua.png"))
+        stage.document.answer(with: stage.reading(0))
+        try await waitUntil("ring gone") { stage.model.loadProgress == nil }
+        try await ReadingChecks.settle(0.2)
+        try check(!window.hasElement(labelled: "Preparing image"), "Once it ends, the ring is gone, so nothing keeps animating")
+        await stage.finish()
+    }
+}
+
+extension PanelModel {
+    /// ⌘C in the copy preview while the ring runs.
+    func copyShortcutWhileLoading(on board: NSPasteboard, expected: String) throws {
+        copyPreviewText(selectionText)
+        try check(board.string(forType: .string) == expected, "⌘C copies the selection while the ring runs")
+    }
+}
+
+/// An update offer that is always there, so the toolbar shows its button.
+@MainActor
+final class StandInUpdates: UpdateChecking {
+    var canCheck: Bool { true }
+    var availableUpdate: UpdateOffer? { UpdateOffer(build: "99", displayVersion: "9.9") }
+    var didJustUpdate: Bool { false }
+    var automaticChecks: Bool { false }
+    func setAutomaticChecks(_ enabled: Bool) {}
+    func check() {}
+    func installOfferedUpdate(build: String) {}
+    func acknowledgeUpdate() {}
+}
+
+/// The panel in a window far off screen.
+@MainActor
+final class PanelWindow {
+    let host: NSView
+    let panel: NSPanel
+    static let buttons = ["zoomOut", "actualSize", "zoomIn", "fitImage", "toggleTranscript"]
+
+    init(_ view: some View, width: CGFloat) {
+        let host = NSHostingView(rootView: view.environment(\.accessibilityEnabled, true))
+        self.host = host
+        panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: CGSize(width: width, height: 582)),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.contentView = host
+        panel.orderBack(nil)
+    }
+
+    func close() { panel.orderOut(nil) }
+
+    func buttonFrames() async throws -> [String: CGRect] {
+        try await ReadingChecks.settle(0.1)
+        host.layoutSubtreeIfNeeded()
+        var frames: [String: CGRect] = [:]
+        for id in Self.buttons {
+            if let frame = accessibilityButton(id, in: host)?.accessibilityFrame?() { frames[id] = frame.integral }
+        }
+        return frames
+    }
+
+    func isEnabled(_ id: String) -> Bool? { accessibilityButton(id, in: host)?.isAccessibilityEnabled?() }
+
+    func hasElement(labelled label: String) -> Bool {
+        host.layoutSubtreeIfNeeded()
+        func search(_ element: AnyObject) -> Bool {
+            if element.accessibilityLabel?() == label { return true }
+            return (element.accessibilityChildren?() ?? []).contains { search($0 as AnyObject) }
+        }
+        return search(host)
+    }
+
+    func save(to file: URL) throws {
+        host.layoutSubtreeIfNeeded()
+        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw CheckFailure("Could not render the panel.") }
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { throw CheckFailure("Could not encode the panel.") }
+        try png.write(to: file)
+    }
+}

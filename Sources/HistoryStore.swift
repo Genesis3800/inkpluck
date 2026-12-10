@@ -498,6 +498,18 @@ final class HistoryStore: Sendable {
         }
     }
 
+    /// Roughly how long getting an image ready takes, which sets the progress ring's pace: short with a saved reading, and
+    /// longer for bigger pictures. It reads only the picture's header.
+    func readingEstimate(for id: UUID) -> Double {
+        let folder = entryDirectory(id)
+        if FileManager.default.fileExists(atPath: readingURL(id).path) { return 0.1 }
+        guard let source = CGImageSourceCreateWithURL(folder.appending(path: "image.png") as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Double,
+              let height = properties[kCGImagePropertyPixelHeight] as? Double else { return 0.5 }
+        return min(3, 0.2 + width * height / 1_000_000 * 0.08)
+    }
+
     /// The document reader's saved result for an image, or nil if it has none.
     func savedReading(for id: UUID) throws -> SavedReading.Contents? {
         let file = readingURL(id)

@@ -664,8 +664,8 @@ final class HeldReader<Value: Sendable>: Sendable {
         take(index: index, width: width)?.continuation.resume(returning: value)
     }
 
-    func answer(failure: Bool, index: Int = 0) {
-        take(index: index, width: nil)?.continuation.resume(throwing: CheckFailure("A stand-in reader failed."))
+    func answer(failure: Bool, index: Int = 0, width: Int? = nil) {
+        take(index: index, width: width)?.continuation.resume(throwing: CheckFailure("A stand-in reader failed."))
     }
 
     /// Fails every read still waiting, so nothing is left hanging after a check.
