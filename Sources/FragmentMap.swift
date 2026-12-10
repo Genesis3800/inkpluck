@@ -22,7 +22,7 @@ struct FragmentMap: Sendable {
     let imageSize: CGSize
     fileprivate let characters: [Character]
     fileprivate let lines: [Line]
-    var isEmpty: Bool { !lines.contains { !$0.bounds.isNull } }
+    var isEmpty: Bool { firstTextBounds == nil }
     var firstTextBounds: CGRect? { lines.first { !$0.bounds.isNull }?.bounds }
 
     /// The fast recognizer's result before it is compared with the transcript.

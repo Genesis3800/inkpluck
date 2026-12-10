@@ -6,18 +6,18 @@ struct PanelView: View {
     let model: PanelModel
     var updates: (any UpdateChecking)?
     var openSettings: (SettingsPane) -> Void = { _ in }
-    var openFullView: () -> Void = {}
     var openAbout: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @State private var panelOpen = false
+    @State private var zoom = CanvasZoom()
     @State private var screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1024, height: 768)
     @FocusState private var searching: Bool
     @State private var previewFocused = false
     @State private var historyAction: HistorySidebarAction?
 
     var body: some View {
-        let width = min(model.hasHistory ? 800 : 620, screenSize.width - 16)
-        let height = min(532, screenSize.height - 24)
+        let width = min(model.hasHistory ? 892 : 710, screenSize.width - 16)
+        let height = min(582, screenSize.height - 24)
         let useStrip = model.hasHistory && width < 580
         let layout = useStrip ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         layout {
@@ -28,11 +28,8 @@ struct PanelView: View {
                 Divider()
             }
             VStack(spacing: 0) {
-                PanelToolbar(model: model, updates: updates,
-                             openSettings: { showSettings(.general) }, openFullView: {
-                                 openFullView()
-                                 dismiss()
-                             }, openAbout: {
+                PanelToolbar(model: model, zoom: zoom, updates: updates,
+                             openSettings: { showSettings(.general) }, openAbout: {
                                  dismiss()
                                  openAbout()
                              })
@@ -47,7 +44,7 @@ struct PanelView: View {
                     .font(.callout)
                     .padding(.horizontal, 14).padding(.vertical, 6)
                 }
-                PanelContent(model: model)
+                PanelContent(model: model, zoom: zoom)
                 Divider()
                 CopyFooter(model: model, previewFocused: $previewFocused, searching: searching)
             }
@@ -89,27 +86,44 @@ struct PanelView: View {
 
 private struct PanelToolbar: View {
     let model: PanelModel
+    let zoom: CanvasZoom
     let updates: (any UpdateChecking)?
     @Environment(\.dismiss) private var dismiss
     let openSettings: () -> Void
-    let openFullView: () -> Void
     let openAbout: () -> Void
     @State private var presentedOffer: UpdateOffer?
     @State private var showingSourceNotice = false
 
+    private var appIcon: some View {
+        Image(nsImage: NSApplication.shared.applicationIconImage)
+            .resizable().interpolation(.high)
+            .frame(width: 26, height: 26)
+    }
+
     var body: some View {
         HStack(spacing: 8) {
-            Image(nsImage: NSApplication.shared.applicationIconImage)
-                .resizable().interpolation(.high)
-                .frame(width: 26, height: 26)
-                .accessibilityHidden(true)
-            Text("Inkpluck").font(.headline)
-            Spacer(minLength: 4)
-            Button(action: openFullView) {
-                Label("Open Full View", systemImage: "arrow.up.left.and.arrow.down.right")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    appIcon.accessibilityHidden(true)
+                    Text("Inkpluck").font(.headline)
+                }
+                .fixedSize()
+                appIcon.accessibilityLabel("Inkpluck")
             }
-            .disabled(model.result == nil)
-            .help("Open this image in a resizable Inkpluck window")
+            .layoutPriority(-1)
+            Spacer(minLength: 4)
+            if model.result != nil, case .idle = model.phase {
+                if model.mode != .transcript || !model.canCopyAll {
+                    CanvasZoomControls(zoom: zoom)
+                }
+                if model.canCopyAll {
+                    Button(model.mode == .transcript ? "Show Image" : "Show Transcript") {
+                        model.changeMode(model.mode == .transcript ? .verify : .transcript)
+                    }
+                    .fixedSize()
+                    .accessibilityIdentifier("toggleTranscript")
+                }
+            }
             if let updates, let offer = presentedOffer ?? updates.availableUpdate {
                 Button { presentedOffer = offer } label: {
                     Label("Update available", systemImage: "arrow.down.circle")
@@ -151,12 +165,6 @@ private struct PanelToolbar: View {
                 }
             }
             Menu {
-                if model.canCopyAll {
-                    Button(model.mode == .transcript ? "Show Image" : "Show Transcript") {
-                        model.changeMode(model.mode == .transcript ? .verify : .transcript)
-                    }
-                    Divider()
-                }
                 Button("Check for Updates…") {
                     if let updates {
                         dismiss()
@@ -189,6 +197,28 @@ private struct PanelToolbar: View {
         } message: {
             Text("To update this copy of Inkpluck, pull the latest code from GitHub and rebuild the app.")
         }
+    }
+}
+
+private struct CanvasZoomControls: View {
+    let zoom: CanvasZoom
+
+    var body: some View {
+        ControlGroup {
+            Button(action: zoom.zoomOut) { Image(systemName: "minus") }
+                .accessibilityLabel("Zoom out").accessibilityIdentifier("zoomOut")
+                .help("Zoom out").keyboardShortcut("-", modifiers: .command)
+            Button(action: zoom.actualSize) {
+                Text(verbatim: "\(zoom.percent)%").monospacedDigit()
+            }
+            .accessibilityLabel("Actual size, current zoom \(zoom.percent) percent").accessibilityIdentifier("actualSize")
+            .help("Actual size (100%)")
+            Button(action: zoom.zoomIn) { Image(systemName: "plus") }
+                .accessibilityLabel("Zoom in").accessibilityIdentifier("zoomIn")
+                .help("Zoom in").keyboardShortcut("=", modifiers: .command)
+        }
+        Button("Fit", action: zoom.fit)
+            .accessibilityIdentifier("fitImage").help("Fit the whole image in the panel")
     }
 }
 
@@ -273,9 +303,9 @@ private struct PanelVisibility: NSViewRepresentable {
     }
 }
 
-struct PanelContent: View {
+private struct PanelContent: View {
     let model: PanelModel
-    var zoom: CanvasZoom?
+    let zoom: CanvasZoom
 
     var body: some View {
         Group {
@@ -434,9 +464,7 @@ private struct SelectionStatus: View {
             } else if !model.canCopyAll {
                 Text("No text found")
             } else if result.fragmentMap == nil || (model.fragments.isEmpty && model.hasSelection) {
-                Button("Show Transcript") { model.changeMode(.transcript) }
-                    .buttonStyle(.link)
-                    .help("Open the transcript when text cannot be highlighted on the image")
+                Text("Use Show Transcript to select text")
             } else {
                 Text("⌘-drag to add")
                     .accessibilityLabel("Drag to select letters. Command-drag to add to your selection.")
@@ -486,7 +514,7 @@ private struct ReadableTranscript: NSViewRepresentable {
         view.copySelection = copySelection
         let ranges = view.selectedRanges.map(\.rangeValue).filter { $0.length > 0 }
         guard view.string != text || ranges != restoredRanges else { return }
-        // Compact and Full View share a selection. Avoid reporting programmatic restores as user edits.
+        // A restored selection must not be reported as a new edit.
         view.delegate = nil
         setTextAndSelection(in: view)
         view.delegate = context.coordinator

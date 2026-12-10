@@ -42,7 +42,7 @@ final class ImageHistory {
     @ObservationIgnored private var sizes: [UUID: Int64] = [:]
     @ObservationIgnored private var editedSizes: [UUID: HistoryStore.DraftSize] = [:]
     @ObservationIgnored private var pauseRequest: UUID?
-    // During a storage change, Full View can keep editing while the writer holds the archive lock.
+    // Defer draft saves while a storage change holds the archive lock.
     @ObservationIgnored private var storageChangesInFlight = 0
     @ObservationIgnored private var deferredDrafts: [UUID: SavedSelection] = [:]
 

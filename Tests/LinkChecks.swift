@@ -179,7 +179,7 @@ enum LinkChecks {
         }
     }
 
-    private static func stage(_ size: CGSize, _ links: [ImageLink], zoom: CanvasZoom? = nil, copy: @escaping (ImageLink) -> Bool = { _ in false }) async throws -> Stage {
+    private static func stage(_ size: CGSize, _ links: [ImageLink], zoom: CanvasZoom = CanvasZoom(), copy: @escaping (ImageLink) -> Bool = { _ in false }) async throws -> Stage {
         let image = NSImage(size: size, flipped: false) { NSColor.white.setFill(); $0.fill(); return true }
         let stage = Stage(SelectionCanvas(image: image, links: links, copyLink: copy, zoom: zoom), size: CGSize(width: 600, height: 400))
         try await waitUntil("canvas") { stage.hasCanvas }
@@ -193,7 +193,7 @@ enum LinkChecks {
         // SwiftUI may give the same view another screenshot.
         func actions() -> Int { (descendant(of: eight.host) { (_: NSImageView) in true }?.accessibilityCustomActions() ?? []).count }
         let offered = actions()
-        (eight.host as? NSHostingView<SelectionCanvas>)?.rootView = SelectionCanvas(image: NSImage(size: CGSize(width: 300, height: 200)))
+        (eight.host as? NSHostingView<SelectionCanvas>)?.rootView = SelectionCanvas(image: NSImage(size: CGSize(width: 300, height: 200)), zoom: CanvasZoom())
         try await waitUntil("another screenshot") { eight.hasCanvas && eight.canvas.sourceSize.width == 300 }
         try check(offered == 16 && actions() == 0 && eight.buttons.visibleButtons.isEmpty, "Another screenshot in the same view starts without buttons or link actions")
 
@@ -244,7 +244,7 @@ enum LinkChecks {
         full.scroll.setMagnification(1, centeredAt: CGPoint(x: 200, y: 2100))
         full.scroll.contentView.scroll(to: CGPoint(x: 0, y: 2234 - full.scroll.contentView.bounds.height))
         full.scroll.reflectScrolledClipView(full.scroll.contentView)
-        guard let frame = full.buttons.visibleButtons.first?.frame else { throw CheckFailure("No button in Full View.") }
+        guard let frame = full.buttons.visibleButtons.first?.frame else { throw CheckFailure("No button in the zoomed image.") }
         let resting = full.buttons.convert(CGPoint(x: frame.midX, y: frame.midY), to: nil)
         let clip = full.scroll.contentView
         let origin = clip.bounds.origin
@@ -322,7 +322,7 @@ enum LinkChecks {
         let link = try unwrap(URL(string: "https://example.com").flatMap { ImageLink(url: $0, letters: letters) })
         var warnings = 0
         let stage = Stage(SelectionCanvas(image: NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height)), fragmentMap: map,
-                                          unlocatedText: { warnings += 1 }, links: [link]), size: CGSize(width: 960, height: 260))
+                                          unlocatedText: { warnings += 1 }, links: [link], zoom: CanvasZoom()), size: CGSize(width: 960, height: 260))
         defer { stage.close() }
         try await waitUntil("canvas") { stage.hasCanvas }
         func gesture(_ type: NSEvent.EventType, _ text: String) throws -> Bool {

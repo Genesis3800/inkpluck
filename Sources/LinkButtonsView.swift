@@ -143,7 +143,7 @@ final class LinkButtonsView: NSView {
         return CGRect(x: square.minX - reach, y: square.minY - reach, width: square.width + 2 * reach, height: square.height + reach)
     }
 
-    /// In Full View a small screenshot can leave room around it for the label.
+    /// A small screenshot can leave room around it for the label.
     private var visibleArea: CGRect {
         guard let clip = enclosingScrollView?.contentView else { return bounds }
         return convert(clip.bounds, from: clip)

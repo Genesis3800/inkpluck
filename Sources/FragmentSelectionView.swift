@@ -34,7 +34,7 @@ final class FragmentSelectionView: NSView {
     var copyFragments: () -> Void = {}
     var cellSelection: CanvasCellSelection? {
         didSet {
-            // Both views edit the same selection. Cancel a drag if its starting state was replaced.
+            // Cancel a drag if its starting selection was replaced.
             guard oldValue?.tableID != cellSelection?.tableID || oldValue?.rows != cellSelection?.rows
                     || oldValue?.columns != cellSelection?.columns else { return }
             cellDrag = nil

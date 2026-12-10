@@ -75,7 +75,7 @@ struct HistorySidebar: View {
                 Label("Manage History…", systemImage: "archivebox")
             }
             .buttonStyle(.link)
-            .font(.caption)
+            .font(.callout)
             .help("Open storage settings")
         }
         .padding(horizontal ? 8 : 10)

@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Keeps a native insertion point and text undo while compact and Full View share the edited string.
+/// Edits the copy preview with a native insertion point and text undo.
 struct CopyPreviewField: View {
     let model: PanelModel
     @Binding var focused: Bool
@@ -123,7 +123,7 @@ private final class PreviewTextView: NSTextView {
         scrollRangeToVisible(selectedRange())
     }
 
-    // A second window or a new image can update the model before SwiftUI refreshes this editor.
+    // The current image or selection can change before SwiftUI refreshes this editor.
     private func hasCurrentSource() -> Bool {
         guard let model, model.canEditCopyPreview,
               source == PreviewSource(model), synchronizedText.utf8.elementsEqual(model.selectionText.utf8) else {

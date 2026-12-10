@@ -71,33 +71,27 @@ enum DocumentInteractionChecks {
         try copyShortcut(in: panel, clipboard: board, expected: "Full day\tWeekend\n" + original, label: "Only the selected headings")
         model.setIncludesTableHeaders(false)
 
-        let fullHost = NSHostingView(rootView: FullImageView(model: model).environment(\.accessibilityEnabled, true))
-        let full = InkpluckWindow(contentRect: CGRect(x: -16000, y: -16000, width: 900, height: 640),
-                                  styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-        full.contentView = fullHost
-        full.orderBack(nil)
-        defer { full.orderOut(nil) }
         func priceField() -> NSTextField? {
-            fullHost.layoutSubtreeIfNeeded()
-            return descendant(of: fullHost) { (field: NSTextField) in field.isEditable && field.stringValue == "$160" }
+            host.layoutSubtreeIfNeeded()
+            return descendant(of: host) { (field: NSTextField) in field.isEditable && field.stringValue == "$160" }
         }
-        try await waitUntil("editable price cell in Full View") { priceField() != nil }
-        guard let field = priceField(), full.makeFirstResponder(field), let editor = field.currentEditor() as? NSTextView else {
+        try await waitUntil("editable price cell in the panel") { priceField() != nil }
+        guard let field = priceField(), panel.makeFirstResponder(field), let editor = field.currentEditor() as? NSTextView else {
             throw CheckFailure("Could not edit the price cell.")
         }
         editor.insertText("$165", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-        try await pressButton("copyTable", in: fullHost)
+        try await pressButton("copyTable", in: host)
         let corrected = original.replacingOccurrences(of: "$160", with: "$165")
         try check(board.string(forType: .string) == corrected,
                   "Copy Table includes the active cell edit and keeps the cell in its source column")
-        try await pressButton("copyTable", in: host)
-        try check(board.string(forType: .string) == corrected, "Compact and Full View share the edited cells")
         try await pressButton("selectTableCells", in: host)
         try check(!model.isSelectingCells, "Leaving cell mode restores ordinary screenshot selection")
-        try await checkParagraph(in: host, fullHost: fullHost, model: model, clipboard: board)
+        try await PanelZoomChecks.pressZoomSegment("actualSize", in: host)
+        try await waitUntil("previous image at 100%") { surface.enclosingScrollView?.magnification == 1 }
+        try await checkParagraph(in: host, model: model, clipboard: board)
     }
 
-    private static func checkParagraph(in host: NSView, fullHost: NSView, model: PanelModel, clipboard: NSPasteboard) async throws {
+    private static func checkParagraph(in host: NSView, model: PanelModel, clipboard: NSPasteboard) async throws {
         let url = URL(fileURLWithPath: "Tests/Fixtures/wrapped-paragraphs.png")
         let bytes = try Data(contentsOf: url)
         let previous = model.result?.image
@@ -107,9 +101,12 @@ enum DocumentInteractionChecks {
         }
         host.layoutSubtreeIfNeeded()
         guard let result = model.result, let firstLine = result.fragmentMap?.firstTextBounds,
-              let surface: NSImageView = descendant(of: host, matching: { $0.image === result.image }) else {
+              let surface: NSImageView = descendant(of: host, matching: { $0.image === result.image }),
+              let viewport = surface.enclosingScrollView else {
             throw CheckFailure("Missing paragraph selection surface.")
         }
+        let fit = min(viewport.bounds.width / result.image.size.width, viewport.bounds.height / result.image.size.height)
+        try check(fit < 1 && abs(viewport.magnification - fit) < 0.01, "Changing history images starts the next screenshot at Fit")
         // Four printed lines at x=48, separated into two paragraphs in the fixture.
         let lastWidth = ("trip takes about an hour." as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 32)]).width
         try await drag(in: surface, image: result.image, from: CGPoint(x: firstLine.minX, y: firstLine.midY),
@@ -128,25 +125,23 @@ enum DocumentInteractionChecks {
             }
             return (element.accessibilityChildren?() ?? []).contains { hasNotice(text, in: $0 as AnyObject, within: bounds) }
         }
-        func checkFooters(_ message: String, alongside button: String) async throws {
-            try await waitUntil("visible and accessible \(message) alongside \(button) in both views") {
-                [host, fullHost].allSatisfy { view in
-                    view.layoutSubtreeIfNeeded()
-                    guard let bounds = view.window?.convertToScreen(view.convert(view.bounds, to: nil)) else { return false }
-                    return hasNotice(message, in: view, within: bounds) && accessibilityButton(button, in: view) != nil
-                }
+        func checkFooter(_ message: String, alongside button: String) async throws {
+            try await waitUntil("visible and accessible \(message) alongside \(button)") {
+                host.layoutSubtreeIfNeeded()
+                guard let bounds = host.window?.convertToScreen(host.convert(host.bounds, to: nil)) else { return false }
+                return hasNotice(message, in: host, within: bounds) && accessibilityButton(button, in: host) != nil
             }
             try check(host.fittingSize == panelSize, "The compact panel keeps its size while showing " + message)
         }
         model.reportUnlocatedText()
-        try await checkFooters("Part of that text couldn’t be located. Use Show Transcript.", alongside: "joinWrappedLines")
+        try await checkFooter("Part of that text couldn’t be located. Use Show Transcript.", alongside: "joinWrappedLines")
         try await pressButton("joinWrappedLines", in: host)
         let paragraphs = model.selectionText.split(separator: "\n", omittingEmptySubsequences: true)
         try check(paragraphs.count == 2 && paragraphs[0].contains("path stays dry") &&
                   paragraphs[1].contains("return trip takes") && clipboard.changeCount == changeCount,
                   "Join Wrapped Lines reflows both recognized paragraphs in the editable preview")
         model.copy(all: false)
-        try await checkFooters("Copied selection.", alongside: "undoJoinWrappedLines")
+        try await checkFooter("Copied selection.", alongside: "undoJoinWrappedLines")
         try check(clipboard.string(forType: .string) == model.selectionText,
                   "Copy Selection writes precisely the joined preview")
         try await pressButton("undoJoinWrappedLines", in: host)

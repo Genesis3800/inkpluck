@@ -127,7 +127,7 @@ enum HistoryFlowChecks {
         var selected: [String] = []
         var warnings = 0
         let host = NSHostingView(rootView: SelectionCanvas(image: image, fragmentMap: map, commitFragment: { span, _ in selected.append(span.text) },
-                                                           unlocatedText: { warnings += 1 }))
+                                                           unlocatedText: { warnings += 1 }, zoom: CanvasZoom()))
         let panel = NSPanel(contentRect: CGRect(x: -16000, y: -16000, width: 640, height: 200),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.contentView = host
@@ -249,7 +249,7 @@ enum HistoryFlowChecks {
         try await waitUntil("new screenshot") { shows(violet) }
         try check(model.filteredHistoryEntries.map(\.id) == [violet, amber],
                   "Opening the panel shows the new screenshot, and an old search no longer hides it")
-        let copper = try await copy("COPPER MEADOW", to: board, in: model)
+        _ = try await copy("COPPER MEADOW", to: board, in: model)
         try await Task.sleep(for: .milliseconds(300))
         try check(shows(violet), "A copy made while the panel is open leaves the image on display alone")
         model.dismissed()
@@ -269,14 +269,6 @@ enum HistoryFlowChecks {
         }
         try check(model.result?.analysis.transcript.contains("SILVER") == true, "A copy still being saved appears as soon as it is ready")
 
-        model.setFullViewOpen(true)
-        model.dismissed()
-        let ivory = try await copy("IVORY SUMMIT", to: board, in: model)
-        model.opened()
-        try await Task.sleep(for: .milliseconds(300))
-        try check(!shows(ivory) && !shows(copper) && model.result?.analysis.transcript.contains("SILVER") == true,
-                  "An open Full View keeps its image")
-        model.setFullViewOpen(false)
         await model.finishHistory()
 
         // After an update the user returns to the edit in progress, even if a screenshot arrived meanwhile.

@@ -221,7 +221,7 @@ struct FragmentCopyChecks {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = PanelModel(pasteboard: clipboard, historyStore: HistoryStore(directory: directory))
-        let panel = NSPanel(contentRect: NSRect(x: -16000, y: -16000, width: 428, height: 240),
+        let panel = GestureTestPanel(contentRect: NSRect(x: -16000, y: -16000, width: 428, height: 240),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         let host = NSHostingView(rootView: PanelView(model: model).environment(\.accessibilityEnabled, true))
         panel.contentView = host
@@ -281,7 +281,7 @@ struct FragmentCopyChecks {
         model.copy(all: true)
         try check(clipboard.string(forType: .string) == result.analysis.transcript,
                   "Copy All keeps the complete original transcript")
-        try await FullViewChecks.run(model: model, clipboard: clipboard, result: result, compactHost: host)
+        try await PanelZoomChecks.run(model: model, clipboard: clipboard, result: result, panel: panel, host: host)
         let editedKeyID = model.fragments[1].id
         model.dismissed()
         model.opened()
@@ -364,10 +364,10 @@ struct FragmentCopyChecks {
         oldEditor.insertText("stale", replacementRange: NSRange(location: 0, length: 1))
         try check(model.selectionText == "KEY", "A stale editor cannot overwrite a replacement selection")
         let sharedEditor = try await focusPreview(in: host, showing: "KEY")
-        model.editCopyPreview("an edit from the other view")
+        model.editCopyPreview("a newer preview edit")
         sharedEditor.insertText("old", replacementRange: NSRange(location: 0, length: 1))
-        try check(model.selectionText == "an edit from the other view",
+        try check(model.selectionText == "a newer preview edit",
                   "A stale editor cannot overwrite a newer edit to the same fragments")
-        try await FullViewChecks.transcript(model: model, clipboard: clipboard, panel: panel, host: host)
+        try await PanelZoomChecks.transcript(model: model, clipboard: clipboard, panel: panel, host: host)
     }
 }

@@ -88,7 +88,6 @@ final class PanelModel {
     private let recognizeDocument: @Sendable (CGImage, Bool) async throws -> DocumentLayout
     private let openAddress: (URL) -> Bool
     @ObservationIgnored private var panelVisible = false
-    @ObservationIgnored private var fullViewOpen = false
     @ObservationIgnored private var restoringAfterUpdate = false
     // A screenshot newer than this one is what the user has come to see.
     @ObservationIgnored private var newestSeen: Date?
@@ -372,7 +371,7 @@ final class PanelModel {
     }
 
     private func showHistory() {
-        guard panelVisible || fullViewOpen || restoringAfterUpdate, !clearingHistory, let history else { return }
+        guard panelVisible || restoringAfterUpdate, !clearingHistory, let history else { return }
         if let copied = newScreenshot {
             show(copied)
             return
@@ -385,7 +384,7 @@ final class PanelModel {
 
     /// A screenshot copied while the panel was closed replaces the one on display, whose edits are already saved.
     private var newScreenshot: UUID? {
-        guard panelVisible, !fullViewOpen, !restoringAfterUpdate, let followsCopiesUntil, let newestSeen,
+        guard panelVisible, !restoringAfterUpdate, let followsCopiesUntil, let newestSeen,
               let newest = history?.entries.first, newest.thumbnail != nil, newest.date > newestSeen, newest.date <= followsCopiesUntil,
               newest.id != activeHistoryID, newest.id != loadingHistoryID else { return nil }
         // Text on an image that isn't in history exists only in the editor.
@@ -648,20 +647,7 @@ final class PanelModel {
         if let newest = history?.entries.first { newestSeen = newest.date }
         // A forgotten search would hide the next screenshot.
         historySearch?.query = ""
-        cancelWorkIfHidden()
-    }
-
-    func setFullViewOpen(_ open: Bool) {
-        fullViewOpen = open
-        if open {
-            prepareFragmentsIfNeeded()
-        } else {
-            cancelWorkIfHidden()
-        }
-    }
-
-    private func cancelWorkIfHidden() {
-        guard !panelVisible, !fullViewOpen, !restoringAfterUpdate else { return }
+        guard !restoringAfterUpdate else { return }
         invalidateWork()
         geometryTask?.cancel()
         geometryTask = nil
