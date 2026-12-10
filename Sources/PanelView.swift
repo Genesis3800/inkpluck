@@ -172,9 +172,9 @@ private struct PanelToolbar: View {
                 .disabled(updates?.canCheck == false && updates?.availableUpdate == nil)
                 Button("Settings…", action: openSettings)
                     .keyboardShortcut(",", modifiers: .command)
-                Button("About Inkpluck", action: openAbout)
+                Button("About", action: openAbout)
                 Divider()
-                Button("Quit Inkpluck") { NSApp.terminate(nil) }
+                Button("Quit") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
             } label: {
                 Image(systemName: "ellipsis.circle")
