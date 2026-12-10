@@ -13,12 +13,17 @@ struct DocumentLine: Sendable {
 struct DocumentLayout: Sendable {
     var formatting = ParagraphFormatting(paragraphs: [])
     var tables: [DocumentTable] = []
+    /// The lines that can hold a web address. Only placing the links needs them.
+    var lines: LinkReading = []
+    /// QR codes that hold a web address.
+    var codes: [ImageLink] = []
 
     @concurrent
     static func recognize(in pixels: CGImage) async throws -> Self {
         let size = CGSize(width: pixels.width, height: pixels.height)
         var request = RecognizeDocumentsRequest()
-        request.barcodeDetectionOptions.enabled = false
+        request.barcodeDetectionOptions.enabled = true
+        request.barcodeDetectionOptions.symbologies = [.qr, .microQR]
         let documents = try await request.perform(on: pixels, orientation: .up)
         var layout = Self()
         var paragraphs: [[DocumentLine]] = []
@@ -36,9 +41,45 @@ struct DocumentLayout: Sendable {
                 try Task.checkCancellation()
                 if let table = DocumentTable(table, imageSize: size) { layout.tables.append(table) }
             }
+            for line in document.text.lines {
+                try Task.checkCancellation()
+                guard let text = line.topCandidates(1).first, text.string.contains(".") || text.string.contains("://"),
+                      let boxes = letters(in: text, imageSize: size) else { continue }
+                layout.lines.append((text.string, boxes))
+            }
+            for code in document.barcodes {
+                try Task.checkCancellation()
+                let bounds = code.boundingBox.toImageCoordinates(size, origin: .upperLeft).intersection(CGRect(origin: .zero, size: size))
+                if let payload = code.payloadString, let url = await ImageLinks.webAddress(inCode: payload),
+                   let link = ImageLink(url: url, letters: [bounds]) { layout.codes.append(link) }
+            }
         }
         layout.formatting = ParagraphFormatting(paragraphs: paragraphs)
         return layout
+    }
+
+    /// A box for each character. This reader locates single characters in Chinese and Japanese. Elsewhere each one gets the
+    /// box of its whole word, so they share its width. Sometimes the reader joins two words and then gives a line's boxes to
+    /// the wrong ones. Letters in one word look several times as wide as in another, and the line is no use.
+    private static func letters(in text: RecognizedText, imageSize: CGSize) -> [CGRect]? {
+        func box(_ range: Range<String.Index>) -> CGRect {
+            text.boundingBox(for: range)?.boundingBox.toImageCoordinates(imageSize, origin: .upperLeft) ?? .null
+        }
+        var words: [[CGRect]] = []
+        var widths: [CGFloat] = []
+        for word in text.string.split(omittingEmptySubsequences: false, whereSeparator: \.isWhitespace) {
+            let letters = word.indices.map { $0..<word.index(after: $0) }
+            let whole = word.isEmpty ? .null : box(word.startIndex..<word.endIndex)
+            guard let first = letters.first, box(first) == whole else {
+                words.append(letters.map(box))
+                continue
+            }
+            let width = whole.width / CGFloat(letters.count)
+            words.append(letters.indices.map { CGRect(x: whole.minX + CGFloat($0) * width, y: whole.minY, width: width, height: whole.height) })
+            if letters.count > 4, whole.width > whole.height { widths.append(width) }
+        }
+        if let narrowest = widths.min(), let widest = widths.max(), widest > narrowest * 3 { return nil }
+        return Array(words.joined(separator: [.null]))
     }
 
     /// macOS compiles this model the first time an app uses it, which can take most of a minute and repeats

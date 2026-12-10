@@ -4,7 +4,7 @@
 
 # Inkpluck
 
-Search screenshots by their text. Select and edit text in any order, join wrapped lines into paragraphs, or copy selected cells into a spreadsheet. Recognition runs on your Mac.
+Search screenshots by their text. Select and edit text in any order, join wrapped lines into paragraphs, copy selected cells into a spreadsheet, or copy and open links. Recognition runs on your Mac.
 
 > [!NOTE]
 > Requires **macOS 26 or later on Apple silicon**.

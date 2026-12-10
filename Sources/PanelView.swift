@@ -321,7 +321,10 @@ struct PanelContent: View {
                                             resize: { table, original, rows, columns in
                                                 guard model.result?.image === result.image else { return }
                                                 model.resizeCells(tableID: table, replacingRows: original, rows: rows, columns: columns)
-                                            }) : nil, zoom: zoom)
+                                            }) : nil,
+                                        links: model.links,
+                                        copyLink: { model.result?.image === result.image && model.copyLink($0) },
+                                        openLink: { model.result?.image === result.image && model.openLink($0) }, zoom: zoom)
                     }
                 } else {
                     VStack(spacing: 7) {

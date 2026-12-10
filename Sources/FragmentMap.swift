@@ -34,6 +34,8 @@ struct FragmentMap: Sendable {
         }
         fileprivate let size: CGSize
         fileprivate let lines: [Line]
+        /// Everything that was read, including the letters that can't be selected.
+        var rawLines: [(text: String, boxes: [CGRect])] { lines.map { ($0.text, $0.boxes) } }
     }
 
     @concurrent
@@ -156,6 +158,14 @@ extension FragmentMap {
         }
         guard let firstLine else { return nil }
         return FragmentSpan(range: range, text: String(characters[range]), boxes: boxes, firstLine: firstLine)
+    }
+
+    /// The stretch of each line that a range covers, across any letters in it that have no position.
+    func extent(of range: Range<Int>) -> [CGRect] {
+        lines.compactMap { line in
+            let bounds = range.clamped(to: line.start..<line.end).reduce(CGRect.null) { $0.union(line.boxes[$1 - line.start]) }
+            return bounds.isNull ? nil : bounds
+        }
     }
 
     /// Whether a range holds letters whose position, and so whose reading, can't be trusted.

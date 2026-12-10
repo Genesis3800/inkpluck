@@ -19,8 +19,12 @@ struct CanvasCellSelection {
 final class FragmentSelectionView: NSView {
     var map: FragmentMap?
     var sourceSize = CGSize.zero
+    weak var linkButtons: LinkButtonsView?
     var highlights: [FragmentHighlight] = [] {
-        didSet { needsDisplay = true }
+        didSet {
+            needsDisplay = true
+            linkButtons?.refresh()
+        }
     }
     var unmappedAddition: () -> Void = {}
     var unlocatedText: () -> Void = {}
@@ -46,6 +50,9 @@ final class FragmentSelectionView: NSView {
         var moved = false
         var lastEnd: Int?
         var span: FragmentSpan?
+        /// In image pixels. Links react to these even where the letters can't be selected.
+        var extent: [CGRect] = []
+        var pointer = CGPoint.zero
     }
     private var drag: Drag?
     private typealias Cell = (row: Int, column: Int)
@@ -76,7 +83,7 @@ final class FragmentSelectionView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     // The NSImageView scales its centered image proportionally; OCR coordinates are bitmap pixels.
-    private var imageRect: CGRect {
+    var imageRect: CGRect {
         guard sourceSize.width > 0, sourceSize.height > 0 else { return .zero }
         let scale = min(bounds.width / sourceSize.width, bounds.height / sourceSize.height)
         let size = CGSize(width: sourceSize.width * scale, height: sourceSize.height * scale)
@@ -162,13 +169,16 @@ final class FragmentSelectionView: NSView {
             guard crossedCaret || movement >= 2 else { return }
             current.moved = true
         }
+        current.pointer = pixels(at: point)
         if let end, end != current.lastEnd {
             current.lastEnd = end
             let range = min(current.anchor, end)..<max(current.anchor, end)
             current.span = map.span(in: range)
+            current.extent = map.extent(of: range)
         }
         drag = current
         needsDisplay = true
+        linkButtons?.refresh()
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -197,6 +207,16 @@ final class FragmentSelectionView: NSView {
         drag = nil
         cellDrag = nil
         needsDisplay = true
+        linkButtons?.refresh()
+    }
+
+    /// Whether the selection reaches any letter of a link. A drag counts as soon as it gets there.
+    func covers(_ link: ImageLink) -> Bool {
+        if let drag, drag.moved {
+            if link.bounds.contains(drag.pointer) || drag.extent.contains(where: link.isTouched) { return true }
+            if !drag.appending { return false } // It replaces the selection.
+        }
+        return highlights.contains { $0.span.boxes.contains(where: link.isTouched) }
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -237,8 +257,11 @@ final class FragmentSelectionView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard hasCopyTarget else { return nil }
         let menu = NSMenu()
+        let linkItems = linkButtons?.menuItems(for: event) ?? []
+        linkItems.forEach(menu.addItem)
+        guard hasCopyTarget else { return linkItems.isEmpty ? nil : menu }
+        if !linkItems.isEmpty { menu.addItem(.separator()) }
         if let highlight = highlight(at: convert(event.locationInWindow, from: nil)) {
             let remove = menu.addItem(withTitle: "Remove Fragment", action: #selector(removeTarget(_:)), keyEquivalent: "")
             remove.representedObject = highlight.id
@@ -271,9 +294,9 @@ final class FragmentSelectionView: NSView {
     }
 
     // One screen point expressed in the magnified document's coordinates.
-    private var unit: CGFloat { 1 / max(0.0001, convert(CGSize(width: 1, height: 1), to: nil).width) }
+    var unit: CGFloat { 1 / max(0.0001, convert(CGSize(width: 1, height: 1), to: nil).width) }
 
-    private func region(for box: CGRect, image: CGRect) -> CGRect {
+    func region(for box: CGRect, image: CGRect) -> CGRect {
         let scale = image.width / sourceSize.width
         return CGRect(x: image.minX + box.minX * scale, y: image.minY + box.minY * scale,
                       width: box.width * scale, height: box.height * scale)

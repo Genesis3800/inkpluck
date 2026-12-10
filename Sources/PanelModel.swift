@@ -42,6 +42,7 @@ final class PanelModel {
         let pixels: CGImage
         let analysis: Recognition
         var geometry: Geometry
+        var links = ImageLinks()
         var document: DocumentLayout?
 
         var preparingFragments: Bool {
@@ -61,6 +62,7 @@ final class PanelModel {
     /// What Vision found in a screenshot the user has already opened.
     private struct Located {
         let map: FragmentMap?
+        let links: ImageLinks
         var document: DocumentLayout?
     }
 
@@ -84,6 +86,7 @@ final class PanelModel {
     private let history: ImageHistory?
     private let pasteboard: NSPasteboard
     private let recognizeDocument: @Sendable (CGImage) async throws -> DocumentLayout
+    private let openAddress: (URL) -> Bool
     @ObservationIgnored private var panelVisible = false
     @ObservationIgnored private var fullViewOpen = false
     @ObservationIgnored private var restoringAfterUpdate = false
@@ -109,9 +112,11 @@ final class PanelModel {
     @ObservationIgnored private var confirmation: Task<Void, Never>?
 
     init(pasteboard: NSPasteboard = .general, historyStore: HistoryStore? = nil,
-         recognizeDocument: @escaping @Sendable (CGImage) async throws -> DocumentLayout = DocumentLayout.recognize(in:)) {
+         recognizeDocument: @escaping @Sendable (CGImage) async throws -> DocumentLayout = DocumentLayout.recognize(in:),
+         openAddress: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         self.pasteboard = pasteboard
         self.recognizeDocument = recognizeDocument
+        self.openAddress = openAddress
         self.history = historyStore.map { ImageHistory(store: $0, pasteboard: pasteboard) }
         self.history?.onHistoryCleared = { [weak self] removed, clearAll in
             self?.discardRemovedImages(removed, clearAll: clearAll)
@@ -737,7 +742,8 @@ final class PanelModel {
                 let earlier = located.last { $0.id == id }?.found
                 let geometry: Result.Geometry = if analysis.transcript.isEmpty { .ready(nil) }
                     else if let earlier { .ready(earlier.map) } else { .pending }
-                result = Result(image: image, pixels: pixels, analysis: analysis, geometry: geometry, document: earlier?.document)
+                result = Result(image: image, pixels: pixels, analysis: analysis, geometry: geometry,
+                                links: earlier?.links ?? ImageLinks(), document: earlier?.document)
                 if restoreImageRangesIfPossible() { saveDraft() }
                 prepareFragmentsIfNeeded()
                 cancelReading() // Nothing claims it when the image has no text.
@@ -775,11 +781,14 @@ final class PanelModel {
         let started = reading?.pixels === pixels ? reading?.task : nil
         if started != nil { reading = nil }
         geometryTask = Task(name: "Locate selectable characters") { [weak self] in
-            let map = try? await Self.locate(in: pixels, transcript: transcript, started: started)
+            let found = try? await Self.locate(in: pixels, transcript: transcript, started: started)
             guard !Task.isCancelled, let self, self.result?.pixels === pixels else { return }
-            self.result?.geometry = .ready(map?.isEmpty == false ? map : nil)
+            self.result?.geometry = .ready(found?.map.isEmpty == false ? found?.map : nil)
             self.geometryTask = nil
-            if map != nil { self.remember(Located(map: self.result?.fragmentMap)) }
+            if let links = found?.links {
+                self.result?.links = links
+                self.remember(Located(map: self.result?.fragmentMap, links: links))
+            }
             if self.restoreImageRangesIfPossible() { self.saveDraft() }
             self.prepareDocumentIfNeeded()
         }
@@ -790,22 +799,32 @@ final class PanelModel {
         guard documentTask == nil, let result, !result.preparingFragments, result.document == nil else { return }
         let pixels = result.pixels
         documentTask = Task(name: "Read screenshot document structure", priority: .utility) { [weak self, recognizeDocument] in
-            let document = try? await recognizeDocument(pixels)
+            var document = try? await recognizeDocument(pixels)
+            let links = if let document { await Self.complete(result.links, with: document) } else { result.links }
+            document?.lines = []
             guard !Task.isCancelled, let self, self.result?.pixels === pixels else { return }
             self.result?.document = document ?? DocumentLayout()
+            self.result?.links = links
             self.documentTask = nil
             // Locating characters can fail. Remember tables only alongside a real result, so the next opening tries again.
             let isLocated = result.analysis.transcript.isEmpty || self.located.contains { $0.id == self.activeHistoryID }
-            if let document, isLocated { self.remember(Located(map: self.result?.fragmentMap, document: document)) }
+            if let document, isLocated { self.remember(Located(map: self.result?.fragmentMap, links: links, document: document)) }
         }
     }
 
-    @concurrent private static func locate(in pixels: CGImage, transcript: String,
-                                           started: Task<FragmentMap.Reading, any Error>?) async throws -> FragmentMap {
+    @concurrent private static func complete(_ links: ImageLinks, with document: DocumentLayout) async -> ImageLinks {
+        var links = links
+        links.complete(with: document)
+        return links
+    }
+
+    @concurrent private static func locate(in pixels: CGImage, transcript: String, started: Task<FragmentMap.Reading, any Error>?)
+        async throws -> (map: FragmentMap, links: ImageLinks) {
         try await withTaskCancellationHandler {
             let reading = if let started { try await started.value } else { try await FragmentMap.read(pixels) }
             try Task.checkCancellation()
-            return reading.map(referenceText: transcript)
+            async let links = ImageLinks(transcript: transcript, lines: reading.rawLines)
+            return (reading.map(referenceText: transcript), await links)
         } onCancel: { started?.cancel() }
     }
 
@@ -848,8 +867,25 @@ final class PanelModel {
         writeToPasteboard(string, confirmation: "Copied selection.")
     }
 
-    private func writeToPasteboard(_ string: String, confirmation message: String, tabular: Bool = false) {
-        guard !string.isEmpty || tabular else { return }
+    /// Links have buttons on the image, except while its cells are being selected.
+    var links: [ImageLink] { isSelectingCells ? [] : result?.links.placed ?? [] }
+
+    func copyLink(_ link: ImageLink) -> Bool {
+        guard case .idle = phase else { return false }
+        return writeToPasteboard(link.url.absoluteString, confirmation: "Copied link.")
+    }
+
+    func openLink(_ link: ImageLink) -> Bool {
+        guard case .idle = phase else { return false }
+        clearNotice()
+        let opened = openAddress(link.url)
+        if !opened { notice = "Couldn’t open the link. Copy it instead." }
+        return opened
+    }
+
+    @discardableResult
+    private func writeToPasteboard(_ string: String, confirmation message: String, tabular: Bool = false) -> Bool {
+        guard !string.isEmpty || tabular else { return false }
         clearNotice()
         let item = NSPasteboardItem()
         item.setString(string, forType: .string)
@@ -857,7 +893,7 @@ final class PanelModel {
         pasteboard.clearContents()
         guard pasteboard.writeObjects([item]) else {
             notice = "Couldn’t write to the clipboard. Try copying again."
-            return
+            return false
         }
         lastClipboardVersion = pasteboard.changeCount
         notice = message
@@ -866,6 +902,7 @@ final class PanelModel {
             guard !Task.isCancelled else { return }
             self?.notice = nil
         }
+        return true
     }
 }
 

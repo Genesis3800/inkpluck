@@ -171,6 +171,8 @@ struct FragmentCopyChecks {
                                                        directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "flow" {
                     try await HistoryFlowChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "links" {
+                    try await LinkChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "document" {
                     try await TableChecks.run()
                     try await ParagraphChecks.run()

@@ -14,6 +14,9 @@ struct SelectionCanvas: NSViewRepresentable {
     var unmappedAddition: () -> Void = {}
     var unlocatedText: () -> Void = {}
     var cellSelection: CanvasCellSelection?
+    var links: [ImageLink] = []
+    var copyLink: (ImageLink) -> Bool = { _ in false }
+    var openLink: (ImageLink) -> Bool = { _ in false }
     var zoom: CanvasZoom?
 
     func makeNSView(context: Context) -> SelectionScrollView {
@@ -33,6 +36,8 @@ struct SelectionCanvas: NSViewRepresentable {
         view.fragments.unmappedAddition = {}
         view.fragments.unlocatedText = {}
         view.fragments.cellSelection = nil
+        view.linkButtons.copyLink = { _ in false }
+        view.linkButtons.openLink = { _ in false }
     }
 }
 
@@ -61,7 +66,8 @@ private final class ImageClipView: NSClipView {
 @MainActor
 final class SelectionScrollView: NSScrollView {
     private let screenshot = NSImageView()
-    let fragments = FragmentSelectionView()
+    let fragments: FragmentSelectionView
+    let linkButtons: LinkButtonsView
     private weak var controls: CanvasZoom?
     private enum Framing { case opening, fit, manual }
     private var framing: Framing = .opening
@@ -70,6 +76,9 @@ final class SelectionScrollView: NSScrollView {
     private var lastReportedPercent: Int?
 
     override init(frame: CGRect) {
+        let fragments = FragmentSelectionView()
+        self.fragments = fragments
+        linkButtons = LinkButtonsView(canvas: fragments)
         super.init(frame: frame)
         borderType = .noBorder
         drawsBackground = false
@@ -89,6 +98,10 @@ final class SelectionScrollView: NSScrollView {
         fragments.frame = screenshot.bounds
         fragments.autoresizingMask = [.width, .height]
         screenshot.addSubview(fragments)
+        fragments.linkButtons = linkButtons
+        linkButtons.frame = screenshot.bounds
+        linkButtons.autoresizingMask = [.width, .height]
+        screenshot.addSubview(linkButtons)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -109,6 +122,7 @@ final class SelectionScrollView: NSScrollView {
             lastViewport = .zero
             lastReportedPercent = nil
             fragments.cancelGesture()
+            linkButtons.reset()
             screenshot.image = canvas.image
             if expanded {
                 // One document unit per bitmap pixel keeps zoom, OCR rectangles and hit testing aligned.
@@ -125,9 +139,10 @@ final class SelectionScrollView: NSScrollView {
             screenshot.setAccessibilityHelp(canvas.cellSelection == nil ? "Drag to select text, or Command-drag to add another selection." :
                                                "Drag across cells or resize a corner. Command-drag to add rows in the same columns.")
         }
-        if fragments.highlights != highlights {
+        if newImage || fragments.highlights != highlights || linkButtons.links != canvas.links {
             fragments.highlights = highlights
-            screenshot.setAccessibilityCustomActions(fragments.removalActions())
+            linkButtons.links = canvas.links
+            screenshot.setAccessibilityCustomActions(fragments.removalActions() + linkButtons.linkActions())
         }
         fragments.beginTextInteraction = canvas.beginTextInteraction
         fragments.commitFragment = canvas.commitFragment
@@ -135,6 +150,8 @@ final class SelectionScrollView: NSScrollView {
         fragments.copyFragments = canvas.copyFragments
         fragments.unmappedAddition = canvas.unmappedAddition
         fragments.unlocatedText = canvas.unlocatedText
+        linkButtons.copyLink = canvas.copyLink
+        linkButtons.openLink = canvas.openLink
         if expanded && framing == .opening {
             if let selection = canvas.cellSelection, let table = selection.tables.first(where: { $0.id == selection.tableID }),
                let row = selection.rows.min(), table.rows.indices.contains(row), let columns = selection.columns {
@@ -218,11 +235,13 @@ final class SelectionScrollView: NSScrollView {
     override func magnify(with event: NSEvent) {
         if controls != nil { framing = .manual }
         super.magnify(with: event)
+        linkButtons.refresh()
         reportZoom()
     }
 
     override func reflectScrolledClipView(_ clipView: NSClipView) {
         super.reflectScrolledClipView(clipView)
+        linkButtons.refresh()
         reportZoom()
     }
 
