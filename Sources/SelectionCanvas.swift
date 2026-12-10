@@ -16,6 +16,8 @@ struct SelectionCanvas: NSViewRepresentable {
     var links: [ImageLink] = []
     var copyLink: (ImageLink) -> Bool = { _ in false }
     var openLink: (ImageLink) -> Bool = { _ in false }
+    /// Pixels per point at the size the picture had on screen. The zoom calls that size 100%.
+    var pixelsPerPoint: CGFloat = 1
     let zoom: CanvasZoom
 
     func makeNSView(context: Context) -> SelectionScrollView {
@@ -64,7 +66,8 @@ final class CanvasZoom {
     }
 
     func fit() { view?.fitImage() }
-    func actualSize() { view?.zoom(to: 1) }
+    /// The size the picture had on screen.
+    func actualSize() { if let view { view.zoom(to: 1 / view.pixelsPerPoint) } }
     func zoomIn() { if let view { view.zoom(to: view.magnification * 1.25) } }
     func zoomOut() { if let view { view.zoom(to: view.magnification / 1.25) } }
 }
@@ -105,6 +108,7 @@ final class SelectionScrollView: NSScrollView {
     }
     private var lastViewport = CGSize.zero
     private var lastReportedPercent: Int?
+    fileprivate var pixelsPerPoint: CGFloat = 1
 
     override init(frame: CGRect) {
         let fragments = FragmentSelectionView()
@@ -156,6 +160,10 @@ final class SelectionScrollView: NSScrollView {
             screenshot.setFrameSize(canvas.image.size)
         }
         fragments.sourceSize = canvas.image.size
+        if pixelsPerPoint != canvas.pixelsPerPoint {
+            pixelsPerPoint = max(0.01, canvas.pixelsPerPoint)
+            lastReportedPercent = nil
+        }
         fragments.map = canvas.fragmentMap
         let changingTool = (fragments.cellSelection == nil) != (canvas.cellSelection == nil)
         if changingTool { fragments.cancelGesture() }
@@ -238,7 +246,7 @@ final class SelectionScrollView: NSScrollView {
 
     private func reportZoom() {
         guard let controls else { return }
-        let percent = Int((magnification * 100).rounded())
+        let percent = Int((magnification * pixelsPerPoint * 100).rounded())
         guard percent != lastReportedPercent else { return }
         lastReportedPercent = percent
         // AppKit can report a change from inside updateNSView or layout.

@@ -27,6 +27,7 @@ xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 "$scratch/fragment-checks" Tests/Fixtures/three-words.png "$scratch/flow" flow
 "$scratch/fragment-checks" Tests/Fixtures/three-words.png "$scratch/document" document
 "$scratch/fragment-checks" Tests/Fixtures/three-words.png "$scratch/links" links
+"$scratch/fragment-checks" Tests/Fixtures/three-words.png "$scratch/zoom" zoom
 "$scratch/fragment-checks" Tests/Fixtures/three-words.png "$scratch/copy-image" copy-image
 "$scratch/fragment-checks" Tests/Fixtures/three-words.png "$scratch/reader" reader
 "$scratch/fragment-checks" Tests/Fixtures/three-words.png "$scratch/readings" readings

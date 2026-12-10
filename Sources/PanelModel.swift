@@ -40,6 +40,8 @@ final class PanelModel {
 
         let image: NSImage
         let pixels: CGImage
+        /// Pixels per point at the size the picture had on screen, which the zoom calls 100%.
+        var pixelsPerPoint: CGFloat = 1
         /// What Copy All copies: the document reader's text, or Live Text's while it stands in.
         var analysis: Recognition
         var geometry: Geometry
@@ -720,9 +722,10 @@ final class PanelModel {
             }
             do {
                 let pixels = try await history.image(for: id)
+                let pixelsPerPoint = await history.pixelsPerPoint(for: id)
                 let saved = await history.readings.saved(id)
                 try Task.checkCancellation()
-                switchTo(id, pixels: pixels, saved: saved, from: history)
+                switchTo(id, pixels: pixels, pixelsPerPoint: pixelsPerPoint, saved: saved, from: history)
             } catch {
                 guard !Task.isCancelled else { return }
                 // The picture can't be opened. The panel stays on the previous image.
@@ -735,7 +738,7 @@ final class PanelModel {
 
     /// Switches the panel to a decoded image and its saved work in one step. Its text comes from the saved reading at once,
     /// or later from the document reader or, while that isn't ready, Live Text.
-    private func switchTo(_ id: UUID, pixels: CGImage, saved: TextReading?, from history: ImageHistory) {
+    private func switchTo(_ id: UUID, pixels: CGImage, pixelsPerPoint: Double, saved: TextReading?, from history: ImageHistory) {
         stopFollowingReading()
         // The previous image's reading carries on in the background, without a ring.
         displayedProgress = nil
@@ -757,7 +760,8 @@ final class PanelModel {
         activeHistoryID = id
         missingDraftID = nil
         history.activate(id)
-        result = Result(image: image, pixels: pixels, analysis: Recognition(transcript: ""), geometry: .pending, awaitingText: true)
+        result = Result(image: image, pixels: pixels, pixelsPerPoint: CGFloat(pixelsPerPoint), analysis: Recognition(transcript: ""),
+                        geometry: .pending, awaitingText: true)
         if let saved {
             phase = .idle
             applyDocument(saved, for: id)

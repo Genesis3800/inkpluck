@@ -294,14 +294,17 @@ final class HistoryStore: Sendable {
 
     @concurrent
     func insert(_ pixels: CGImage, at date: Date = Date(), promoteExisting: Bool = true,
-                automaticClipboard: HistoryClipboardVersion? = nil, submittedAt: HistoryMoment = .now) async throws -> HistoryEntry? {
+                automaticClipboard: HistoryClipboardVersion? = nil, submittedAt: HistoryMoment = .now,
+                pixelsPerPoint: Double = 1) async throws -> HistoryEntry? {
         try await capture(pixels, at: date, promoteExisting: promoteExisting, automaticClipboard: automaticClipboard,
-                          submittedAt: submittedAt)?.entry
+                          submittedAt: submittedAt, pixelsPerPoint: pixelsPerPoint)?.entry
     }
 
+    /// `pixelsPerPoint` is saved in the picture as its resolution, so the zoom can show it at the size it had on screen.
     @concurrent
     func capture(_ pixels: CGImage, at date: Date, promoteExisting: Bool,
-                 automaticClipboard: HistoryClipboardVersion?, submittedAt: HistoryMoment) async throws -> Insertion? {
+                 automaticClipboard: HistoryClipboardVersion?, submittedAt: HistoryMoment,
+                 pixelsPerPoint: Double = 1) async throws -> Insertion? {
         try Task.checkCancellation()
         let fingerprint = try Self.fingerprint(pixels)
         let promotionDate = promoteExisting ? date : nil
@@ -319,7 +322,7 @@ final class HistoryStore: Sendable {
         let staged = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: directory, create: true)
         defer { try? files.removeItem(at: staged) }
         let stagedImage = staged.appending(path: "image.png")
-        try Self.writePNG(pixels, to: stagedImage)
+        try Self.writePNG(pixels, to: stagedImage, pixelsPerPoint: pixelsPerPoint)
         try Task.checkCancellation()
         let thumbnail = try Self.thumbnail(of: stagedImage)
         try Self.writePNG(thumbnail, to: staged.appending(path: "thumbnail.png"))
@@ -431,6 +434,16 @@ final class HistoryStore: Sendable {
         }
         let entry = HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: bytes)
         return Insertion(entry: entry, evicted: evicted)
+    }
+
+    /// How many pixels of the saved picture make one point at the size it had on screen. Pictures saved by earlier builds
+    /// have no resolution and count as Retina screenshots. Reads only the picture's header.
+    @concurrent
+    func pixelsPerPoint(for id: UUID) async -> Double {
+        guard let source = CGImageSourceCreateWithURL(entryDirectory(id).appending(path: "image.png") as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return 2 }
+        guard let resolution = properties[kCGImagePropertyDPIWidth] as? Double, resolution.isFinite, resolution > 0 else { return 2 }
+        return resolution / 72
     }
 
     @concurrent
@@ -886,11 +899,13 @@ final class HistoryStore: Sendable {
         return try body(descriptor)
     }
 
-    private static func writePNG(_ image: CGImage, to url: URL) throws {
+    private static func writePNG(_ image: CGImage, to url: URL, pixelsPerPoint: Double? = nil) throws {
         guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
-        CGImageDestinationAddImage(destination, image, nil)
+        // Earlier builds saved no resolution. Writing one, also 72 for an ordinary picture, tells new images from old ones.
+        let resolution = pixelsPerPoint.map { [kCGImagePropertyDPIWidth: 72 * $0, kCGImagePropertyDPIHeight: 72 * $0] as CFDictionary }
+        CGImageDestinationAddImage(destination, image, resolution)
         guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
     }
 

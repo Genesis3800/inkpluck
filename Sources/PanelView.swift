@@ -348,7 +348,8 @@ private struct PanelContent: View {
                                             }) : nil,
                                         links: model.links,
                                         copyLink: { model.result?.image === result.image && model.copyLink($0) },
-                                        openLink: { model.result?.image === result.image && model.openLink($0) }, zoom: zoom)
+                                        openLink: { model.result?.image === result.image && model.openLink($0) },
+                                        pixelsPerPoint: result.pixelsPerPoint, zoom: zoom)
                     }
                 } else if model.loadProgress != nil {
                     // The first image is still being decoded. Leave the area empty meanwhile.

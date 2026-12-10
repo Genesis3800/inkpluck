@@ -123,9 +123,10 @@ final class ImageHistory {
                 case .capture(let capture):
                     if case .file = capture.input, quitting.isRequested { continue }
                     do {
-                        let pixels = try await ImageImport.decode(capture.input)
-                        if let insertion = try await store.capture(pixels, at: capture.date, promoteExisting: capture.promoteExisting,
-                                                                   automaticClipboard: capture.version, submittedAt: capture.submittedAt) {
+                        let decoded = try await ImageImport.decodeKeepingSize(capture.input)
+                        if let insertion = try await store.capture(decoded.image, at: capture.date, promoteExisting: capture.promoteExisting,
+                                                                   automaticClipboard: capture.version, submittedAt: capture.submittedAt,
+                                                                   pixelsPerPoint: decoded.pixelsPerPoint) {
                             output.yield(.inserted(insertion))
                         }
                     } catch is ImageImport.Failure {
@@ -471,6 +472,8 @@ final class ImageHistory {
             }
         }
     }
+
+    func pixelsPerPoint(for id: UUID) async -> Double { await store.pixelsPerPoint(for: id) }
 
     func image(for id: UUID) async throws -> CGImage { try await store.image(for: id) }
     func readingEstimate(for id: UUID) -> Double { store.readingEstimate(for: id) }
