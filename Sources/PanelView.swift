@@ -7,6 +7,7 @@ struct PanelView: View {
     var updates: (any UpdateChecking)?
     var openSettings: (SettingsPane) -> Void = { _ in }
     var openFullView: () -> Void = {}
+    var openAbout: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @State private var panelOpen = false
     @State private var screenSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1024, height: 768)
@@ -30,6 +31,9 @@ struct PanelView: View {
                              openSettings: { showSettings(.general) }, openFullView: {
                                  openFullView()
                                  dismiss()
+                             }, openAbout: {
+                                 dismiss()
+                                 openAbout()
                              })
                 Divider()
                 if let updates, updates.didJustUpdate {
@@ -89,6 +93,7 @@ private struct PanelToolbar: View {
     let textInputFocused: Bool
     let openSettings: () -> Void
     let openFullView: () -> Void
+    let openAbout: () -> Void
     @State private var presentedOffer: UpdateOffer?
     @State private var showingSourceNotice = false
 
@@ -167,6 +172,8 @@ private struct PanelToolbar: View {
                 .disabled(updates?.canCheck == false && updates?.availableUpdate == nil)
                 Button("Settings…", action: openSettings)
                     .keyboardShortcut(",", modifiers: .command)
+                Button("About Inkpluck", action: openAbout)
+                Divider()
                 Button("Quit Inkpluck") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
             } label: {
