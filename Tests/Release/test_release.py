@@ -63,7 +63,7 @@ class ReleaseChecks(unittest.TestCase):
             work = Path(directory)
             source = release.ROOT
             app = work / "Inkpluck.xcarchive/Products/Applications/Inkpluck.app"
-            info = {"CFBundleIdentifier": "local.pictexter.PicTexter", "CFBundleVersion": "19",
+            info = {"CFBundleIdentifier": "local.inkpluck.Inkpluck", "CFBundleVersion": "19",
                     "CFBundleShortVersionString": "1.0.0", "SUPublicEDKey": "test-key", "SUFeedURL": release.FEED,
                     "SURequireSignedFeed": True, "SUVerifyUpdateBeforeExtraction": True}
             (app / "Contents").mkdir(parents=True)

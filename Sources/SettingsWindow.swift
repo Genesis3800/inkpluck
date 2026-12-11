@@ -45,7 +45,7 @@ final class SettingsWindowPresenter: NSObject, NSWindowDelegate {
                                     styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                     backing: .buffered, defer: false)
         window.title = "Inkpluck Settings"
-        window.identifier = NSUserInterfaceItemIdentifier("PicTexterSettings")
+        window.identifier = NSUserInterfaceItemIdentifier("InkpluckSettings")
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.contentView = NSHostingView(rootView: InkpluckSettingsView(model: model, loginItem: loginItem,

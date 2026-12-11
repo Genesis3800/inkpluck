@@ -55,7 +55,7 @@ def main():
                          help="check an ad-hoc signed direct download with a configured update feed")
     args = parser.parse_args()
     app = args.app.resolve()
-    bundle_id = "local.pictexter.PicTexter"
+    bundle_id = "local.inkpluck.Inkpluck"
     team_requirement = ""
     if args.team_id is not None:
         if not re.fullmatch(r"[A-Z0-9]{10}", args.team_id):

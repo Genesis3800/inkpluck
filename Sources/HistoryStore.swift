@@ -202,7 +202,7 @@ final class HistoryStore: Sendable {
     private var transcripts: TranscriptIndex { TranscriptIndex(directory: directory) }
 
     init(directory: URL? = nil) {
-        // Preserve the original on-disk location for installs made under the PicTexter name.
+        // The folder keeps the name it had when the app was called PicTexter, so history moved from those installs opens as is.
         self.directory = directory ?? URL.applicationSupportDirectory.appending(path: "PicTexter/History", directoryHint: .isDirectory)
     }
 

@@ -34,7 +34,7 @@ final class ImageReadings {
 
     private let store: HistoryStore
     private let readers: TextReaders
-    private let log = Logger(subsystem: "local.pictexter.PicTexter", category: "reading")
+    private let log = Logger(subsystem: "local.inkpluck.Inkpluck", category: "reading")
     private var jobs: [UUID: Job] = [:]
     private var watches: [UUID: Watch] = [:]
     private var retained: Set<UUID>?

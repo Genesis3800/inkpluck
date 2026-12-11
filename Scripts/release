@@ -184,7 +184,7 @@ def notarize(dmg, receipts, profile):
 
 def archive_and_package(source, work, dmg, version, build, packages, public, identity, non_notarized=False):
     cfg = source / "Configuration/GitHubRelease.xcconfig"
-    bundle_id = "local.pictexter.PicTexter"
+    bundle_id = "local.inkpluck.Inkpluck"
     options = []
     if identity:
         fingerprint, team = identity

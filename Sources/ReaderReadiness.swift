@@ -170,7 +170,7 @@ final class ReaderReadiness {
 
     private let steps: Steps
     private let clock: any ReadingClock
-    private let log = Logger(subsystem: "local.pictexter.PicTexter", category: "reading")
+    private let log = Logger(subsystem: "local.inkpluck.Inkpluck", category: "reading")
     private var preparing: Task<Void, Never>?
     /// A preparation that failed or took too long is tried again when the app next starts or an image is opened.
     private var retryWhenOpened = false

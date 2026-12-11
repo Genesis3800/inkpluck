@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 enum ImageImport {
     // A sidebar copy already has its own history entry. Other apps read its ordinary PNG.
-    static let historyCopyType = NSPasteboard.PasteboardType("local.pictexter.history-copy")
+    static let historyCopyType = NSPasteboard.PasteboardType("local.inkpluck.history-copy")
 
     enum Input: Sendable {
         case bytes(Data)
