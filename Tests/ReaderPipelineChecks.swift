@@ -25,6 +25,8 @@ enum ReaderPipelineChecks {
         try await checking { try await checkMissingFonts(checkScripts()) }
         try await checking(checkSavedReading)
         try await checking(checkRowOnCut)
+        try await checking(checkWarmUpPage)
+        try await checking(checkCancelledTableRecovery)
         guard failures.isEmpty else { throw CheckFailure("\(failures.count) reader checks failed: " + failures.joined(separator: " | ")) }
     }
 
@@ -608,6 +610,44 @@ enum ReaderPipelineChecks {
     // MARK: Helpers
 
     /// Lowercased words and numbers, without punctuation.
+    // MARK: Preparation
+
+    /// The warm-up pages hold what makes macOS compile the reader's other models: text in two sizes that wraps, a table, a QR
+    /// code, and lines in Arabic and Devanagari script.
+    private static func checkWarmUpPage() async throws {
+        let pages = DocumentReaderPreparation.warmUpPages()
+        try check(pages.count == 3, "The warm-up reads a page and two lines in other scripts")
+        let reading = try await DocumentReader.read(pages[0])
+        let read = Set(words(reading.text))
+        let codes = try await DocumentReader.codes(in: pages[0])
+        try check(["fishermen", "timetable", "friday", "closes"].allSatisfy(read.contains) && reading.tables.count == 1 &&
+                  reading.links.contains { $0.url.path == "/map" } && codes.count == 1,
+                  "The warm-up page has wrapping text in two sizes, a table and a QR code, and the reader finds them all")
+        let arabic = try await DocumentReader.read(pages[1]).text, devanagari = try await DocumentReader.read(pages[2]).text
+        try check(arabic.contains("الميناء") && devanagari.contains("बाज़ार"), "The reader reads the warm-up's Arabic and Devanagari lines")
+    }
+
+    /// Switching images cancels a table recovery that may still be waiting for its turn. It then doesn't read the image.
+    private static func checkCancelledTableRecovery() async throws {
+        let page = try unwrap(DocumentReaderPreparation.warmUpPages().first, "No warm-up page.")
+        let turns = ReadingTurns()
+        let release = AsyncStream<Void>.makeStream()
+        let holder = Task { try await turns.run { for await _ in release.stream {} } }
+        try await Task.sleep(for: .milliseconds(50))
+        let recovery = Task { try await turns.run { try await DocumentLayout.tablesAsInBuild28(in: page) } }
+        try await Task.sleep(for: .milliseconds(50))
+        recovery.cancel()
+        release.continuation.finish()
+        try await holder.value
+        let started = ContinuousClock.now
+        let result = await recovery.result
+        let took = ContinuousClock.now - started
+        var cancelled = false
+        if case .failure(let error) = result { cancelled = error is CancellationError }
+        print("MEASURE cancelled table recovery returned after \(took)")
+        try check(cancelled && took < .milliseconds(30), "A table recovery cancelled while it waits for its turn doesn't read the image")
+    }
+
     private static func words(_ text: String) -> [String] {
         text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     }

@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreImage
 import CoreText
 import Darwin
 import Foundation
@@ -44,7 +45,7 @@ actor ReadingTurns {
     static let shared = ReadingTurns()
 
     private struct Waiter {
-        let priority: UInt8
+        var priority: UInt8
         let turn: Int
         let continuation: CheckedContinuation<Void, Never>
     }
@@ -84,8 +85,18 @@ actor ReadingTurns {
             holder = turn
             return turn
         }
-        await withCheckedContinuation { waiting.append(Waiter(priority: priority.rawValue, turn: turn, continuation: $0)) }
+        // An image someone opens while its background reading waits here raises that reading's priority. It then goes first.
+        await withTaskPriorityEscalationHandler {
+            await withCheckedContinuation { waiting.append(Waiter(priority: priority.rawValue, turn: turn, continuation: $0)) }
+        } onPriorityEscalated: { _, raised in
+            Task { await self.raise(turn, to: raised) }
+        }
         return turn
+    }
+
+    private func raise(_ turn: Int, to priority: TaskPriority) {
+        guard let index = waiting.firstIndex(where: { $0.turn == turn }), waiting[index].priority < priority.rawValue else { return }
+        waiting[index].priority = priority.rawValue
     }
 
     private func give(_ turn: Int) {
@@ -127,7 +138,10 @@ enum Deadline {
                 let worker = Task {
                     let result: Result<Value, any Error>
                     do { result = .success(try await work()) } catch { result = .failure(error) }
-                    if claim() { continuation.resume(returning: .finished(result)) }
+                    guard claim() else { return }
+                    continuation.resume(returning: .finished(result))
+                    // The timer has nothing left to guard.
+                    for task in started.withLock({ $0 }).dropFirst() { task.cancel() }
                 }
                 let timer = Task {
                     try? await clock.sleep(seconds: seconds)
@@ -135,7 +149,8 @@ enum Deadline {
                     continuation.resume(returning: Task.isCancelled ? .finished(.failure(CancellationError())) : .timedOut)
                 }
                 started.withLock { $0 = [worker, timer] }
-                // The caller may have been cancelled before the two tasks existed.
+                // The work may have finished, or the caller been cancelled, before the two tasks existed.
+                if once.withLock({ $0 }) { timer.cancel() }
                 if Task.isCancelled { worker.cancel(); timer.cancel() }
             }
         } onCancel: {
@@ -152,6 +167,8 @@ final class ReaderReadiness {
     struct Steps: Sendable {
         /// Prepares the reader if needed, then reads eight single lines. True when the preparation loses text.
         var losesText: @Sendable () async throws -> Bool
+        /// Reads a few small pages as the app reads images, so macOS compiles the models the eight lines don't use.
+        var warmUp: @Sendable () async throws -> Void = {}
         /// Deletes the prepared models from the app's own caches folder.
         var discardPreparation: @Sendable () throws -> Void
         /// The macOS build, which decides whether an earlier preparation still holds.
@@ -161,7 +178,11 @@ final class ReaderReadiness {
     }
 
     static let preparationLimit: Double = 300
+    /// The warm-up has a limit of its own. A warm-up that fails or takes longer still leaves the reader ready.
+    static let warmUpLimit: Double = 120
     static let slowFirstUse: Double = 5
+    /// Built once at launch, in the background, rather than inside the first reading.
+    private static let letterFonts = Task.detached(priority: .utility) { _ = LetterFonts.installed }
 
     /// Whether images can be read with the document reader. Until then, Live Text stands in at once.
     private(set) var isReady: Bool
@@ -179,6 +200,8 @@ final class ReaderReadiness {
     private var measuredFirstUse = false
     /// How many bad preparations were discarded since launch.
     private(set) var repairs = 0
+    /// How many preparations ended with a reader in use since launch.
+    private(set) var preparations = 0
 
     init(steps: Steps, clock: any ReadingClock) {
         self.steps = steps
@@ -192,6 +215,7 @@ final class ReaderReadiness {
     var isPreparing: Bool { preparing != nil }
 
     func start() {
+        _ = Self.letterFonts
         if !isReady { prepare() }
     }
 
@@ -225,7 +249,9 @@ final class ReaderReadiness {
                 guard let self else { return }
                 switch outcome {
                 case .finished(.success(false)):
+                    await warmUp()
                     steps.remember(steps.currentBuild())
+                    preparations += 1
                     finish(ready: true)
                     return
                 case .finished(.success(true)):
@@ -233,6 +259,7 @@ final class ReaderReadiness {
                     log.error("The document reader was prepared badly (\(bad, privacy: .public) in a row)")
                     if bad >= 3 {
                         // Use the last preparation until the next launch.
+                        preparations += 1
                         finish(ready: true)
                         return
                     }
@@ -252,6 +279,17 @@ final class ReaderReadiness {
         }
     }
 
+    /// The check reads single lines only. macOS compiles the reader's other models the first time a reading needs them, which
+    /// took 16 to 20 s each inside real readings. Reading a few pages with the app's own settings compiles them here instead.
+    private func warmUp() async {
+        let steps = steps
+        switch await Deadline.run(seconds: Self.warmUpLimit, clock: clock, { try await steps.warmUp() }) {
+        case .finished(.success): break
+        case .finished(.failure): log.error("Warming up the document reader failed")
+        case .timedOut: log.error("Warming up the document reader took too long")
+        }
+    }
+
     private func finish(ready: Bool) {
         preparing = nil
         isReady = ready
@@ -267,6 +305,7 @@ extension ReaderReadiness.Steps {
     @MainActor static var system: Self {
         let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appending(path: preparedBuildFile)
         return Self(losesText: { try await ReadingTurns.shared.run { try await DocumentReaderPreparation.losesText() } },
+                    warmUp: { try await ReadingTurns.shared.run { try await DocumentReaderPreparation.warmUp() } },
                     discardPreparation: { try DocumentReaderPreparation.discardPreparedModels() },
                     currentBuild: { DocumentReaderPreparation.macOSBuild },
                     rememberedBuild: {
@@ -315,6 +354,81 @@ enum DocumentReaderPreparation {
             if Set(line).intersection(found).count * 2 < Set(line).count { return true }
         }
         return false
+    }
+
+    /// Reads small pages as the app reads images: two paragraphs that wrap, in two text sizes, a table and a QR code, then a
+    /// line in Arabic and one in Devanagari script, and looks for codes in the first page as large images do. The reader picks
+    /// a model for each line by the look of its script, and sometimes sends lines of an English screenshot to the Arabic or
+    /// Devanagari one. Each of those took 16 to 20 s to compile inside the first reading that needed it.
+    @concurrent
+    static func warmUp() async throws {
+        let pages = warmUpPages()
+        for page in pages {
+            try Task.checkCancellation()
+            _ = try await DocumentReader.read(page)
+        }
+        if let first = pages.first { _ = try await DocumentReader.codes(in: first) }
+    }
+
+    static func warmUpPages() -> [CGImage] {
+        // On a page of its own, so that the reader looks at the line by itself.
+        func line(_ text: String) -> CGImage? {
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(data: nil, width: 1000, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 1000, height: 200))
+            let font = NSAttributedString.Key(kCTFontAttributeName as String)
+            let attributed = NSAttributedString(string: text, attributes: [font: CTFontCreateWithName("Helvetica" as CFString, 36, nil)])
+            context.textPosition = CGPoint(x: 40, y: 80)
+            CTLineDraw(CTLineCreateWithAttributedString(attributed), context)
+            return context.makeImage()
+        }
+        return [harbourPage(), line("سوق الميناء القديم يفتح مبكرا في أيام الأسبوع"), line("पुराने बंदरगाह का बाज़ार सप्ताह में जल्दी खुलता है")]
+            .compactMap { $0 }
+    }
+
+    private static func harbourPage() -> CGImage? {
+        let width = 1000, height = 1100
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let fontKey = NSAttributedString.Key(kCTFontAttributeName as String)
+        func text(_ string: String, size: CGFloat, in rect: CGRect) {
+            let attributed = NSAttributedString(string: string, attributes: [fontKey: CTFontCreateWithName("Helvetica" as CFString, size, nil)])
+            let frame = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(attributed), CFRange(location: 0, length: 0),
+                                                 CGPath(rect: rect, transform: nil), nil)
+            CTFrameDraw(frame, context)
+        }
+        // CoreGraphics counts from the bottom.
+        text("Harbour market opening hours", size: 40, in: CGRect(x: 50, y: 1000, width: 900, height: 60))
+        text("The market by the old harbour opens early on weekdays and stays open late on Fridays, when the fishermen bring in the " +
+             "last boats of the week and the bakers sell what is left of the bread.", size: 26, in: CGRect(x: 50, y: 820, width: 900, height: 170))
+        text("Visitors can find the full timetable and a map of the stalls at harbourmarket.example.com before they come.",
+             size: 34, in: CGRect(x: 50, y: 640, width: 900, height: 170))
+        let rows = [["Day", "Opens", "Closes"], ["Monday", "7:00", "18:00"], ["Friday", "6:30", "21:00"]]
+        let table = CGRect(x: 50, y: 330, width: 600, height: 270)
+        context.setStrokeColor(CGColor(gray: 0, alpha: 1))
+        context.setLineWidth(2)
+        for k in 0...3 {
+            let x = table.minX + CGFloat(k) * table.width / 3, y = table.minY + CGFloat(k) * table.height / 3
+            context.strokeLineSegments(between: [CGPoint(x: x, y: table.minY), CGPoint(x: x, y: table.maxY),
+                                                 CGPoint(x: table.minX, y: y), CGPoint(x: table.maxX, y: y)])
+        }
+        for (row, cells) in rows.enumerated() {
+            for (column, cell) in cells.enumerated() {
+                text(cell, size: 30, in: CGRect(x: table.minX + CGFloat(column) * 200 + 20, y: table.maxY - CGFloat(row + 1) * 90 + 10,
+                                               width: 170, height: 60))
+            }
+        }
+        let code = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data("https://harbourmarket.example.com/map".utf8)])
+        if let output = code?.outputImage, let picture = CIContext().createCGImage(output, from: output.extent) {
+            context.interpolationQuality = .none
+            context.draw(picture, in: CGRect(x: 50, y: 40, width: 250, height: 250))
+        }
+        return context.makeImage()
     }
 
     private static func picture(of text: String) -> CGImage? {

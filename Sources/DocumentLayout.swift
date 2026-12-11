@@ -27,6 +27,8 @@ struct DocumentLayout: Sendable {
     /// and the tuned reader may find a table slightly differently. This finds the table those cells were made for.
     @concurrent
     static func tablesAsInBuild28(in pixels: CGImage) async throws -> [DocumentTable] {
+        // Switching images cancels a recovery that is still waiting for its turn. It then doesn't read the image at all.
+        try Task.checkCancellation()
         let size = CGSize(width: pixels.width, height: pixels.height)
         var request = RecognizeDocumentsRequest()
         request.barcodeDetectionOptions.enabled = true
