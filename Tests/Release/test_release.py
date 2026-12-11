@@ -406,7 +406,7 @@ class ReleaseNotesChecks(unittest.TestCase):
     def test_release_notes_come_from_the_version_entry(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)
-            (source / "CHANGELOG.md").write_text("<!--\n## 1.0.1\n- Only for maintainers.\n-->\n# Inkpluck Changelogs\n\n"
+            (source / "CHANGELOG.md").write_text("<!--\n## 1.0.1\n- Only for maintainers.\n-->\n# What’s New\nEvery Inkpluck release, newest first.\n\n"
                                                  "## 1.0.10\n\n- Not this one.\n\n---\n\n"
                                                  "## 1.0.1 · Build 31 · 18 December 2026\n\n- Faster.\n- Fixed a [crash](https://example.com).\n\n"
                                                  "---\n\n## 1.0.0\n\n- First release.\n")

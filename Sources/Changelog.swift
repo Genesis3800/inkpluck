@@ -2,8 +2,8 @@ import Foundation
 
 /// One block of CHANGELOG.md, the single source of the Changelogs window and of the update window's release notes.
 enum ChangelogBlock: Equatable {
-    /// A `#` heading.
-    case title(String)
+    /// The first `#` heading, shown beside the app icon, and the plain line written right under it, if any.
+    case header(title: String, subtitle: String)
     /// A `##` heading: the version, and the note written after it, such as "Build 31 · 18 December 2026".
     case version(String, note: String)
     /// A `###` or deeper heading.
@@ -34,7 +34,9 @@ enum Changelog {
             } else if isDivider(line) {
                 block = .divider
             } else if let text = heading(line, level: 1) {
-                block = .title(text)
+                // Only the first `#` heading heads the window. A later one shows like a `###` heading.
+                let headed = blocks.contains { if case .header = $0 { true } else { false } }
+                block = headed ? .heading(text) : .header(title: text, subtitle: "")
             } else if let text = heading(line, level: 2) {
                 block = version(text)
             } else if line.hasPrefix("###"), let text = deeperHeading(line) {
@@ -43,6 +45,11 @@ enum Changelog {
                 block = .bullet(line.dropFirst(2).trimmingCharacters(in: .whitespaces))
             } else {
                 block = .line(line)
+            }
+            // A plain line right under the `#` heading is its subtitle.
+            if case .line(let text) = block, case .header(let title, subtitle: "")? = blocks.last {
+                blocks[blocks.count - 1] = .header(title: title, subtitle: text)
+                continue
             }
             // Blank lines only separate blocks: no gap at the start, after a divider or twice in a row.
             if block == .gap, blocks.last == nil || blocks.last == .gap || blocks.last == .divider { continue }
