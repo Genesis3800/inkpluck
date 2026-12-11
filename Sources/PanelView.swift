@@ -8,6 +8,8 @@ struct PanelView: View {
     var openSettings: (SettingsPane) -> Void = { _ in }
     var openAbout: () -> Void = {}
     var openChangelogs: () -> Void = {}
+    /// The menu bar panel moves itself back onto the screen when macOS places it partly off the screen.
+    var keepsOnScreen = false
     @Environment(\.dismiss) private var dismiss
     @State private var panelOpen = false
     @State private var zoom = CanvasZoom()
@@ -61,6 +63,9 @@ struct PanelView: View {
             })
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
+        .background {
+            if keepsOnScreen { PanelPlacementKeeper().allowsHitTesting(false).accessibilityHidden(true) }
+        }
         .onDisappear { setOpen(false) }
     }
 
@@ -74,7 +79,7 @@ struct PanelView: View {
         panelOpen = open
         if open {
             if let screen = NSApp.keyWindow?.screen ??
-                NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) {
+                NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) {
                 screenSize = screen.visibleFrame.size
             }
             model.opened()
@@ -203,6 +208,77 @@ private struct CanvasZoomControls: View {
         Button("Fit", action: zoom.fit)
             .accessibilityIdentifier("fitImage").help("Fit the whole image in the panel")
     }
+}
+
+/// Where the menu bar panel may sit. macOS opens it below its menu bar icon, and when it doesn't fit to the right of the
+/// icon it lines its right edge up with the icon instead, even when that puts most of it past the left edge of the screen.
+enum PanelPlacement {
+    /// The gap kept from the screen's edges, the same as the panel's width allowance.
+    static let margin: CGFloat = 8
+
+    /// The frame moved to lie inside the visible part of the screen. Its size never changes. Like a menu that doesn't fit,
+    /// a panel past either edge moves only until its right edge meets the screen's, so it stays under its icon.
+    static func fitted(_ frame: CGRect, in visible: CGRect) -> CGRect {
+        var origin = frame.origin
+        if frame.maxX > visible.maxX - margin { origin.x = visible.maxX - margin - frame.width }
+        if origin.x < visible.minX + margin { origin.x = max(visible.minX + margin, visible.maxX - margin - frame.width) }
+        // The panel hangs from the menu bar, so only a bottom past the Dock or the screen moves it up.
+        if origin.y < visible.minY { origin.y = visible.minY }
+        return CGRect(origin: origin, size: frame.size)
+    }
+
+    /// The visible part of the screen the panel belongs on, the one holding its icon: the only screen it touches, else the
+    /// one whose menu bar it hangs from, else the one clicked to open it, else the one holding most of it.
+    static func visibleFrame(for frame: CGRect, screens: [(frame: CGRect, visible: CGRect)], mouse: CGPoint) -> CGRect? {
+        let touching = screens.filter { $0.frame.intersects(frame) }
+        if touching.count == 1 { return touching[0].visible }
+        // macOS hangs the panel just below the menu bar at the top of its icon's screen.
+        let hanging = touching.filter { (0...60).contains($0.frame.maxY - frame.maxY) }
+        if hanging.count == 1 { return hanging[0].visible }
+        let candidates = hanging.isEmpty ? touching : hanging
+        // Unlike CGRect.contains, NSMouseInRect counts the top row of pixels, where a click on the menu bar often is.
+        if let clicked = candidates.first(where: { NSMouseInRect(mouse, $0.frame, false) }) { return clicked.visible }
+        func overlap(_ screen: CGRect) -> CGFloat { let shared = screen.intersection(frame); return shared.width * shared.height }
+        if let most = candidates.max(by: { overlap($0.frame) < overlap($1.frame) }) { return most.visible }
+        return (screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? screens.first)?.visible
+    }
+}
+
+/// Moves the window it sits in back onto the screen whenever macOS places it partly off the screen.
+struct PanelPlacementKeeper: NSViewRepresentable {
+    final class Keeper: NSView {
+        private var fitting = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            guard let window else { return }
+            // On the first open macOS sizes the panel after showing it empty, and later it places the hidden panel before
+            // showing it. Fitting it on every resize and move catches both, in the same turn, before it is drawn.
+            for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification, NSWindow.didChangeOcclusionStateNotification] {
+                NotificationCenter.default.addObserver(self, selector: #selector(placed(_:)), name: name, object: window)
+            }
+            fit()
+        }
+
+        @objc private func placed(_ note: Notification) { fit() }
+
+        func fit() {
+            guard !fitting, let window else { return }
+            let screens = NSScreen.screens.map { (frame: $0.frame, visible: $0.visibleFrame) }
+            guard let visible = PanelPlacement.visibleFrame(for: window.frame, screens: screens, mouse: NSEvent.mouseLocation)
+            else { return }
+            let target = PanelPlacement.fitted(window.frame, in: visible)
+            guard target.origin != window.frame.origin else { return }
+            fitting = true
+            window.setFrameOrigin(target.origin)
+            fitting = false
+        }
+    }
+
+    func makeNSView(context: Context) -> Keeper { Keeper() }
+    func updateNSView(_ keeper: Keeper, context: Context) {}
+    static func dismantleNSView(_ keeper: Keeper, coordinator: ()) { NotificationCenter.default.removeObserver(keeper) }
 }
 
 // MenuBarExtra doesn't expose presentation state. A temporary focus change
