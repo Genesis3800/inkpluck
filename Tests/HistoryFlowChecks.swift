@@ -15,6 +15,113 @@ enum HistoryFlowChecks {
         try await checkNewestOnOpen(directory: directory.appending(path: "newest"))
         try await checkUnsavedEditorOnOpen(directory: directory.appending(path: "unsaved"))
         try await checkSidebarDelete(directory: directory.appending(path: "delete"))
+        try await checkCaptureFormats(directory: directory.appending(path: "formats"))
+    }
+
+    /// Only common picture formats are read automatically, from the copied bytes and from copied files alike.
+    private static func checkCaptureFormats(directory: URL) async throws {
+        let image = try await pixels("FORMATS")
+        func encoded(_ type: String) throws -> Data {
+            let data = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(data, type as CFString, 1, nil) else {
+                throw CheckFailure("No \(type) encoder.")
+            }
+            CGImageDestinationAddImage(destination, image, nil)
+            guard CGImageDestinationFinalize(destination) else { throw CheckFailure("Could not encode \(type).") }
+            return data as Data
+        }
+        func decodes(_ input: ImageImport.Input) async -> Bool { (try? await ImageImport.decode(input)) != nil }
+        var allowed = true
+        for type in ["public.png", "public.jpeg", "public.tiff", "com.compuserve.gif", "public.heic", "public.avif", "com.microsoft.bmp"] {
+            allowed = await decodes(.bytes(try encoded(type))) && allowed
+        }
+        try check(allowed, "PNG, JPEG, TIFF, GIF, HEIC, AVIF and BMP copies are still read")
+        let photoshop = try encoded("com.adobe.photoshop-image")
+        var refused = true
+        for data in [photoshop, try encoded("com.truevision.tga-image"), try encoded("public.jpeg-2000"), try encoded("com.ilm.openexr-image")] {
+            refused = !(await decodes(.bytes(data))) && refused
+        }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let disguised = directory.appending(path: "disguised.png")
+        try photoshop.write(to: disguised)
+        refused = !(await decodes(.file(disguised))) && refused
+        try check(refused,
+                  "Photoshop, TGA, JPEG 2000 and OpenEXR content is never decoded, also from a file named .png")
+
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        func inputs() -> [ImageImport.Input] { ImageImport.historyInputs(from: board, limit: 5).inputs }
+        func bytes(_ input: [ImageImport.Input]) -> Data? {
+            guard input.count == 1, case .bytes(let data) = input[0] else { return nil }
+            return data
+        }
+        let tiff = try encoded("public.tiff")
+        let raw = NSPasteboardItem()
+        guard raw.setData(photoshop, forType: NSPasteboard.PasteboardType("com.adobe.raw-image")), raw.setData(tiff, forType: .tiff) else {
+            throw CheckFailure("Could not prepare a camera RAW item.")
+        }
+        board.clearContents()
+        board.writeObjects([raw])
+        try check(bytes(inputs()) == tiff, "A copied item with a camera RAW type and a TIFF is read from its TIFF")
+
+        let png = try encoded("public.png")
+        let files = try ["photo.psd", "photo.dng", "photo.png"].map { name in
+            let url = directory.appending(path: name)
+            try (name.hasSuffix(".png") ? png : photoshop).write(to: url)
+            return url
+        }
+        board.clearContents()
+        guard board.writeObjects(files as [NSURL]) else { throw CheckFailure("Could not copy the files.") }
+        let copied = inputs().map { input in
+            switch input {
+            case .file(let url): url.lastPathComponent
+            case .bytes: "bytes"
+            }
+        }
+        try check(copied == ["photo.png"], "Copied Photoshop and camera RAW files are skipped, and a PNG file beside them is read")
+
+        let large = NSPasteboardItem()
+        guard large.setData(Data(count: 129 * 1024 * 1024), forType: .tiff), large.setData(png, forType: .png) else {
+            throw CheckFailure("Could not prepare a large item.")
+        }
+        board.clearContents()
+        board.writeObjects([large])
+        try check(bytes(inputs()) == png, "An image type too large to read is passed over for the next one in the same item")
+
+        for concealing in [false, true] {
+            let provider = MarkingProvider(png: png, concealing: concealing)
+            let item = NSPasteboardItem()
+            guard item.setDataProvider(provider, forTypes: [.png]) else { throw CheckFailure("Could not promise an image.") }
+            board.clearContents()
+            board.writeObjects([item])
+            let version = board.changeCount
+            let found = withExtendedLifetime(provider) { inputs() }
+            guard board.changeCount == version else { throw CheckFailure("Marking the copy changed the pasteboard version.") }
+            if concealing {
+                try check(found.isEmpty, "A copy marked concealed while its image is read is not saved")
+            } else {
+                try check(bytes(found) == png, "A copy whose image is provided on request is read")
+            }
+        }
+    }
+
+    /// Provides an image when asked. A password manager may mark the same copy concealed only then.
+    private final class MarkingProvider: NSObject, NSPasteboardItemDataProvider {
+        let png: Data
+        let concealing: Bool
+        init(png: Data, concealing: Bool) {
+            self.png = png
+            self.concealing = concealing
+        }
+
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            if concealing, let pasteboard {
+                let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+                pasteboard.addTypes([concealed], owner: nil)
+                pasteboard.setData(Data(), forType: concealed)
+            }
+            item.setData(png, forType: type)
+        }
     }
 
     private static func checkReopening(directory: URL) async throws {
