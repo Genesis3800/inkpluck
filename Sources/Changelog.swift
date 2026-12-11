@@ -34,9 +34,8 @@ enum Changelog {
             } else if isDivider(line) {
                 block = .divider
             } else if let text = heading(line, level: 1) {
-                // Only the first `#` heading heads the window. A later one shows like a `###` heading.
-                let headed = blocks.contains { if case .header = $0 { true } else { false } }
-                block = headed ? .heading(text) : .header(title: text, subtitle: "")
+                // Only a `#` heading at the top heads the window. Any other shows like a `###` heading.
+                block = blocks.isEmpty ? .header(title: text, subtitle: "") : .heading(text)
             } else if let text = heading(line, level: 2) {
                 block = version(text)
             } else if line.hasPrefix("###"), let text = deeperHeading(line) {

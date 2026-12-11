@@ -14,7 +14,7 @@ struct PanelPalette: ShapeStyle {
                               dark: Color(red: 48 / 255, green: 219 / 255, blue: 91 / 255))
     static let dismiss = Self(light: Color(red: 215 / 255, green: 0, blue: 21 / 255),
                               dark: Color(red: 1, green: 105 / 255, blue: 97 / 255))
-    /// The Changelogs window's text, its subtitle and version notes, and the line between versions.
+    /// The Changelogs window's colours: its text, the subtitle and version notes, and the line between versions.
     static let changelogText = Self(light: Color(red: 0x1d / 255, green: 0x1d / 255, blue: 0x1f / 255),
                                     dark: Color(red: 0xf2 / 255, green: 0xf2 / 255, blue: 0xf7 / 255))
     static let changelogSecondaryText = Self(light: Color(red: 0x51 / 255, green: 0x51 / 255, blue: 0x54 / 255),

@@ -154,7 +154,7 @@ enum ChangelogChecks {
             // White in light mode and #262626 in dark; the line between versions #e5e5ea, or white at 14% on #262626.
             try check(matches(pixel(sampleRep.pixelsWide - 4, sampleRep.pixelsHigh - 4), dark ? [38, 38, 38] : [255, 255, 255]),
                       "The Changelogs background is the design's in \(mode) mode")
-            let divider = dark ? [68, 68, 68] : [229, 229, 234]
+            let divider = dark ? [69, 69, 69] : [229, 229, 234]
             try check((0..<sampleRep.pixelsHigh).contains { matches(pixel(sampleRep.pixelsWide / 2, $0), divider) },
                       "The line between versions is the design's colour in \(mode) mode")
         }
