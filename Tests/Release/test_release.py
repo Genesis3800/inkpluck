@@ -108,6 +108,7 @@ class ReleaseChecks(unittest.TestCase):
             config = source / "Configuration"
             config.mkdir()
             (config / "GitHubRelease.xcconfig").write_text("INKPLUCK_UPDATE_PUBLIC_KEY = test-key\n")
+            (source / "CHANGELOG.md").write_text("# Changelog\n\n## 1.0.0\n\n- First release.\n")
 
         def archive(source, work, dmg, version, build, packages, public, identity, non_notarized):
             self.assertEqual((version, build, public, identity, non_notarized), ("1.0.0", 19, "test-key", None, True))
@@ -143,6 +144,8 @@ class ReleaseChecks(unittest.TestCase):
                 package.assert_called_once()
                 self.assertEqual(output.call_args.args[1:], ("--account", "Inkpluck", "-p"))
                 self.assertEqual(verify.call_args.args[-2:], (["--account", "Inkpluck"], False))
+                self.assertEqual(verify.call_args.kwargs, {"notes": "- First release."})
+                self.assertEqual((receipt / "non-notarized/assets/Inkpluck-19.md").read_text(), "- First release.\n")
                 stage.assert_called_once_with(draft, "v1.0.0", sha, files)
 
     def test_expected_commit_rejects_new_main_before_archiving_or_staging(self):
@@ -185,6 +188,7 @@ class ReleaseChecks(unittest.TestCase):
             config = source / "Configuration"
             config.mkdir()
             (config / "GitHubRelease.xcconfig").write_text("INKPLUCK_UPDATE_PUBLIC_KEY = test-key\n")
+            (source / "CHANGELOG.md").write_text("## 0.8.1\n\n- Faster.\n")
 
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -395,6 +399,43 @@ class ReleaseChecks(unittest.TestCase):
                     self.assertRaisesRegex(release.ReleaseError, "Invalid"):
                 release.notarize(dmg, root, "test-profile")
             self.assertTrue((root / "notary-log.json").is_file())
+
+
+class ReleaseNotesChecks(unittest.TestCase):
+    def test_release_notes_come_from_the_version_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            (source / "CHANGELOG.md").write_text("# Changelog\n\n## 1.0.10\n\n- Not this one.\n\n"
+                                                 "## 1.0.1 (31)\n\n- Faster.\n- Fixed a crash.\n\n## 1.0.0\n\n- First release.\n")
+            self.assertEqual(release.release_notes(source, "1.0.1"), "- Faster.\n- Fixed a crash.")
+            self.assertEqual(release.release_notes(source, "1.0.0"), "- First release.")
+            with self.assertRaisesRegex(release.ReleaseError, "no entry for 1.0.2"):
+                release.release_notes(source, "1.0.2")
+            (source / "CHANGELOG.md").write_text("## 1.0.2\n\nWords without bullets.\n")
+            with self.assertRaisesRegex(release.ReleaseError, "no bullet points"):
+                release.release_notes(source, "1.0.2")
+
+    def test_feed_must_embed_this_release_s_notes(self):
+        def feed(extra, description='<description sparkle:format="markdown"><![CDATA[- First release.\n]]></description>'):
+            return (f'<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item>'
+                    f'<sparkle:version>19</sparkle:version><sparkle:shortVersionString>1.0.0</sparkle:shortVersionString>'
+                    f'<sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>'
+                    f'<sparkle:fullReleaseNotesLink>{release.DOWNLOADS}</sparkle:fullReleaseNotesLink>{extra}{description}'
+                    f'<enclosure url="{release.DOWNLOADS}/download/v1.0.0/Inkpluck-19.dmg" length="9" sparkle:edSignature="s"/>'
+                    f'</item></channel></rss>')
+        with tempfile.TemporaryDirectory() as directory, patch.object(release, "run"):
+            channel = Path(directory)
+            (channel / "Inkpluck-19.dmg").write_bytes(b"candidate")
+            (channel / "appcast.xml").write_text(feed(""))
+            release.verify_channel(channel, "1.0.0", 19, Path("tools"), [], False, notes="- First release.")
+            with self.assertRaisesRegex(release.ReleaseError, "differ from CHANGELOG"):
+                release.verify_channel(channel, "1.0.0", 19, Path("tools"), [], False, notes="- Something else.")
+            (channel / "appcast.xml").write_text(feed("<sparkle:releaseNotesLink>https://example.com</sparkle:releaseNotesLink>"))
+            with self.assertRaisesRegex(release.ReleaseError, "instead of embedding"):
+                release.verify_channel(channel, "1.0.0", 19, Path("tools"), [], False, notes="- First release.")
+            (channel / "appcast.xml").write_text(feed("", description=""))
+            with self.assertRaisesRegex(release.ReleaseError, "differ from CHANGELOG"):
+                release.verify_channel(channel, "1.0.0", 19, Path("tools"), [], False, notes="- First release.")
 
 
 if __name__ == "__main__":

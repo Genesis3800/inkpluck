@@ -248,7 +248,22 @@ def archive_and_package(source, work, dmg, version, build, packages, public, ide
             candidate.replace(dmg)
 
 
-def verify_channel(channel, version, build, tools, key, official):
+def release_notes(source, version):
+    """The notes under "## <version>" in CHANGELOG.md, which the update window shows before installing."""
+    changelog = source / "CHANGELOG.md"
+    require(changelog.is_file(), "CHANGELOG.md is missing.")
+    lines = changelog.read_text().splitlines()
+    heading = re.compile(rf"## {re.escape(version)}(\s|$)")
+    start = next((index for index, line in enumerate(lines) if heading.match(line)), None)
+    require(start is not None, f"CHANGELOG.md has no entry for {version}. Add one before releasing.")
+    end = next((index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")), len(lines))
+    notes = "\n".join(lines[start + 1:end]).strip()
+    require(any(line.startswith(("- ", "* ")) for line in notes.splitlines()),
+            f"The {version} entry in CHANGELOG.md has no bullet points.")
+    return notes
+
+
+def verify_channel(channel, version, build, tools, key, official, notes=None):
     feed, dmg = channel / "appcast.xml", channel / f"Inkpluck-{build}.dmg"
     if official:
         run("xcrun", "stapler", "validate", dmg)
@@ -266,6 +281,14 @@ def verify_channel(channel, version, build, tools, key, official):
     signature = enclosure.get(SPARKLE + "edSignature")
     require(signature, "Missing DMG signature.")
     run(tools / "sign_update", *key, "--verify", dmg, signature)
+    # Sparkle's update window downloads no notes, so they must be embedded, and they must be this release's.
+    require(item.find(SPARKLE + "releaseNotesLink") is None, "The feed links to release notes instead of embedding them.")
+    require(item.findtext(SPARKLE + "fullReleaseNotesLink") == DOWNLOADS, "The feed has no link to every release's notes.")
+    require(item.findtext(SPARKLE + "minimumSystemVersion") == "26.0", "The feed's minimum macOS version isn't 26.0.")
+    if notes is not None:
+        description = item.find("description")
+        require(description is not None and description.get(SPARKLE + "format") == "markdown" and
+                (description.text or "").strip() == notes.strip(), "The feed's release notes differ from CHANGELOG.md.")
 
 
 def check_draft(release, release_id, tag, sha=None):
@@ -431,6 +454,12 @@ def prepare(version, rehearsal, base, *, non_notarized=False, local_only=False, 
         require(len(floors) == 1, "Expected one numeric project build number.")
         project_build = int(floors.pop())
         _, build = release_plan(version, releases, project_build, replace)
+        try:
+            notes = release_notes(source, version)
+        except ReleaseError:
+            if not rehearsal:
+                raise
+            notes = "- Rehearsal build."
         print(f"{'Rehearsing' if rehearsal else 'Preparing'} {tag}, build {build}, commit {sha}", flush=True)
         packages = ROOT / "build/SourcePackages"
         profile = os.getenv("INKPLUCK_NOTARY_PROFILE", "InkpluckNotary")
@@ -468,12 +497,16 @@ def prepare(version, rehearsal, base, *, non_notarized=False, local_only=False, 
                 shutil.copyfile(original, pending / name)
                 if identity:
                     run("xcrun", "stapler", "staple", pending / name)
+                # generate_appcast embeds the Markdown file named like the disk image as the release notes.
+                (pending / f"Inkpluck-{build}.md").write_text(notes + "\n")
                 run(tools / "generate_appcast", *key, "--maximum-deltas", "0", "--embed-release-notes",
+                    "--full-release-notes-url", DOWNLOADS, "--link", f"https://github.com/{REPO}",
                     "--download-url-prefix", f"{DOWNLOADS}/download/{tag}/", "-o", pending / "appcast.xml", pending)
-                verify_channel(pending, version, build, tools, key, bool(identity))
+                verify_channel(pending, version, build, tools, key, bool(identity), notes=notes)
                 pending.rename(channel)
         else:
-            verify_channel(channel, version, build, tools, key, bool(identity))
+            # Assets verified earlier are reused, so a corrected CHANGELOG.md entry must still match them.
+            verify_channel(channel, version, build, tools, key, bool(identity), notes=notes)
         if rehearsal:
             print("Rehearsal passed. Archive, DMG, appcast, signatures and GitHub download URL verified.")
         elif local_only:
