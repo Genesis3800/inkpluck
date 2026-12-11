@@ -334,36 +334,81 @@ enum RingChecks {
     // MARK: Light, dark and VoiceOver
 
     private static func checkLooks(_ root: URL) async throws {
-        let shots = root.appending(path: "shots")
-        try FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
         let stage = try await ReadingStage(root, images: 1)
         let window = PanelWindow(PanelView(model: stage.model), width: 892)
         defer { window.close() }
         try await stage.open(0)
         try await waitUntil("VoiceOver label") { window.hasElement(labelled: "Preparing image") }
         try check(true, "VoiceOver calls the ring “Preparing image”")
+        // Rings that started now, 3.5 s and 12.5 s ago, drawn at once rather than waiting for them to spin, beside one that has
+        // faded out. Reduce Motion is set either way, rather than by changing the Mac's settings. The rings 3.5 s and 12.5 s in
+        // are drawn side by side, so at the same moment: 9 s is five whole pulses of a still ring, which then look the same,
+        // while spinning rings end up a tenth of a turn apart.
+        let now = Date().timeIntervalSinceReferenceDate
+        var faded = LoadProgress(started: now - 10, estimate: 1)
+        faded.finished = now - 9
+        let late = [LoadProgress(started: now - 3.5, estimate: 1), LoadProgress(started: now - 12.5, estimate: 1)]
+        var none: [NSBitmapImageRep] = [], filling: [NSBitmapImageRep] = []
+        var spinning: [[NSBitmapImageRep]] = [], still: [[NSBitmapImageRep]] = []
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            window.panel.appearance = NSAppearance(named: appearance)
-            try await ReadingChecks.settle(0.3)
-            try window.save(to: shots.appending(path: "filling-\(appearance.rawValue).png"))
+            none.append(try await ringDrawings([faded], appearance: appearance)[0])
+            filling.append(try await ringDrawings([LoadProgress(started: now, estimate: 1)], appearance: appearance)[0])
+            spinning.append(try await ringDrawings(late, appearance: appearance))
+            still.append(try await ringDrawings(late, appearance: appearance, reducesMotion: true))
         }
-        try await Task.sleep(for: .seconds(3.5))
-        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            window.panel.appearance = NSAppearance(named: appearance)
-            try await ReadingChecks.settle(0.3)
-            try window.save(to: shots.appending(path: "spinning-\(appearance.rawValue).png"))
+        let drawn = (0..<2).allSatisfy {
+            differ(filling[$0], none[$0]) && differ(spinning[$0][0], none[$0]) && differ(spinning[$0][0], filling[$0])
         }
-        try check(stage.model.isPreparingImage, "The ring is drawn while it fills and while it spins, in light and dark")
-        // With Reduce Motion, in a separate window rather than by changing the Mac's settings.
-        let still = PanelWindow(PanelView(model: stage.model).environment(\.ringReducesMotion, true), width: 892)
-        defer { still.close() }
-        try await ReadingChecks.settle(0.3)
-        try still.save(to: shots.appending(path: "reduce-motion-NSAppearanceNameAqua.png"))
+        try check(drawn && differ(none[0], none[1]) && differ(filling[0], filling[1]) && differ(spinning[0][0], spinning[1][0]) &&
+                  stage.model.isPreparingImage, "The ring is drawn while it fills and while it spins, in light and dark")
+        try check((0..<2).allSatisfy {
+            differ(still[$0][0], none[$0]) && !differ(still[$0][0], still[$0][1]) && differ(spinning[$0][0], spinning[$0][1])
+        }, "With Reduce Motion the ring is drawn without spinning: it looks the same 3.5 and 12.5 seconds in, where a spinning ring has turned")
         stage.document.answer(with: stage.reading(0))
         try await waitUntil("ring gone") { stage.model.loadProgress == nil }
         try await ReadingChecks.settle(0.2)
         try check(!window.hasElement(labelled: "Preparing image"), "Once it ends, the ring is gone, so nothing keeps animating")
         await stage.finish()
+    }
+
+    /// Rings alone on the panel's background, drawn at once and side by side in one view, so all at the same moment.
+    private static func ringDrawings(_ loads: [LoadProgress], appearance: NSAppearance.Name,
+                                     reducesMotion: Bool = false) async throws -> [NSBitmapImageRep] {
+        let rings = HStack(spacing: 0) { ForEach(loads, id: \.id) { ProgressRing(load: $0).padding(8) } }
+        let host = NSHostingView(rootView: rings.environment(\.ringReducesMotion, reducesMotion).background(PanelPalette.window))
+        let panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: host.fittingSize),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.appearance = NSAppearance(named: appearance)
+        panel.contentView = host
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil) }
+        try await ReadingChecks.settle(0.1)
+        host.layoutSubtreeIfNeeded()
+        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw CheckFailure("Could not render the ring.") }
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        guard let whole = bitmap.cgImage else { throw CheckFailure("Could not render the rings.") }
+        let width = whole.width / loads.count
+        return try (0..<loads.count).map { index in
+            guard let ring = whole.cropping(to: CGRect(x: index * width, y: 0, width: width, height: whole.height)) else {
+                throw CheckFailure("Could not cut out a ring.")
+            }
+            return NSBitmapImageRep(cgImage: ring)
+        }
+    }
+
+    /// Whether two drawings of the same size differ clearly in more than a few pixels.
+    private static func differ(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep) -> Bool {
+        guard a.pixelsWide == b.pixelsWide, a.pixelsHigh == b.pixelsHigh else { return true }
+        var changed = 0
+        for y in 0..<a.pixelsHigh {
+            for x in 0..<a.pixelsWide {
+                guard let p = a.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), let q = b.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                let difference = max(abs(p.redComponent - q.redComponent), abs(p.greenComponent - q.greenComponent),
+                                     abs(p.blueComponent - q.blueComponent), abs(p.alphaComponent - q.alphaComponent))
+                if difference > 0.1 { changed += 1 }
+            }
+        }
+        return changed >= 10
     }
 }
 
@@ -537,13 +582,5 @@ final class PanelWindow {
             return (element.accessibilityChildren?() ?? []).contains { search($0 as AnyObject) }
         }
         return search(host)
-    }
-
-    func save(to file: URL) throws {
-        host.layoutSubtreeIfNeeded()
-        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw CheckFailure("Could not render the panel.") }
-        host.cacheDisplay(in: host.bounds, to: bitmap)
-        guard let png = bitmap.representation(using: .png, properties: [:]) else { throw CheckFailure("Could not encode the panel.") }
-        try png.write(to: file)
     }
 }

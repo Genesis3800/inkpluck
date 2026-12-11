@@ -131,7 +131,8 @@ enum HistoryFlowChecks {
         var readers = TextReaders.system
         readers.document = { pixels in
             documents.add()
-            return try await DocumentReader.read(pixels)
+            // One document reading at a time, as in the app.
+            return try await ReadingTurns.shared.run { try await DocumentReader.read(pixels) }
         }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), readers: readers)
         model.startHistory()

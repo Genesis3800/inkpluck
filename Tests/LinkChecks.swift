@@ -287,14 +287,20 @@ enum LinkChecks {
         let gate = Gate()
         var opened: [URL] = []
         var opens = true
+        // The reading rules' time is moved on by hand, so Live Text stands in without waiting three real seconds.
+        let clock = ManualReadingClock()
         var readers = TextReaders.system
+        readers.clock = clock
         readers.document = { pixels in
-            gate.arrive()
-            while !gate.isOpen { try await Task.sleep(for: .milliseconds(10)) }
-            var reading = try await DocumentReader.read(pixels)
-            // The middle of the first address has no letter positions, as when the reader gives a word no box.
-            unlocate("example.com", onLineContaining: "example.com/abcd", in: &reading)
-            return reading
+            // One document reading at a time, as in the app.
+            try await ReadingTurns.shared.run {
+                gate.arrive()
+                while !gate.isOpen { try await Task.sleep(for: .milliseconds(10)) }
+                var reading = try await DocumentReader.read(pixels)
+                // The middle of the first address has no letter positions, as when the reader gives a word no box.
+                unlocate("example.com", onLineContaining: "example.com/abcd", in: &reading)
+                return reading
+            }
         }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), readers: readers,
                                openAddress: { opened.append($0); return opens })
@@ -302,6 +308,10 @@ enum LinkChecks {
         defer { stage.close() }
         try await collectAndOpen(page([sentence, bare, coded], code: "https://example.com/map"), in: model, on: board)
         try await waitUntil("document reader") { gate.arrivals == 1 }
+        try await waitUntil("Live Text timers") {
+            clock.sleepers(until: ImageReadings.backupStart) == 1 && clock.sleepers(until: ImageReadings.backupShown) == 1
+        }
+        try await clock.pass(ImageReadings.backupShown)
         try await waitUntil("Live Text standing in") { model.canCopyAll }
         try check(model.links.isEmpty && model.result?.document == nil && model.result?.fragmentMap == nil,
                   "While the document reader is held, Live Text's text stands in and buttons wait for the document reader")
