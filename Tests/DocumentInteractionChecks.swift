@@ -80,6 +80,7 @@ enum DocumentInteractionChecks {
         guard let field = priceField(), panel.makeFirstResponder(field), let editor = field.currentEditor() as? NSTextView else {
             throw CheckFailure("Could not edit the price cell.")
         }
+        try check(editor.writingToolsBehavior == NSWritingToolsBehavior.none, "A table cell doesn't offer Writing Tools")
         editor.insertText("$165", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         try await pressButton("copyTable", in: host)
         let corrected = original.replacingOccurrences(of: "$160", with: "$165")
