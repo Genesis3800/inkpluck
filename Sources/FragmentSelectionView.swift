@@ -32,6 +32,8 @@ final class FragmentSelectionView: NSView {
     var commitFragment: (FragmentSpan, Bool) -> Void = { _, _ in }
     var removeFragment: (UUID) -> Void = { _ in }
     var copyFragments: () -> Void = {}
+    /// Called when the screenshot gains or loses keyboard focus.
+    var focusChanged: (Bool) -> Void = { _ in }
     var cellSelection: CanvasCellSelection? {
         didSet {
             // Cancel a drag if its starting selection was replaced.
@@ -112,21 +114,29 @@ final class FragmentSelectionView: NSView {
                 cellDrag = CellDrag(tableID: id, start: start, anchor: handle.fixed, end: handle.moving, operation: .resize(handle))
             } else {
                 let point = pixels(at: start)
-                guard let table = selection.tables.first(where: { $0.bounds.contains(point) }) else { return }
+                guard let table = selection.tables.first(where: { $0.bounds.contains(point) }) else {
+                    takeFocusFromClick()
+                    return
+                }
                 let cell = table.cell(at: point)
                 cellDrag = CellDrag(tableID: table.id, start: start, anchor: cell, end: cell, operation: adding ? .add : .replace)
             }
-            window?.makeFirstResponder(self)
+            takeFocusFromClick()
             needsDisplay = true
             return
         }
-        guard imageRect.contains(start) else { return }
+        // A click away from the text only gives the screenshot keyboard focus, so that a pinch zooms it.
+        guard imageRect.contains(start) else {
+            takeFocusFromClick()
+            return
+        }
         guard let anchor = map?.caret(at: pixels(at: start), nearest: false) else {
             if event.modifierFlags.contains(.command), !highlights.isEmpty { unmappedAddition() }
+            takeFocusFromClick()
             return
         }
         beginTextInteraction()
-        window?.makeFirstResponder(self)
+        takeFocusFromClick()
         drag = Drag(start: start, anchor: anchor, appending: event.modifierFlags.contains(.command))
     }
 
@@ -233,9 +243,25 @@ final class FragmentSelectionView: NSView {
         super.keyDown(with: event)
     }
 
+    /// A click anywhere in the screenshot area gives it the keyboard, and asks the menu bar panel to make Inkpluck active:
+    /// macOS sends trackpad pinches only to the active app.
+    func takeFocusFromClick() {
+        window?.makeFirstResponder(self)
+        NotificationCenter.default.post(name: PanelActivation.screenshotClicked, object: window)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { focusChanged(true) }
+        return accepted
+    }
+
     override func resignFirstResponder() -> Bool {
         let accepted = super.resignFirstResponder()
-        if accepted { cancelGesture() }
+        if accepted {
+            cancelGesture()
+            focusChanged(false)
+        }
         return accepted
     }
 

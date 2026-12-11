@@ -10,7 +10,7 @@ final class GestureTestPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) { cancelRequests += 1 }
 }
 
-private final class PinchEvent: NSEvent {
+final class PinchEvent: NSEvent {
     let target: NSWindow
     let point: CGPoint
     let amount: CGFloat
@@ -35,6 +35,46 @@ private final class PinchEvent: NSEvent {
 
 @MainActor
 enum PanelZoomChecks {
+    /// A pinch sent through the window as a trackpad sends it, in small steps. Each step multiplies the zoom by 1 + step.
+    static func pinch(_ steps: [CGFloat], in window: NSWindow, at point: CGPoint) async throws {
+        window.sendEvent(PinchEvent(.began, in: window, at: point, amount: 0))
+        for step in steps {
+            window.sendEvent(PinchEvent(.changed, in: window, at: point, amount: step))
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        window.sendEvent(PinchEvent(.ended, in: window, at: point, amount: 0))
+        // AppKit springs back from past a limit after the pinch ends.
+        try await Task.sleep(for: .milliseconds(400))
+    }
+
+    /// A click sent through the window, at a point in window coordinates.
+    static func click(in window: NSWindow, at point: CGPoint) throws {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                                 context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else {
+                throw CheckFailure("Missing click.")
+            }
+            window.sendEvent(event)
+        }
+    }
+
+    /// A point in the grey area beside the picture, in window coordinates.
+    static func margin(of scroll: NSScrollView) throws -> CGPoint {
+        guard let document = scroll.documentView else { throw CheckFailure("Missing screenshot.") }
+        let picture = document.convert(document.bounds, to: scroll)
+        let area = scroll.bounds
+        let point = picture.minY - area.minY > 6 ? CGPoint(x: area.midX, y: area.minY + 3)
+                  : picture.minX - area.minX > 6 ? CGPoint(x: area.minX + 3, y: area.midY) : nil
+        guard let point, !picture.contains(point) else { throw CheckFailure("The picture has no margin.") }
+        return scroll.convert(point, to: nil)
+    }
+
+    static func isEnabled(_ id: String, in host: NSView) -> Bool? {
+        host.layoutSubtreeIfNeeded()
+        return accessibilityButton(id, in: host)?.isAccessibilityEnabled?()
+    }
+
     /// macOS lines the menu bar panel up with its icon, and when it doesn't fit to the right of the icon it lines up the
     /// panel's right edge instead, which put most of it past the left edge of a 1352-point screen with the icon left of
     /// the notch.
@@ -126,40 +166,80 @@ enum PanelZoomChecks {
         _ = accessibilityButton(id, in: host)?.accessibilityPerformPress?()
     }
 
-    private static func checkZoomControls(scroll: NSScrollView, image: NSImage, panel: NSPanel, host: NSView) async throws {
+    private static func checkZoomControls(scroll: NSScrollView, image: NSImage, perPoint: CGFloat, panel: NSPanel, host: NSView) async throws {
         let fit = min(scroll.bounds.width / image.size.width, scroll.bounds.height / image.size.height)
+        let cap = max(fit, CanvasZoom.maxZoomPercent / 100 / perPoint)
         func isScale(_ scale: CGFloat) -> Bool { abs(scroll.magnification - scale) < 0.01 }
         try check(isScale(fit), "A newly opened screenshot fits entirely, including after text recognition")
         if let screen = panel.screen, screen.visibleFrame.width >= 1014, screen.visibleFrame.height >= 684 {
             try check(host.fittingSize == CGSize(width: 998, height: 660), "The popup uses its new canvas allowance on a roomy screen")
         }
+        try check(abs(scroll.minMagnification - fit) < 0.0001 && abs(scroll.maxMagnification - cap) < 0.0001,
+                  "The zoom goes from Fit to \(Int(CanvasZoom.maxZoomPercent))% of the size the screenshot had on screen")
+        try await waitUntil("Zoom out greyed out at Fit") { isEnabled("zoomOut", in: host) == false && isEnabled("zoomIn", in: host) == true }
         try await pressZoomSegment("zoomIn", in: host)
         try await waitUntil("zoom-in button") { isScale(fit * 1.25) }
         try check(scroll.hasHorizontalScroller && scroll.hasVerticalScroller, "Manual zoom supports both pan axes")
+        try await waitUntil("Zoom out available") { isEnabled("zoomOut", in: host) == true }
         try await pressZoomSegment("zoomOut", in: host)
         try await waitUntil("zoom-out button") { isScale(fit) }
+        try check(!scroll.hasHorizontalScroller && !scroll.hasVerticalScroller, "Zooming out to Fit goes back to fitting the screenshot")
+        // 100% is never below Fit.
+        let actual = max(fit, 1 / perPoint)
         try await pressZoomSegment("actualSize", in: host)
-        try await waitUntil("actual-size button") { isScale(1) }
-        for (key, code, expected) in [("=", UInt16(24), CGFloat(1.25)), ("-", UInt16(27), CGFloat(1))] {
+        try await waitUntil("actual-size button") { isScale(actual) }
+        try check(true, fit > 1 / perPoint ? "The 100% button stays at Fit when 100% is smaller than Fit" : "The 100% button shows the real size")
+        // The shortcuts work whatever has keyboard focus, here Copy Preview.
+        guard let preview = copyPreview(in: host), panel.makeFirstResponder(preview) else { throw CheckFailure("Copy Preview could not take focus.") }
+        for (key, code, expected) in [("=", UInt16(24), actual * 1.25), ("-", UInt16(27), actual)] {
             guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
                                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
                                                context: nil, characters: key, charactersIgnoringModifiers: key,
                                                isARepeat: false, keyCode: code) else { throw CheckFailure("Missing zoom shortcut.") }
-            guard panel.performKeyEquivalent(with: event) else { throw CheckFailure("The panel did not handle ⌘" + key) }
+            // SwiftUI enables the button for the shortcut on its next update.
+            try await waitUntil("the panel handling ⌘" + key) { host.layoutSubtreeIfNeeded(); return panel.performKeyEquivalent(with: event) }
             try await waitUntil("keyboard zoom") { isScale(expected) }
         }
-        try check(isScale(1), "The zoom buttons and ⌘= / ⌘− shortcuts adjust the displayed screenshot")
+        try check(isScale(actual) && panel.firstResponder === preview,
+                  "The zoom buttons and ⌘= / ⌘− shortcuts adjust the displayed screenshot, also while Copy Preview has focus")
+        try await pressButton("fitImage", in: host)
+        try await waitUntil("Fit") { isScale(fit) }
+
+        // A pinch zooms only while the screenshot has keyboard focus.
         let point = scroll.convert(CGPoint(x: scroll.bounds.midX, y: scroll.bounds.midY), to: nil)
-        for (amount, expected) in [(CGFloat(1), CGFloat(2)), (-0.25, 1.5)] {
-            for phase in [NSEvent.Phase.began, .changed, .ended] {
-                scroll.magnify(with: PinchEvent(phase, in: panel, at: point, amount: phase == .changed ? amount : 0))
-                try await Task.sleep(for: .milliseconds(30))
-            }
-            try await waitUntil("pinch magnification") { isScale(expected) }
-            // Let AppKit finish its gesture animation before beginning the next gesture.
-            try await Task.sleep(for: .milliseconds(250))
-            try check(isScale(expected), "Pinch settles at the requested scale")
+        try await pinch(Array(repeating: 0.1, count: 5), in: panel, at: point)
+        try check(isScale(fit) && !scroll.allowsMagnification && panel.firstResponder === preview,
+                  "While Copy Preview has focus, a pinch over the picture does nothing")
+        guard let selection = (descendant(of: host) { (_: FragmentSelectionView) in true }) else { throw CheckFailure("Missing selection canvas.") }
+        let highlights = selection.highlights
+        // The click asks the menu bar panel to make Inkpluck active. These checks have no menu bar panel, so nothing activates.
+        nonisolated(unsafe) var clickedWindows: [NSWindow?] = []
+        let observer = NotificationCenter.default.addObserver(forName: PanelActivation.screenshotClicked, object: nil, queue: nil) {
+            clickedWindows.append($0.object as? NSWindow)
         }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        try click(in: panel, at: try margin(of: scroll))
+        try check(panel.firstResponder === selection && scroll.allowsMagnification && isScale(fit) && selection.highlights == highlights,
+                  "A click beside the picture gives the screenshot keyboard focus without zooming or changing the selection")
+        try check(clickedWindows.count == 1 && clickedWindows.first.flatMap { $0 } === panel,
+                  "A click in the screenshot area asks the menu bar panel to make Inkpluck active, once")
+        try await pinch(Array(repeating: 0.1, count: 40), in: panel, at: point)
+        try await waitUntil("pinch to the largest zoom") { isScale(cap) }
+        try await waitUntil("Zoom in greyed out at the largest zoom") { isEnabled("zoomIn", in: host) == false }
+        try check(true, "A pinch zooms in as far as \(Int(CanvasZoom.maxZoomPercent))% and stops there")
+        try await pressZoomSegment("zoomIn", in: host)
+        try await Task.sleep(for: .milliseconds(100))
+        try check(isScale(cap), "Zoom in does nothing at the largest zoom")
+        try await pinch(Array(repeating: -0.1, count: 40), in: panel, at: point)
+        try await waitUntil("pinch out to Fit") { isScale(fit) }
+        try check(!scroll.hasHorizontalScroller && !scroll.hasVerticalScroller,
+                  "A pinch out stops at Fit and goes back to fitting the screenshot")
+        try await waitUntil("Zoom out greyed out after the pinch") { isEnabled("zoomOut", in: host) == false }
+        // One step within the limits multiplies the zoom exactly.
+        let expected = min(1.5, cap)
+        try await pinch([expected / scroll.magnification - 1], in: panel, at: point)
+        try await waitUntil("pinch magnification") { isScale(expected) }
+        try check(isScale(expected), "Pinch settles at the requested scale")
         let clip = scroll.contentView
         clip.scroll(to: CGPoint(x: 50, y: 50))
         scroll.reflectScrolledClipView(clip)
@@ -174,7 +254,7 @@ enum PanelZoomChecks {
             try await Task.sleep(for: .milliseconds(30))
         }
         try await waitUntil("scroll gesture panned") { abs(clip.bounds.origin.y - initial.y) > 1 }
-        try check(isScale(1.5), "Pinches zoom in both directions and two-finger scrolling pans at the same scale")
+        try check(isScale(min(1.5, cap)), "Pinches zoom in both directions and two-finger scrolling pans at the same scale")
         let position = clip.bounds.origin
         try await pressButton("toggleTranscript", in: host)
         try await waitUntil("transcript") { descendant(of: host) { (v: NSTextView) in v.accessibilityLabel() == "Extracted text" } != nil }
@@ -183,7 +263,7 @@ enum PanelZoomChecks {
             host.layoutSubtreeIfNeeded()
             guard let view: NSImageView = descendant(of: host, matching: { $0.image === image }), let canvas = view.enclosingScrollView else { return false }
             let p = canvas.contentView.bounds.origin
-            return abs(canvas.magnification - 1.5) < 0.01 && abs(p.x - position.x) < 1 && abs(p.y - position.y) < 1
+            return abs(canvas.magnification - min(1.5, cap)) < 0.01 && abs(p.x - position.x) < 1 && abs(p.y - position.y) < 1
         }
         print("PASS Show Transcript and Show Image retain the screenshot zoom and pan position")
         try await pressButton("fitImage", in: host)
@@ -202,8 +282,7 @@ enum PanelZoomChecks {
         guard let canvas = surface()?.enclosingScrollView else {
             throw CheckFailure("Missing screenshot viewport.")
         }
-        try check(canvas.allowsMagnification, "The panel enables native pinch at Fit")
-        try await checkZoomControls(scroll: canvas, image: result.image, panel: panel, host: host)
+        try await checkZoomControls(scroll: canvas, image: result.image, perPoint: result.pixelsPerPoint, panel: panel, host: host)
         try check(model.fragments.map(\.id) == ids && model.fragments.map(\.span) == spans &&
                   model.selectionText == "WAY · Key", "Zooming preserves both highlights and the edited preview")
         try await checkClearAndUndo(model: model, clipboard: clipboard, host: host)
@@ -211,8 +290,10 @@ enum PanelZoomChecks {
 
         // Send events into the native magnified document after panning each target into view.
         // These pixel positions come from the fixture independently of OCR geometry.
-        try await pressZoomSegment("actualSize", in: host)
-        scroll.setMagnification(3, centeredAt: CGPoint(x: 240, y: 180))
+        try await pressZoomSegment("zoomIn", in: host)
+        try await waitUntil("zoomed in") { scroll.hasHorizontalScroller }
+        let largest = scroll.maxMagnification
+        scroll.setMagnification(largest, centeredAt: CGPoint(x: 240, y: 180))
         func reveal(_ yFromTop: CGFloat) {
             let y = imageView.isFlipped ? yFromTop : imageView.bounds.height - yFromTop
             imageView.scrollToVisible(CGRect(x: 68, y: y - 10, width: 265, height: 20))
@@ -226,7 +307,7 @@ enum PanelZoomChecks {
         try await drag(in: imageView, image: result.image, from: CGPoint(x: 197, y: 69), to: CGPoint(x: 82, y: 69),
                        modifiers: .command)
         try await waitUntil("Panel Command-drag of KEY") { model.fragments.map(\.text) == ["WAY", "KEY"] }
-        try check(abs(scroll.magnification - 3) < 0.01 && abs(scroll.contentView.bounds.origin.y - firstOrigin.y) > 1,
+        try check(abs(scroll.magnification - largest) < 0.01 && abs(scroll.contentView.bounds.origin.y - firstOrigin.y) > 1,
                   "Panel preserves manual zoom and selects exact partial words after a pan")
         try copyShortcut(in: panel, clipboard: clipboard, expected: "WAYKEY", label: "Panel")
 

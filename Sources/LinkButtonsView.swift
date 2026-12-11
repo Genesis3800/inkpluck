@@ -198,6 +198,7 @@ final class LinkButtonsView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         isSelectingText = false // An earlier drag may never have ended, for example if the panel closed under it.
+        canvas.takeFocusFromClick()
         guard let button = button(at: convert(event.locationInWindow, from: nil)) else { return }
         press = (button.link, event)
     }

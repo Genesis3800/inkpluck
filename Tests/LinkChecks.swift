@@ -173,7 +173,7 @@ enum LinkChecks {
 
         let full = try await stage(CGSize(width: 3456, height: 2234), tinyLinks, zoom: zoom)
         defer { full.close() }
-        for (magnification, count) in [(0.25, 0), (0.5, 3), (1, 3), (6, 3)] {
+        for (magnification, count) in [(0.25, 0), (0.5, 3), (1, 3), (CanvasZoom.maxZoomPercent / 100, 3)] {
             full.scroll.setMagnification(magnification, centeredAt: CGPoint(x: 200, y: 2100))
             let sizes = full.buttons.visibleButtons.map { full.buttons.convert($0.frame, to: nil).width }
             try check(sizes.count == count && sizes.allSatisfy { abs($0 - 15) < 0.01 },

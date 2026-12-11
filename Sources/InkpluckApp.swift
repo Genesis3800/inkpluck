@@ -8,7 +8,8 @@ struct InkpluckApp: App {
     var body: some Scene {
         MenuBarExtra {
             PanelView(model: delegate.model, updates: delegate.updates, openSettings: delegate.openSettings,
-                      openAbout: delegate.openAbout, openChangelogs: delegate.openChangelogs, keepsOnScreen: true)
+                      openAbout: delegate.openAbout, openChangelogs: delegate.openChangelogs, keepsOnScreen: true,
+                      activatesApp: true)
         } label: {
             Image("InkpluckMenuBar", label: Text("Inkpluck"))
         }

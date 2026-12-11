@@ -10,6 +10,8 @@ struct PanelView: View {
     var openChangelogs: () -> Void = {}
     /// The menu bar panel moves itself back onto the screen when macOS places it partly off the screen.
     var keepsOnScreen = false
+    /// The menu bar panel makes Inkpluck the active app while it's open, so that trackpad pinches reach it.
+    var activatesApp = false
     @Environment(\.dismiss) private var dismiss
     @State private var panelOpen = false
     @State private var zoom = CanvasZoom()
@@ -65,6 +67,9 @@ struct PanelView: View {
         }
         .background {
             if keepsOnScreen { PanelPlacementKeeper().allowsHitTesting(false).accessibilityHidden(true) }
+        }
+        .background {
+            if activatesApp { PanelActivator().allowsHitTesting(false).accessibilityHidden(true) }
         }
         .onDisappear { setOpen(false) }
     }
@@ -195,6 +200,7 @@ private struct CanvasZoomControls: View {
             Button(action: zoom.zoomOut) { Image(systemName: "minus") }
                 .accessibilityLabel("Zoom out").accessibilityIdentifier("zoomOut")
                 .help("Zoom out").keyboardShortcut("-", modifiers: .command)
+                .disabled(!zoom.canZoomOut)
             Button(action: zoom.actualSize) {
                 // A fixed width keeps the buttons in place when the number gains or loses a digit.
                 Text(verbatim: "\(zoom.percent)%").monospacedDigit().frame(minWidth: 38)
@@ -204,6 +210,7 @@ private struct CanvasZoomControls: View {
             Button(action: zoom.zoomIn) { Image(systemName: "plus") }
                 .accessibilityLabel("Zoom in").accessibilityIdentifier("zoomIn")
                 .help("Zoom in").keyboardShortcut("=", modifiers: .command)
+                .disabled(!zoom.canZoomIn)
         }
         Button("Fit", action: zoom.fit)
             .accessibilityIdentifier("fitImage").help("Fit the whole image in the panel")
