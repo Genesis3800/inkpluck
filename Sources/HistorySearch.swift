@@ -80,7 +80,8 @@ final class HistorySearch {
     @ObservationIgnored private var retained: Set<UUID> = []
     @ObservationIgnored private var receivedEntries = false
     @ObservationIgnored private var supplied: [UUID: String] = [:]
-    /// The document reader's text for images whose row may hold Live Text's.
+    /// The document reader's text for images whose row may hold Live Text's, when saving it with the reading failed. It stays
+    /// until it is saved. One that failed waits for the next search, so a database that keeps failing isn't tried in a loop.
     @ObservationIgnored private var replacements: [UUID: String] = [:]
     // The editor needs the same text. Keep it so opening an indexed screenshot does not read it again.
     @ObservationIgnored private var loaded = false
@@ -142,13 +143,25 @@ final class HistorySearch {
         startWorker()
     }
 
-    /// The document reader's text replaces whatever the row held, and an open search follows the change.
-    func replaceText(_ transcript: String, for id: UUID) {
+    /// The document reader's text replaces whatever the row held, and an open search follows the change. The row is normally
+    /// saved together with the reading already. If that failed, it is saved here.
+    func replaceText(_ text: ImageReadings.DocumentText, for id: UUID) {
         guard !stopped, retained.contains(id) else { return }
         supplied[id] = nil
-        replacements[id] = transcript
         failed.remove(id)
-        startWorker()
+        guard text.searchRowSaved else {
+            replacements[id] = text.text
+            startWorker()
+            return
+        }
+        replacements[id] = nil
+        indexed.insert(id)
+        if isFiltering {
+            // The new text may no longer match. Ask again, so a stale hit can't come back.
+            matches.remove(id)
+            lookup()
+        }
+        Task { await refreshStorageUsage() }
     }
 
     func stop() {
@@ -194,7 +207,7 @@ final class HistorySearch {
 
     private var nextID: UUID? {
         // The editor has already done the expensive work for these images.
-        replacements.keys.first ?? supplied.keys.first ?? ordered.first { !indexed.contains($0) && !failed.contains($0) }
+        replacements.keys.first { !failed.contains($0) } ?? supplied.keys.first ?? ordered.first { !indexed.contains($0) && !failed.contains($0) }
     }
 
     private func startWorker() {
@@ -244,10 +257,11 @@ final class HistorySearch {
     }
 
     private func index(_ id: UUID) async throws {
-        let transcript: String
-        let replacing = replacements[id] != nil
-        if let replacement = replacements.removeValue(forKey: id) {
+        var transcript: String
+        var replacing = false
+        if let replacement = replacements[id] {
             transcript = replacement
+            replacing = true
         } else if let original = supplied.removeValue(forKey: id) {
             transcript = original
         } else {
@@ -255,11 +269,19 @@ final class HistorySearch {
             defer { indexingID = nil }
             // The image left history. Marking it keeps the worker from picking it again before the entry list catches up.
             guard let text = try await readText(id) else { failed.insert(id); return }
+            // The document reader read it meanwhile and saved its row with the reading.
+            if indexed.contains(id), replacements[id] == nil { return }
             transcript = text
+            if let replacement = replacements[id] {
+                // Saving the row with the reading failed. Save the document reader's text once, in place of anything older.
+                transcript = replacement
+                replacing = true
+            }
         }
         try Task.checkCancellation()
         let query = term
         let write = try await database.save(transcript, for: id, query: query, replacing: replacing)
+        if replacing, replacements[id] == transcript { replacements[id] = nil }
         guard retained.contains(id) else { return }
         guard write.saved else { failed.insert(id); return }
         supplied.removeValue(forKey: id)

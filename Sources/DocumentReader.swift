@@ -467,7 +467,7 @@ enum DocumentReader {
     }
 
     @concurrent
-    private static func codes(in image: CGImage) async throws -> [ImageLink] {
+    static func codes(in image: CGImage) async throws -> [ImageLink] {
         var request = DetectBarcodesRequest()
         request.symbologies = [.qr, .microQR]
         let size = CGSize(width: image.width, height: image.height)

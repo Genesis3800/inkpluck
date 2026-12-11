@@ -20,6 +20,13 @@ final class ImageReadings {
         case failed
     }
 
+    /// The document reader's text for an image's search row.
+    struct DocumentText: Sendable, Equatable {
+        let text: String
+        /// The row was saved together with the reading. If that failed, search saves it.
+        let searchRowSaved: Bool
+    }
+
     /// When the editor starts Live Text for an image someone is waiting for, and when it may show its text.
     static let backupStart: Double = 2
     static let backupShown: Double = 3
@@ -28,7 +35,7 @@ final class ImageReadings {
 
     let readiness: ReaderReadiness
     /// The document reader's text arrived for an image, to replace its search text.
-    @ObservationIgnored var onDocumentText: ((UUID, String) -> Void)?
+    @ObservationIgnored var onDocumentText: ((UUID, DocumentText) -> Void)?
     /// A saved reading changed an image's size in Storage.
     @ObservationIgnored var onSaved: ((UUID, HistoryStore.DraftSize) -> Void)?
 
@@ -36,6 +43,10 @@ final class ImageReadings {
     private let readers: TextReaders
     private let log = Logger(subsystem: "local.inkpluck.Inkpluck", category: "reading")
     private var jobs: [UUID: Job] = [:]
+    /// Images whose finished reading was saved and then left memory. They open from the saved file, never read again.
+    private var savedIDs: Set<UUID> = []
+    /// Saves still being written. Saves of one image are written in order.
+    private var saves: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     private var watches: [UUID: Watch] = [:]
     private var retained: Set<UUID>?
     /// Images that have only Live Text's text because the document reader wasn't ready. Read again once it is.
@@ -45,6 +56,9 @@ final class ImageReadings {
     private var readBeforeConfirmation: [UUID] = []
     private var firstReadingDone = false
     private var repairsSeen = 0
+    private var preparationsSeen = 0
+    /// A preparation finished before the history was known. Its images are looked at once they are.
+    private var unreadSearchPending = false
 
     private final class Job {
         let id: UUID
@@ -53,6 +67,8 @@ final class ImageReadings {
         let started: Double
         var priority: TaskPriority
         var task: Task<Void, Never>?
+        /// Marks the job failed after `readingLimit`. Cancelled when the result arrives.
+        var timeout: Task<Void, Never>?
         /// Read with a preparation that turned out bad. The image is read again.
         var stale = false
         var outcome: Outcome?
@@ -135,9 +151,13 @@ final class ImageReadings {
         return nil
     }
 
-    /// Replaces an image's saved reading, for example to keep a table under the identity its saved cells refer to.
+    /// Replaces an image's saved reading, for example to keep a table under the identity its saved cells refer to. A save of
+    /// the image that is still being written goes first, so it can't overwrite this one.
     func replaceSaved(_ reading: TextReading, for id: UUID) async {
-        if let size = await Self.save(reading, for: id, in: store) { onSaved?(id, size) }
+        let store = store
+        await queueSave(for: id) { [weak self] in
+            if let size = await Self.save(reading, for: id, in: store, withSearchRow: false).size { self?.onSaved?(id, size) }
+        }.value
     }
 
     // MARK: The editor
@@ -149,8 +169,29 @@ final class ImageReadings {
         let watch = Watch(id: id, pixels: pixels, opened: readers.clock.now, handler: handler)
         watches[id] = watch
         readiness.imageOpened()
+        guard savedIDs.contains(id) else {
+            startReading(for: watch)
+            return watch.token
+        }
+        // Its reading was saved, maybe just after the panel looked for the file. Load it rather than read the image again.
+        watch.timers.append(Task { [weak self, weak watch] in
+            let reading = await self?.saved(id)
+            guard let self, let watch, !watch.finished else { return }
+            if let reading {
+                deliver(.document(reading), to: watch)
+            } else {
+                savedIDs.remove(id)
+                startReading(for: watch)
+            }
+        })
+        return watch.token
+    }
+
+    /// Follows the image's document reading, or lets Live Text stand in at once while the reader isn't ready.
+    private func startReading(for watch: Watch) {
+        let id = watch.id
         if readiness.isReady {
-            follow(job(for: id, pixels: pixels), with: watch)
+            follow(job(for: id, pixels: watch.pixels), with: watch)
             hurry(jobs[id])
             // Start Live Text if the document reader hasn't finished after two seconds, and show its text from three.
             watch.timers.append(timer(after: Self.backupStart, for: watch) { [weak self] watch in
@@ -168,7 +209,6 @@ final class ImageReadings {
             if !awaitingReader.contains(id) { awaitingReader.append(id) }
             if let existing = jobs[id], existing.outcome == nil { follow(existing, with: watch) }
         }
-        return watch.token
     }
 
     func stopWatching(_ id: UUID) {
@@ -300,21 +340,37 @@ final class ImageReadings {
     /// the reader isn't ready. Returns nil if the image has left history.
     func searchText(for id: UUID) async throws -> String? {
         if let reading = await saved(id) { return reading.text }
+        if savedIDs.contains(id) {
+            // Saved while the file was being looked for, or the file has gone since.
+            if let reading = await saved(id) { return reading.text }
+            savedIDs.remove(id)
+        }
+        // A reading that is running or has just finished needs no picture.
+        if readiness.isReady, let job = reusableJob(id) { return try await text(of: job, pixels: nil) }
         let store = store
         guard let pixels = try await Self.picture(id, from: store) else { return nil }
-        if readiness.isReady {
-            let job = job(for: id, pixels: pixels, priority: .utility)
-            let outcome = await wait(for: job)
-            switch outcome {
-            case .document(let reading): return reading.text
-            case .failed(let liveText):
-                if let liveText { return liveText }
-                return try await backupText(pixels, reason: .failed)
-            }
-        }
+        // The editor cancels the search worker when it needs the reader. Don't start a background reading for it then.
+        try Task.checkCancellation()
+        if readiness.isReady { return try await text(of: job(for: id, pixels: pixels, priority: .utility), pixels: pixels) }
         // The document reader isn't ready. Index Live Text's text now and read the image again later.
         if !awaitingReader.contains(id) { awaitingReader.append(id) }
         return try await backupText(pixels, reason: .notReady)
+    }
+
+    /// The text of a document reading, or Live Text's if it fails.
+    private func text(of job: Job, pixels: CGImage?) async throws -> String? {
+        switch await wait(for: job) {
+        case .document(let reading):
+            // Its search row is saved with the reading. Waiting for it keeps search from saving the same text again.
+            await saving(job.id)
+            return reading.text
+        case .failed(let liveText):
+            if let liveText { return liveText }
+            var picture = pixels
+            if picture == nil { picture = try await Self.picture(job.id, from: store) }
+            guard let picture else { return nil }
+            return try await backupText(picture, reason: .failed)
+        }
     }
 
     private func backupText(_ pixels: CGImage, reason: BackupReason) async throws -> String {
@@ -350,25 +406,37 @@ final class ImageReadings {
         retained = ids
         awaitingReader.removeAll { !ids.contains($0) && watches[$0] == nil }
         readBeforeConfirmation.removeAll { !ids.contains($0) }
+        savedIDs.formIntersection(ids)
         for (id, job) in jobs where !ids.contains(id) && watches[id] == nil && job.outcome != nil { jobs[id] = nil }
+        if unreadSearchPending {
+            unreadSearchPending = false
+            findUnreadImages()
+        }
     }
 
     // MARK: Jobs
 
+    private func reusableJob(_ id: UUID) -> Job? {
+        guard let job = jobs[id], job.isReusable else { return nil }
+        return job
+    }
+
     private func job(for id: UUID, pixels: CGImage, priority: TaskPriority = .userInitiated) -> Job {
-        if let existing = jobs[id], existing.isReusable { return existing }
+        if let existing = reusableJob(id) { return existing }
+        // The caller found no usable saved reading, or knows it is stale.
+        savedIDs.remove(id)
         let job = Job(id: id, pixels: pixels, started: readers.clock.now, priority: priority)
         jobs[id] = job
         let read = readers.document, liveText = readers.liveText, store = store, clock = readers.clock
         job.task = Task(priority: priority) { [weak self] in
             let outcome = await Self.run(read: read, liveText: liveText, clock: clock, pixels: pixels)
             guard let self else { return }
-            await finish(job, with: outcome, store: store)
+            finish(job, with: outcome, store: store)
         }
-        Task { [weak self, weak job] in
+        job.timeout = Task { [weak self, weak job] in
             guard let clock = self?.readers.clock else { return }
             try? await clock.sleep(seconds: Self.readingLimit)
-            guard let self, let job, job.outcome == nil else { return }
+            guard !Task.isCancelled, let self, let job, job.outcome == nil else { return }
             job.timedOut = true
             log.error("The document reader had no result after \(Int(Self.readingLimit), privacy: .public) s for a \(job.width, privacy: .public) x \(job.height, privacy: .public) image")
             let failed = Outcome.failed(liveText: nil)
@@ -398,34 +466,71 @@ final class ImageReadings {
         }
     }
 
-    private func finish(_ job: Job, with outcome: Outcome, store: HistoryStore) async {
+    private func finish(_ job: Job, with outcome: Outcome, store: HistoryStore) {
+        job.timeout?.cancel()
         if !firstReadingDone {
             firstReadingDone = true
             readiness.noteFirstUse(seconds: readers.clock.now - job.started)
         }
-        if case .document(let reading) = outcome {
+        if case .document = outcome {
             // While a new preparation is being checked, its readings may be bad. Read them again if it was.
             if readiness.isPreparing { readBeforeConfirmation.append(job.id) }
             awaitingReader.removeAll { $0 == job.id }
-            // Save only while the image is still in history. A reading that arrives after the image was deleted is dropped.
-            if let size = await Self.save(reading, for: job.id, in: store) { onSaved?(job.id, size) }
-            onDocumentText?(job.id, reading.text)
         }
         job.outcome = outcome
         job.timedOut = job.timedOut && !job.isReusable
         let listeners = job.listeners, waiters = job.waiters
         job.listeners = [:]
         job.waiters = []
+        // The panel hears about the result before it is saved, which takes a few milliseconds more.
         for listener in listeners.values { listener(outcome) }
         for waiter in waiters { waiter.resume(returning: outcome) }
         // A reading that timed out may finish while a newer one of the same image runs. Its result is used all the same.
         if case .document = outcome, let watch = watches[job.id], !watch.finished, jobs[job.id] !== job {
             deliver(outcome, to: watch)
         }
+        guard case .document(let reading) = outcome else { return }
+        let id = job.id
+        queueSave(for: id) { [weak self] in
+            // Save only while the image is still in history. A reading that arrives after the image was deleted is dropped.
+            let saved = await Self.save(reading, for: id, in: store, withSearchRow: true)
+            guard let self else { return }
+            if let size = saved.size { onSaved?(id, size) }
+            onDocumentText?(id, DocumentText(text: reading.text, searchRowSaved: saved.searchRow))
+            // The saved file stands in for the result from now on. One that couldn't be saved stays in memory.
+            if saved.size != nil, jobs[id] === job, !job.stale, job.listeners.isEmpty, job.waiters.isEmpty {
+                jobs[id] = nil
+                savedIDs.insert(id)
+            }
+        }
     }
 
-    @concurrent private static func save(_ reading: TextReading, for id: UUID, in store: HistoryStore) async -> HistoryStore.DraftSize? {
-        try? store.saveReading(reading, for: id)
+    /// Runs `save` once the image's earlier saves are written.
+    @discardableResult
+    private func queueSave(for id: UUID, _ save: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let earlier = saves[id]?.task
+        let token = UUID()
+        let task = Task { [weak self] in
+            await earlier?.value
+            await save()
+            if self?.saves[id]?.token == token { self?.saves[id] = nil }
+        }
+        saves[id] = (token, task)
+        return task
+    }
+
+    /// Waits until the image's saves are written.
+    private func saving(_ id: UUID) async {
+        while let save = saves[id] { await save.task.value }
+    }
+
+    /// Saves a reading and, with `withSearchRow`, the image's search row first, so a saved reading always comes with its
+    /// text in search, also when the app quits right after.
+    @concurrent private static func save(_ reading: TextReading, for id: UUID, in store: HistoryStore,
+                                         withSearchRow: Bool) async -> (size: HistoryStore.DraftSize?, searchRow: Bool) {
+        let searchRow = withSearchRow && (try? store.saveNormalizedTranscript(TranscriptIndex.normalize(reading.text), for: id,
+                                                                              replacing: true)) != nil
+        return ((try? store.saveReading(reading, for: id)) ?? nil, searchRow)
     }
 
     // MARK: Readiness
@@ -444,11 +549,61 @@ final class ImageReadings {
             for id in readBeforeConfirmation {
                 // Its finished reading can't be reused: the image is read again and the new result replaces the saved one.
                 jobs[id]?.stale = true
+                savedIDs.remove(id)
                 if !awaitingReader.contains(id) { awaitingReader.append(id) }
             }
         }
         readBeforeConfirmation = []
+        if readiness.preparations > preparationsSeen {
+            preparationsSeen = readiness.preparations
+            findUnreadImages()
+        }
         catchUp()
+    }
+
+    /// An image that got Live Text's text because the reader wasn't ready has a search row but no saved reading. If the app
+    /// quit before the reader was ready, nothing else remembers it. After each preparation, every such image is read once in
+    /// the background. An image whose reading failed looks the same, which is why this waits for a preparation. A search row
+    /// that kept Live Text's text next to a saved reading, as earlier builds could leave it, gets the reading's text.
+    private func findUnreadImages() {
+        guard let ids = retained else {
+            unreadSearchPending = true
+            return
+        }
+        let store = store
+        // Images being read or saved now get their row with the new reading.
+        let busy = Set(jobs.keys).union(saves.keys).union(awaitingReader)
+        Task(priority: .utility) { [weak self] in
+            let found = await Self.unread(among: ids, repairingRowsExcept: busy, in: store)
+            guard let self else { return }
+            for id in found.unread where retained?.contains(id) == true && jobs[id] == nil && !savedIDs.contains(id) {
+                if !awaitingReader.contains(id) { awaitingReader.append(id) }
+            }
+            for (id, text) in found.repaired where retained?.contains(id) == true {
+                onDocumentText?(id, DocumentText(text: text, searchRowSaved: true))
+            }
+            catchUp()
+        }
+    }
+
+    @concurrent private static func unread(among ids: Set<UUID>, repairingRowsExcept busy: Set<UUID>,
+                                           in store: HistoryStore) async -> (unread: [UUID], repaired: [(UUID, String)]) {
+        guard let indexed = try? store.indexedTranscriptIDs() else { return ([], []) }
+        var unread: [UUID] = [], repaired: [(UUID, String)] = []
+        for id in ids.intersection(indexed) {
+            switch try? store.savedReading(for: id) {
+            case .reading(let reading)?:
+                guard !busy.contains(id) else { continue }
+                // A row that already holds this text is left as it is.
+                switch try? store.saveNormalizedTranscript(TranscriptIndex.normalize(reading.text), for: id, replacing: true) {
+                case .replaced?, .inserted?: repaired.append((id, reading.text))
+                case .existing?, .removed?, nil: break
+                }
+            case .newer?: break
+            case .unusable?, nil: unread.append(id)
+            }
+        }
+        return (unread, repaired)
     }
 
     /// Reads the images that only have Live Text's text, starting with the open one.
@@ -462,8 +617,12 @@ final class ImageReadings {
                     follow(job, with: watch)
                     hurry(job)
                     _ = await wait(for: job)
-                } else if retained?.contains(id) != false, let pixels = try? await Self.picture(id, from: store) {
-                    _ = await wait(for: job(for: id, pixels: pixels, priority: .utility))
+                } else if retained?.contains(id) != false, !savedIDs.contains(id) {
+                    if let job = reusableJob(id) {
+                        _ = await wait(for: job)
+                    } else if let pixels = try? await Self.picture(id, from: store), !savedIDs.contains(id) {
+                        _ = await wait(for: job(for: id, pixels: pixels, priority: .utility))
+                    }
                 }
             }
             self?.catchingUp = nil
