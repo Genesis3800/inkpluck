@@ -196,6 +196,7 @@ final class PanelModel {
     }
     var automaticCollection: Bool { !(history?.isPaused ?? false) && !historyNeedsRepair }
     var historySettingsReady: Bool { history?.isReady == true }
+    var historyCleanupPending: Bool { history?.cleanupPending == true }
     var historyNeedsRepair: Bool { history?.needsRepair == true }
 
     func repairHistory() async {
@@ -289,7 +290,7 @@ final class PanelModel {
     private func requestChange(_ plan: HistoryChangePlan) async {
         guard historySettingsReady, !isChangingHistory, !finishingUpdate else { return }
         settingsError = nil
-        if !plan.affectedIDs.isEmpty {
+        if !plan.affectedIDs.isEmpty || (plan.change == .clear && historyCleanupPending) {
             storageConfirmation = StorageConfirmation(plan: plan)
         } else if case .limit = plan.change {
             await applyStorageChange(plan)
@@ -531,23 +532,13 @@ final class PanelModel {
             notice = "The saved text has no image highlight. Open its transcript, or drag without ⌘ to replace it."
             return
         }
-        var next = span.range.lowerBound
-        var ranges: [Range<Int>] = []
-        var overlapped: [(id: UUID, ranges: [Range<Int>])] = []
+        let updated: [SelectedFragment]
         if additive {
-            // Keep edits to previously selected characters when a later drag overlaps them. Saved drags may come from an
-            // earlier reading whose character ranges don't fit this one, so find them by their place on the image.
-            let placed = fragments.map { (id: $0.id, ranges: map.ranges(of: $0.span)) }
-            overlapped = placed.filter { $0.ranges.contains { $0.overlaps(span.range) } }
-            let occupied = placed.flatMap(\.ranges).sorted { $0.lowerBound < $1.lowerBound }
-            for range in occupied where range.overlaps(span.range) {
-                if next < range.lowerBound { ranges.append(next..<range.lowerBound) }
-                next = max(next, range.upperBound)
-            }
+            guard let combined = adding(span, in: map) else { return }
+            updated = combined
+        } else {
+            updated = [SelectedFragment(span)]
         }
-        if next < span.range.upperBound { ranges.append(next..<span.range.upperBound) }
-        let additions = ranges.compactMap { map.span(in: $0) }.map(SelectedFragment.init)
-        guard !additions.isEmpty else { return }
         beginTextInteraction()
         clearNotice()
         clearedSelection = nil
@@ -556,33 +547,62 @@ final class PanelModel {
         selection = ""
         nativeRanges = []
         nativePreview = nil
-        if additive { insert(additions, around: overlapped) } else { fragments = additions }
+        fragments = updated
         saveDraft()
     }
 
-    /// A drag across earlier pieces adds its new characters beside them, so the copied text keeps its reading order. A drag
-    /// that overlaps nothing comes after the earlier pieces, in gesture order.
-    private func insert(_ additions: [SelectedFragment], around overlapped: [(id: UUID, ranges: [Range<Int>])]) {
-        var added: Set<UUID> = []
-        for addition in additions {
-            let range = addition.span.range
-            // Directly before the overlapped piece that follows it in the text, or else directly after the one before it.
-            let following = overlapped.filter { $0.ranges.allSatisfy { $0.lowerBound >= range.upperBound } }
-                .min { ($0.ranges.first?.lowerBound ?? 0) < ($1.ranges.first?.lowerBound ?? 0) }
-            let preceding = overlapped.filter { $0.ranges.allSatisfy { $0.upperBound <= range.lowerBound } }
-                .max { ($0.ranges.last?.upperBound ?? 0) < ($1.ranges.last?.upperBound ?? 0) }
-            if let following, let index = fragments.firstIndex(where: { $0.id == following.id }) {
-                fragments.insert(addition, at: index)
-            } else if let preceding, var index = fragments.firstIndex(where: { $0.id == preceding.id }) {
-                index += 1
-                // Characters added after the same piece keep their own order.
-                while index < fragments.endIndex, added.contains(fragments[index].id) { index += 1 }
-                fragments.insert(addition, at: index)
-            } else {
-                fragments.append(addition)
-            }
-            added.insert(addition.id)
+    /// Keep each edited fragment intact. When a drag joins earlier fragments, place the
+    /// joined group at its first gesture position; all other gestures keep their order.
+    private func adding(_ span: FragmentSpan, in map: FragmentMap) -> [SelectedFragment]? {
+        var touched = IndexSet()
+        var group: [(extent: Range<Int>, fragment: SelectedFragment)] = []
+        var occupied: [(range: Range<Int>, owner: Int)] = []
+        for (index, fragment) in fragments.enumerated() {
+            // Restored fragments may have offsets from an older OCR result.
+            let ranges = map.ranges(of: fragment.span)
+            let overlaps = ranges.filter { $0.overlaps(span.range) }
+            guard !overlaps.isEmpty, let first = ranges.first, let last = ranges.last else { continue }
+            touched.insert(index)
+            occupied.append(contentsOf: overlaps.map { (range: $0, owner: group.count) })
+            group.append((first.lowerBound..<last.upperBound, fragment))
         }
+        guard let anchor = touched.first else { return fragments + [SelectedFragment(span)] }
+
+        var extendedWhitespace = false
+        func addGap(_ range: Range<Int>, beside owner: Int, leading: Bool) {
+            if let gap = map.span(in: range) {
+                group.append((range, SelectedFragment(gap)))
+            } else if let spaces = map.whitespace(in: range) {
+                // A line break, or space with no glyph box, belongs to the neighbouring
+                // highlight. Remember its source range so another drag adds it only once.
+                let extent = group[owner].extent
+                let extended = min(extent.lowerBound, range.lowerBound)..<max(extent.upperBound, range.upperBound)
+                let old = group[owner].fragment.span
+                let prefix = leading ? spaces : "", suffix = leading ? "" : spaces
+                group[owner].extent = extended
+                group[owner].fragment.span = FragmentSpan(range: extended, text: prefix + old.text + suffix,
+                                                         boxes: old.boxes, firstLine: old.firstLine)
+                group[owner].fragment.text = prefix + group[owner].fragment.text + suffix
+                extendedWhitespace = true
+            }
+        }
+
+        var next = span.range.lowerBound
+        var previous: Int?
+        for (range, owner) in occupied.sorted(by: { $0.range.lowerBound < $1.range.lowerBound }) {
+            if next < range.lowerBound { addGap(next..<range.lowerBound, beside: previous ?? owner, leading: previous == nil) }
+            if next < range.upperBound {
+                next = range.upperBound
+                previous = owner
+            }
+        }
+        if next < span.range.upperBound, let previous { addGap(next..<span.range.upperBound, beside: previous, leading: false) }
+
+        let ordered = group.sorted { $0.extent.lowerBound < $1.extent.lowerBound }.map(\.fragment)
+        var combined = fragments
+        combined.remove(atOffsets: touched)
+        combined.insert(contentsOf: ordered, at: anchor)
+        return !extendedWhitespace && combined.elementsEqual(fragments, by: { $0.id == $1.id }) ? nil : combined
     }
 
     func editCopyPreview(_ text: String, replacing range: NSRange? = nil) {

@@ -27,6 +27,7 @@ final class ImageHistory {
     private(set) var isPaused = false
     private(set) var usedBytes: Int64 = 0
     private(set) var isReady = false
+    private(set) var cleanupPending = false
     private(set) var needsRepair = false
     private(set) var skippedFromLastCopy = 0
     let search: HistorySearch
@@ -310,6 +311,7 @@ final class ImageHistory {
         }
         sizes = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0.byteCount) })
         usedBytes = snapshot.usedBytes
+        cleanupPending = snapshot.cleanupPending
         // A draft can be saved after the writer reads its snapshot but before the UI sees it.
         editedSizes = editedSizes.filter { id, edit in sizes[id] != nil && edit.savedAt > snapshot.sampledAt }
         for (id, edit) in editedSizes { updateSize(edit.bytes, for: id) }

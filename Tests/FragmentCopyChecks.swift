@@ -358,6 +358,36 @@ struct FragmentCopyChecks {
         canvas.cancelOperation(nil)
         try check(panel.cancelRequests == cancelRequests + 1 && model.selectionText == "KEYPADWAY",
                   "Cancelling on the image without a drag passes the request on to the panel")
+        func keypadPart(_ offsets: Range<Int>) throws -> FragmentSpan {
+            let start = keypad.range.lowerBound
+            guard let part = map.span(in: (start + offsets.lowerBound)..<(start + offsets.upperBound)) else {
+                throw CheckFailure("Missing KEYPAD subrange.")
+            }
+            return part
+        }
+        // Reverse gesture order within the bridge, with two unrelated gestures in between and after it.
+        model.commitFragment(try keypadPart(3..<4), additive: false) // P
+        let editedID = model.fragments[0].id
+        model.editCopyPreview("p")
+        model.commitFragment(spans[0], additive: true) // WAY
+        model.commitFragment(try keypadPart(1..<2), additive: true) // E
+        model.commitFragment(try keypadPart(0..<1), additive: true) // K
+        let beforeBridge = model.fragments.map(\.id)
+        model.commitFragment(try keypadPart(1..<4), additive: true) // EYP
+        try check(model.fragments.map(\.text) == ["E", "Y", "p", "WAY", "K"] &&
+                  model.fragments[2].id == editedID && model.fragments.suffix(2).map(\.id) == [beforeBridge[1], beforeBridge[3]],
+                  "Bridging reverse-ordered fragments preserves their edits and the order of unrelated gestures")
+        panel.makeFirstResponder(canvas)
+        try copyShortcut(in: panel, clipboard: clipboard, expected: "EYpWAYK", label: "Joined disjoint fragments")
+        model.commitFragment(try keypadPart(2..<3), additive: false) // Y
+        model.commitFragment(try keypadPart(1..<2), additive: true) // E
+        let previousIDs = model.fragments.map(\.id)
+        model.commitFragment(try keypadPart(1..<3), additive: true) // EY was already fully selected
+        try check(model.selectionText == "EY" && model.fragments.map(\.id) == Array(previousIDs.reversed()),
+                  "A connecting drag reorders already-selected letters without duplicating them")
+        let orderedIDs = model.fragments.map(\.id)
+        model.commitFragment(try keypadPart(1..<3), additive: true)
+        try check(model.fragments.map(\.id) == orderedIDs, "Repeating the same connecting drag leaves the fragments intact")
         model.commitFragment(spans[0], additive: false)
         model.commitFragment(spans[1], additive: true)
         let repeatEditor = try await focusPreview(in: host, showing: "WAYKEY")
@@ -401,5 +431,54 @@ struct FragmentCopyChecks {
         try check(model.selectionText == "a newer preview edit",
                   "A stale editor cannot overwrite a newer edit to the same fragments")
         try await PanelZoomChecks.transcript(model: model, clipboard: clipboard, panel: panel, host: host)
+        try await checkBridgedWhitespace(directory.appending(path: "bridge-whitespace"))
+    }
+
+    @MainActor private static func checkBridgedWhitespace(_ directory: URL) async throws {
+        let stage = try await ReadingStage(directory, images: 1)
+        try await stage.open(0)
+        var reading = stage.reading(0) // ALPHA BETA, with no box for its space
+        var second = reading.lines[0]
+        second.start = reading.text.count + 1
+        second.boxes = second.boxes.map { $0.isNull ? $0 : $0.offsetBy(dx: 0, dy: 30) }
+        second.bounds = second.bounds.offsetBy(dx: 0, dy: 30)
+        reading.lines.append(second)
+        reading.text += "\n" + second.text
+        try await waitUntil("stand-in reader requested") { stage.document.waiting == 1 }
+        stage.document.answer(with: reading)
+        try await waitUntil("stand-in lines") { stage.model.result?.fragmentMap != nil && stage.hasSavedReading(0) }
+        guard let map = stage.model.result?.fragmentMap, let alpha = map.span(in: 0..<5), let beta = map.span(in: 6..<10),
+              let line = map.span(in: 0..<10), let secondAlpha = map.span(in: 11..<16),
+              let secondBeta = map.span(in: 17..<21), let bridge = map.span(in: 0..<16) else {
+            throw CheckFailure("Missing stand-in line ranges.")
+        }
+        let model = stage.model!
+        model.commitFragment(beta, additive: false)
+        model.commitFragment(alpha, additive: true)
+        model.commitFragment(line, additive: true)
+        model.commitFragment(line, additive: true)
+        try check(model.fragments.count == 2 && model.selectionText == "ALPHA BETA",
+                  "Joining words keeps their unboxed space exactly once without an extra highlight")
+
+        model.commitFragment(secondAlpha, additive: false)
+        model.editCopyPreview("Edited")
+        model.commitFragment(secondBeta, additive: true)
+        model.commitFragment(line, additive: true)
+        let ids = model.fragments.map(\.id)
+        model.commitFragment(bridge, additive: true)
+        model.copy(all: false)
+        let expectedIDs = [ids[2], ids[0], ids[1]]
+        try check(model.fragments.map(\.id) == expectedIDs && model.fragments.map(\.text) == ["ALPHA BETA\n", "Edited", "BETA"] &&
+                  stage.board.string(forType: .string) == "ALPHA BETA\nEditedBETA",
+                  "A connecting drag across two lines copies their newline and preserves edits and unrelated fragments")
+        await stage.finish()
+
+        let reopened = try await ReadingStage(directory, images: 0)
+        try await reopened.open(0, waitForText: true)
+        try await waitUntil("restored lines") { reopened.model.result?.fragmentMap != nil }
+        reopened.model.commitFragment(bridge, additive: true)
+        try check(reopened.model.fragments.map(\.id) == expectedIDs && reopened.model.selectionText == "ALPHA BETA\nEditedBETA",
+                  "The joined newline and its neighbouring edits survive relaunch and a repeated connecting drag")
+        await reopened.finish()
     }
 }

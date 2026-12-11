@@ -957,10 +957,11 @@ extension HistoryChecks {
         let files = FileManager.default
         func names() throws -> [String] { try files.contentsOfDirectory(atPath: directory.path).filter { !$0.hasPrefix(".") } }
         try expect(try names().sorted() == ["entry-\(entry.id)", "index.json"], "A capture leaves no staging folder behind")
+        let png = try Data(contentsOf: directory.appending(path: "entry-\(entry.id)/image.png"))
         func leftover(_ name: String, lockFile: Bool) throws -> URL {
             let folder = directory.appending(path: name)
             try files.createDirectory(at: folder, withIntermediateDirectories: false)
-            try files.copyItem(at: directory.appending(path: "entry-\(entry.id)/image.png"), to: folder.appending(path: "image.png"))
+            try png.write(to: folder.appending(path: "image.png"))
             if lockFile { try Data().write(to: folder.appending(path: ".lock")) }
             return folder
         }
@@ -974,11 +975,36 @@ extension HistoryChecks {
         try expect(reopened.entries.map(\.id) == [entry.id] && !stopped.contains { files.fileExists(atPath: $0.path) } &&
                    files.fileExists(atPath: busy.appending(path: "image.png").path),
                    "Opening history removes staging and removal leftovers, but not a folder another running copy is still preparing")
-        close(lock)
         _ = try leftover("removing-\(UUID())", lockFile: false)
         let stamp = HistoryClipboardVersion(board: "fixture", boot: "fixture", version: 1)
         let cleared = try store.apply(HistoryChange.clear.plan(for: [entry.id]), clipboard: stamp, requestedAt: .now)
-        try expect(cleared == .applied && (try names()) == ["index.json"], "Clear History also removes staging and removal leftovers")
+        let onlyBusy = try await store.snapshot()
+        close(lock)
+        try expect(cleared == .applied && !onlyBusy.cleanupPending && (try names()).sorted() == [busy.lastPathComponent, "index.json"].sorted(),
+                   "Clear History removes abandoned files and leaves the live capture and its lock alone")
+
+        // With zero rows, a failed cleanup must still be visible and actionable after the next launch.
+        let blocked = try leftover("removing-\(UUID())", lockFile: false).appending(path: "image.png")
+        try files.setAttributes([.immutable: true], ofItemAtPath: blocked.path)
+        defer { try? files.setAttributes([.immutable: false], ofItemAtPath: blocked.path) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
+        model.startHistory()
+        try await wait("pending cleanup with an empty sidebar") { model.historySettingsReady }
+        try expect(model.historyCleanupPending && model.historyEntries.isEmpty && files.fileExists(atPath: blocked.path),
+                   "An undeletable screenshot is reported as pending cleanup when history reopens with zero entries")
+        await model.requestClearHistory()
+        try expect(model.storageConfirmation?.plan.change == .clear, "Clear History can retry cleanup with zero entries")
+        await model.confirmStorageChange()
+        try expect(model.settingsError != nil && model.historyCleanupPending && files.fileExists(atPath: blocked.path),
+                   "Clear History reports an error while an abandoned screenshot is still locked")
+        try files.setAttributes([.immutable: false], ofItemAtPath: blocked.path)
+        await model.requestClearHistory()
+        await model.confirmStorageChange()
+        try expect(model.settingsError == nil && !model.historyCleanupPending && !files.fileExists(atPath: blocked.path),
+                   "Retry after unlocking the screenshot removes the leftover and clears the pending state")
+        await model.finishHistory()
     }
 
     /// Deleting an evicted image stops partway at a folder that can't be emptied, after it was renamed for removal.
@@ -1021,6 +1047,26 @@ extension HistoryChecks {
         try expect(reported && (try? Data(contentsOf: folder.appending(path: "selection-damaged.json"))) == garbage &&
                    (try store.selection(for: entry.id)).nativeText == "new edit",
                    "An unreadable saved selection is reported and kept aside before the next edit replaces it")
+
+        let draft = folder.appending(path: "selection.json")
+        let secondGarbage = Data("{ another broken selection".utf8)
+        try secondGarbage.write(to: draft, options: .atomic)
+        try files.setAttributes([.immutable: true], ofItemAtPath: draft.path)
+        defer { try? files.setAttributes([.immutable: false], ofItemAtPath: draft.path) }
+        let other = HistoryStore(directory: directory)
+        var restoreBlocked = false, saveBlocked = false
+        do { _ = try store.selection(for: entry.id) } catch { restoreBlocked = true }
+        do { _ = try other.saveSelection(SavedSelection(nativeText: "replacement"), for: entry.id) } catch { saveBlocked = true }
+        try expect(restoreBlocked && saveBlocked && (try Data(contentsOf: draft)) == secondGarbage &&
+                   (try Data(contentsOf: folder.appending(path: "selection-damaged.json"))) == garbage,
+                   "A failed backup preserves both the damaged draft and the earlier backup across store instances")
+        try files.setAttributes([.immutable: false], ofItemAtPath: draft.path)
+        _ = try other.saveSelection(SavedSelection(nativeText: "retried"), for: entry.id)
+        let backups = try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("selection-damaged") }
+        try expect(Set(try backups.map { try Data(contentsOf: $0) }) == [garbage, secondGarbage] &&
+                   (try store.selection(for: entry.id)).nativeText == "retried",
+                   "Retrying the edit preserves each damaged draft then saves the corrected selection")
 
         let index = directory.appending(path: "index.json")
         var archive = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String: Any]

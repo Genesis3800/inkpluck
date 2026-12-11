@@ -101,6 +101,12 @@ extension FragmentMap {
         return FragmentSpan(range: range, text: String(characters[range]), boxes: boxes, firstLine: firstLine)
     }
 
+    func whitespace(in range: Range<Int>) -> String? {
+        guard range.lowerBound >= 0, range.upperBound <= characters.count,
+              characters[range].allSatisfy(\.isWhitespace) else { return nil }
+        return String(characters[range])
+    }
+
     /// The characters a saved drag takes up in this reading, as runs of neighbouring characters.
     func ranges(of span: FragmentSpan) -> [Range<Int>] {
         // A drag made from this reading keeps its exact range, spaces at its ends included.

@@ -168,7 +168,10 @@ private struct StorageSettingsView: View {
                 } else if !model.historySettingsReady, let notice = model.historyNotice {
                     Text(verbatim: notice).font(.callout).foregroundStyle(.secondary)
                 }
-                if let bytes = model.storageBytes {
+                if model.historyCleanupPending {
+                    Text(model.historyEntries.isEmpty ? "History cleanup is pending. Try Clear History again." : "History cleanup is pending.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else if let bytes = model.storageBytes {
                     Text("\(bytes.formatted(.byteCount(style: .file, spellsOutZero: false))) on this Mac")
                         .font(.callout).foregroundStyle(.secondary)
                 }
@@ -345,6 +348,7 @@ private struct HistoryCleanupView: View {
                 }
                 .onSubmit(review)
             }
+            .disabled(model.historyEntries.isEmpty)
             .onGeometryChange(for: Bool.self) { $0.size.width < 380 } action: { narrow = $0 }
             if let error = input.error {
                 Text(error).font(.caption).foregroundStyle(.red)
@@ -359,10 +363,11 @@ private struct HistoryCleanupView: View {
                 .foregroundStyle(.red)
                 .fixedSize()
                 .accessibilityIdentifier("clearEntireHistory")
+                .disabled(model.historyEntries.isEmpty && !model.historyCleanupPending)
             }
         }
         .modifier(SettingsGroup())
-        .disabled(!model.historySettingsReady || model.isChangingHistory || model.historyEntries.isEmpty)
+        .disabled(!model.historySettingsReady || model.isChangingHistory)
         .onChange(of: mode) { resetInput() }
         .onChange(of: model.historyEntries.count) {
             if model.historyEntries.isEmpty { resetInput() }
@@ -629,7 +634,8 @@ private struct StorageChangeSheet: View {
         case .clearCustom:
             count == 1 ? "This saved image and its edits will be removed." : "These \(imageCount(count)) and their edits will be removed."
         case .clear:
-            "This deletes all \(imageCount(count)) and their saved edits from history. The open screenshot will close."
+            count == 0 ? "This removes files left by an interrupted save or deletion. The open screenshot will close."
+                       : "This deletes all \(imageCount(count)) and their saved edits from history. The open screenshot will close."
         }
     }
 }
