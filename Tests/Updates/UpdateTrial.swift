@@ -8,18 +8,27 @@ enum UpdateTrial {
     static let directory = URL.applicationSupportDirectory.appending(path: "SparkleTrial", directoryHint: .isDirectory)
     static let board = NSPasteboard.withUniqueName()
     private static var schedulingProbe: NSKeyValueObservation?
+    private static var skippedFromManualCheck = false
+    private static var checkedAgainAfterSkip = false
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
     static var edited: String { trial.hasPrefix("automatic-") ? "" : "WAY · Key" }
 
     static func makeModel() -> PanelModel {
         let args = ProcessInfo.processInfo.arguments
         if let i = args.firstIndex(of: "--trial"), args.indices.contains(i + 1), version == "17" {
+            // Each trial starts from fresh preferences in this disposable bundle's container. Opening the same
+            // trial again keeps them, as a second launch of the app would.
+            if defaults.string(forKey: "InkpluckTrial") != args[i + 1], let domain = Bundle.main.bundleIdentifier {
+                defaults.removePersistentDomain(forName: domain)
+            }
             defaults.set(args[i + 1], forKey: "InkpluckTrial")
         }
         return PanelModel(pasteboard: board, historyStore: HistoryStore(directory: historyFolder))
     }
 
     static var trial: String { defaults.string(forKey: "InkpluckTrial") ?? "missing" }
+    /// The scenario, without the trial's unique suffix.
+    static var mode: String { String(trial[..<(trial.lastIndex(of: "-") ?? trial.endIndex)]) }
     static var historyFolder: URL { directory.appending(path: trial, directoryHint: .isDirectory) }
     static func log(_ text: String) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -36,8 +45,8 @@ enum UpdateTrial {
         init(_ text: String) { errorDescription = text }
     }
 
-    static func wait(_ label: String, _ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(60)
+    static func wait(_ label: String, seconds: Int = 60, _ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(seconds)
         while !predicate() {
             guard ContinuousClock.now < deadline else { throw Failure("Timed out waiting for " + label) }
             try await Task.sleep(for: .milliseconds(50))
@@ -50,175 +59,303 @@ enum UpdateTrial {
             try log("Opened build \(version ?? "?") PID \(ProcessInfo.processInfo.processIdentifier)")
             model.opened()
             if version == "17" {
-                let withdrawn = trial.hasPrefix("withdrawn-")
-                let tampered = trial.hasPrefix("tampered-")
-                let replacement = trial.hasPrefix("replacement-")
-                let checksOff = trial.hasPrefix("checks-off-")
-                let diskImage = trial.hasPrefix("disk-image-")
-                let automatic = trial.hasPrefix("automatic-") || withdrawn || tampered || replacement || checksOff
-                let invalidFeed = trial.hasPrefix("invalid-feed-")
-                let failure = trial.hasPrefix("failure-") || invalidFeed
-                if !failure && !diskImage && !checksOff { try await prepareHistory(model) }
-                defaults.set(automatic, forKey: "SUEnableAutomaticChecks")
-                defaults.set(true, forKey: "SUHasLaunchedBefore")
-                defaults.set(Date.distantPast, forKey: "SULastCheckTime")
-                defaults.set("http://127.0.0.1:1/obsolete.xml", forKey: "SUFeedURL")
-                if trial.hasPrefix("automatic-") {
-                    try finalizeEdit(model)
-                    installDuringSchedulingProbe(updates)
-                    updates.start()
-                    return
-                }
-                if checksOff {
-                    schedulingProbe = updates.trialUpdater.observe(\.sessionInProgress, options: [.new]) { updater, _ in
-                        MainActor.assumeIsolated {
-                            guard updater.sessionInProgress, !updater.canCheckForUpdates else { return }
-                            schedulingProbe = nil
-                            updates.setAutomaticChecks(false)
-                        }
-                    }
-                    updates.start()
-                    try await wait("automatic checks disabled during scheduling") {
-                        schedulingProbe == nil && !updates.automaticChecks && !updates.trialUpdater.sessionInProgress
-                    }
-                    try log("Manual check after turning off automatic checks during scheduling")
-                    expectCurrentVersion(updates)
-                    updates.check()
-                    return
-                }
-                updates.start()
-                if diskImage {
-                    try await wait("manual menu enabled on a disk image") { updates.canCheck }
-                    observeWindows(until: "instructions to move Inkpluck to Applications") {
-                        guard let close = findButton("Cancel Update") else { return false }
-                        guard findButton("Try Again") == nil, windowDescriptions().contains("Applications folder") else {
-                            throw Failure("Missing disk image recovery instructions: " + windowDescriptions())
-                        }
-                        try log("Read-only DMG explained how to install in Applications")
-                        close.performClick(nil)
-                        try log("PASS")
-                        DispatchQueue.main.async { NSApp.terminate(nil) }
-                        return true
-                    }
-                    updates.check()
-                } else if failure {
-                    try await wait("manual menu enabled") { updates.canCheck }
-                    observeWindows(until: "retry after feed outage") {
-                        guard let retry = findButton("Try Again"), findButton("Cancel") != nil,
-                              windowDescriptions().localizedCaseInsensitiveContains("check for updates") else { return false }
-                        if invalidFeed, !windowDescriptions().localizedCaseInsensitiveContains("signed") {
-                            throw Failure("Expected a feed signature error: " + windowDescriptions())
-                        }
-                        try log("Retrying after " + (invalidFeed ? "feed signature failure" : "feed outage"))
-                        retry.performClick(nil)
-                        return true
-                    }
-                    expectCurrentVersion(updates)
-                    updates.check()
-                } else if automatic {
-                    // Wait for Sparkle's scheduler, then install the build shown by the arrow.
-                    try await wait("scheduled update indicator") { updates.availableUpdate != nil }
-                    guard let offer = updates.availableUpdate, offer.displayVersion == "0.8.18",
-                          findButton("Install and Relaunch") == nil else {
-                        throw Failure("Automatic check interrupted the editor or offered the wrong version")
-                    }
-                    try log("Scheduled check offered 0.8.18 without a modal prompt")
-                    if withdrawn {
-                        expectCurrentVersion(updates, withdrawnBuild: offer.build)
-                    } else if replacement {
-                        observeWindows(until: "new consent for a replacement release") {
-                            guard let later = findButton("Later"), findButton("Install and Relaunch") != nil else { return false }
-                            guard windowDescriptions().contains("0.8.19"), updates.availableUpdate?.build == "19" else {
-                                throw Failure("The new confirmation did not identify the replacement")
-                            }
-                            later.performClick(nil)
-                            try log("Declined replacement build 19 after choosing build 18")
-                            try log("PASS")
-                            DispatchQueue.main.async { NSApp.terminate(nil) }
-                            return true
-                        }
-                    } else {
-                        try finalizeEdit(model)
-                        if tampered {
-                            observeWindows(until: "damaged archive to be refused") {
-                                guard let cancel = findButton("Cancel"), findButton("Try Again") != nil,
-                                      windowDescriptions().localizedCaseInsensitiveContains("install the update") else {
-                                    return false
-                                }
-                                guard model.selectionText == edited && model.fragments.map(\.span.text) == ["WAY", "KEY"] else {
-                                    throw Failure("The rejected update lost the active selection")
-                                }
-                                model.copy(all: false)
-                                guard board.string(forType: .string) == edited else { throw Failure("Copy after refusal differs") }
-                                try log("Rejected damaged archive: " + windowDescriptions())
-                                cancel.performClick(nil)
-                                try log("PASS")
-                                DispatchQueue.main.async { NSApp.terminate(nil) }
-                                return true
-                            }
-                        }
-                    }
-                    updates.installOfferedUpdate(build: offer.build)
-                } else {
-                    try await wait("manual menu enabled") { updates.canCheck }
-                    var deferredOnce = false
-                    observeWindows(until: "manual update offer") {
-                        guard let install = findButton("Install and Relaunch") else { return false }
-                        guard updates.availableUpdate?.displayVersion == "0.8.18" else { throw Failure("Unexpected offered version") }
-                        if !deferredOnce {
-                            guard let later = findButton("Later") else { throw Failure("Missing Later button") }
-                            deferredOnce = true
-                            later.performClick(nil)
-                            Task { @MainActor in
-                                do {
-                                    try await wait("manual check after Later") { updates.canCheck }
-                                    updates.check()
-                                } catch {
-                                    try? log("FAIL " + error.localizedDescription)
-                                    NSApp.terminate(nil)
-                                }
-                            }
-                            return false
-                        }
-                        try finalizeEdit(model)
-                        install.performClick(nil)
-                        return true
-                    }
-                    try log("Manual Check for Updates")
-                    updates.check()
-                }
+                try await runOldBuild(model, updates)
             } else if version == "18" {
                 guard updates.didJustUpdate else { throw Failure("Missing successful update confirmation") }
                 try await verifyHistory(model)
                 defaults.set(false, forKey: "SUEnableAutomaticChecks")
                 updates.start()
                 try await wait("manual menu enabled after relaunch") { updates.canCheck }
+                guard updates.availableUpdate == nil, !updateWindowVisible else {
+                    throw Failure("An update is still offered after the relaunch: " + windowDescriptions())
+                }
                 expectCurrentVersion(updates)
                 updates.check()
             } else { throw Failure("Unexpected trial build") }
         } catch {
-            try? log("FAIL " + error.localizedDescription)
-            NSApp.terminate(nil)
+            fail(error)
         }
     }
 
-    private static func installDuringSchedulingProbe(_ updates: InkpluckUpdates) {
-        // After discovering an update, Sparkle briefly probes the installer to schedule its next
-        // check. Observe the synchronous transition so this test catches a click inside the probe.
+    private static func runOldBuild(_ model: PanelModel, _ updates: InkpluckUpdates) async throws {
+        if mode == "permission" {
+            try await permission(updates)
+            return
+        }
+        let scheduled = ["automatic", "withdrawn", "tampered", "skip", "checks-off"].contains(mode)
+        if ["manual", "automatic", "withdrawn", "tampered", "skip"].contains(mode) { try await prepareHistory(model) }
+        defaults.set(scheduled, forKey: "SUEnableAutomaticChecks")
+        defaults.set(true, forKey: "SUHasLaunchedBefore")
+        defaults.set(Date.distantPast, forKey: "SULastCheckTime")
+        defaults.set("http://127.0.0.1:1/obsolete.xml", forKey: "SUFeedURL")
+        switch mode {
+        case "manual": try await manual(model, updates)
+        case "automatic", "withdrawn", "tampered", "skip": try await scheduledFind(model, updates)
+        case "failure", "invalid-feed": try await failure(updates)
+        case "disk-image": try await diskImage(updates)
+        case "checks-off": try await checksOff(updates)
+        default: throw Failure("Unknown trial " + trial)
+        }
+    }
+
+    /// A manual check shows Sparkle's window. Skip This Version, then a manual check shows the version again because
+    /// Sparkle forgets skips for checks the user asks for. The edit made at Ready to Install must survive the relaunch.
+    private static func manual(_ model: PanelModel, _ updates: InkpluckUpdates) async throws {
+        updates.start()
+        try await wait("manual menu enabled") { updates.canCheck }
+        observeWindows(until: "0.8.18 offered by a manual check") {
+            guard let install = findButton("Install Update"), let skip = findButton("Skip This Version"),
+                  try offerShown(version: "0.8.18") else { return false }
+            guard findButton("Remind Me Later") == nil else {
+                throw Failure("Remind Me Later is shown while automatic checks are off")
+            }
+            guard updates.availableUpdate == nil else { throw Failure("A manual check showed the toolbar arrow") }
+            if !skippedFromManualCheck {
+                try log("Sparkle's window offered 0.8.18 with its Markdown notes and without Remind Me Later")
+                skippedFromManualCheck = true
+                skip.performClick(nil)
+                try log("Skip This Version after a manual check")
+                perform {
+                    try await wait("the session to end after Skip This Version") { sessionEnded(updates) }
+                    checkedAgainAfterSkip = true
+                    try log("Manual check after skipping 0.8.18")
+                    updates.check()
+                }
+                return false
+            }
+            guard checkedAgainAfterSkip else { return false }
+            try log("The manual check offered the skipped 0.8.18 again")
+            install.performClick(nil)
+            try log("Install Update")
+            relaunchWhenReady(model)
+            return true
+        }
+        try log("Manual Check for Updates")
+        updates.check()
+    }
+
+    /// A scheduled check shows only the toolbar arrow. The arrow's check() brings Sparkle's window for that update
+    /// to the front without checking again.
+    private static func scheduledFind(_ model: PanelModel, _ updates: InkpluckUpdates) async throws {
+        let started = ContinuousClock.now
+        updates.start()
+        try await wait("scheduled update indicator") { updates.availableUpdate != nil }
+        guard let offer = updates.availableUpdate, offer.displayVersion == "0.8.18", offer.build == "18" else {
+            throw Failure("The arrow offers the wrong version")
+        }
+        guard !updateWindowVisible else { throw Failure("A scheduled check opened a window: " + windowDescriptions()) }
+        try log("Scheduled check showed only the arrow for 0.8.18")
+        observeWindows(until: "the found update's window") {
+            guard let install = findButton("Install Update"), let skip = findButton("Skip This Version"),
+                  let later = findButton("Remind Me Later"), try offerShown(version: "0.8.18") else { return false }
+            try log("check() brought up Sparkle's window for 0.8.18 with its Markdown notes")
+            switch mode {
+            case "withdrawn":
+                later.performClick(nil)
+                try log("Remind Me Later")
+                perform { try await checkAfterWithdrawal(updates) }
+            case "skip":
+                skip.performClick(nil)
+                try log("Skip This Version")
+                perform { try await findNewerAfterSkip(updates, started: started) }
+            case "tampered":
+                try finalizeEdit(model)
+                install.performClick(nil)
+                try log("Install Update")
+                expectRefusedArchive(model)
+            default:
+                install.performClick(nil)
+                try log("Install Update")
+                relaunchWhenReady(model)
+            }
+            return true
+        }
+        try log("Opening the found update from the arrow")
+        updates.check()
+    }
+
+    private static func checkAfterWithdrawal(_ updates: InkpluckUpdates) async throws {
+        try await wait("the arrow to clear after Remind Me Later") { updates.availableUpdate == nil }
+        guard !updateWindowVisible else { throw Failure("The update window stayed open: " + windowDescriptions()) }
+        try log("Remind Me Later cleared the arrow")
+        try await wait("the session to end after Remind Me Later") { sessionEnded(updates) }
+        try log("Manual check after the release was withdrawn")
+        expectCurrentVersion(updates)
+        updates.check()
+    }
+
+    /// Background checks no longer offer a skipped version, but they offer a newer one with the arrow alone.
+    private static func findNewerAfterSkip(_ updates: InkpluckUpdates, started: ContinuousClock.Instant) async throws {
+        let updater = updates.trialUpdater
+        try await wait("the session to end after Skip This Version") {
+            updates.availableUpdate == nil && sessionEnded(updates)
+        }
+        updater.checkForUpdatesInBackground()
+        guard updater.sessionInProgress else { throw Failure("Sparkle ignored the first background check") }
+        try await wait("a background check after skipping") { sessionEnded(updates) }
+        guard updates.availableUpdate == nil, !updateWindowVisible else {
+            throw Failure("A background check offered the skipped version")
+        }
+        try log("A background check found nothing to offer after skipping 0.8.18")
+        // Sparkle may open a window for an app in front within 3 s of starting. Only the arrow may appear after that.
+        try await Task.sleep(until: started + .seconds(4))
+        updater.checkForUpdatesInBackground()
+        guard updater.sessionInProgress else { throw Failure("Sparkle ignored the second background check") }
+        try await wait("the arrow for a newer version") { updates.availableUpdate != nil }
+        guard updates.availableUpdate?.displayVersion == "0.8.19", updates.availableUpdate?.build == "19" else {
+            throw Failure("The arrow offers the wrong version after skipping")
+        }
+        guard !updateWindowVisible else { throw Failure("A background check opened a window: " + windowDescriptions()) }
+        try log("A background check showed only the arrow for the newer 0.8.19")
+        try log("PASS")
+        NSApp.terminate(nil)
+    }
+
+    private static func expectRefusedArchive(_ model: PanelModel) {
+        observeWindows(until: "damaged archive to be refused") {
+            guard let cancel = findButton("Cancel"), findButton("Try Again") != nil,
+                  windowDescriptions().localizedCaseInsensitiveContains("install the update") else {
+                return false
+            }
+            guard model.selectionText == edited && model.fragments.map(\.span.text) == ["WAY", "KEY"] else {
+                throw Failure("The rejected update lost the active selection")
+            }
+            model.copy(all: false)
+            guard board.string(forType: .string) == edited else { throw Failure("Copy after refusal differs") }
+            try log("Rejected damaged archive: " + windowDescriptions())
+            cancel.performClick(nil)
+            try log("PASS")
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+            return true
+        }
+    }
+
+    /// Fresh preferences: Sparkle doesn't ask on the first launch and asks on the second.
+    private static func permission(_ updates: InkpluckUpdates) async throws {
+        let firstLaunch = !defaults.bool(forKey: "SUHasLaunchedBefore")
+        updates.start()
+        if firstLaunch {
+            try await wait("Sparkle's first update cycle") { defaults.bool(forKey: "SUHasLaunchedBefore") }
+            try await Task.sleep(for: .seconds(3))
+            guard findButton("Check Automatically") == nil, !updates.automaticChecks,
+                  defaults.object(forKey: "SUEnableAutomaticChecks") == nil,
+                  !updates.trialUpdater.sessionInProgress else {
+                throw Failure("The first launch asked about or scheduled update checks: " + windowDescriptions())
+            }
+            try log("First launch: no permission prompt and no scheduled check")
+            try log("PASS")
+            NSApp.terminate(nil)
+            return
+        }
+        observeWindows(until: "Sparkle's permission prompt") {
+            guard let accept = findButton("Check Automatically"), findButton("Don\u{2019}t Check") != nil else { return false }
+            guard windowDescriptions().contains("Check for updates automatically?") else {
+                throw Failure("Unexpected permission prompt: " + windowDescriptions())
+            }
+            guard findButton("Automatically download and install updates") == nil else {
+                throw Failure("The permission prompt offers automatic installation")
+            }
+            try log("Second launch asked: Check for updates automatically?")
+            accept.performClick(nil)
+            perform { try await findAfterPermission(updates) }
+            return true
+        }
+    }
+
+    private static func findAfterPermission(_ updates: InkpluckUpdates) async throws {
+        try await wait("automatic checks turned on") { updates.automaticChecks }
+        try log("Check Automatically turned on automatic checks")
+        try await wait("the update found after Check Automatically") { updates.availableUpdate != nil }
+        guard updates.availableUpdate?.displayVersion == "0.8.18" else { throw Failure("Found the wrong version") }
+        // Sparkle's window may open only while Inkpluck is in front, within 3 s of the user's answer.
+        let window = updateWindowVisible
+        guard !window || NSApp.isActive else {
+            throw Failure("An update window opened while Inkpluck was in the background")
+        }
+        try log(window ? "The check right after Check Automatically opened Sparkle's window with Inkpluck in front"
+                       : "The check right after Check Automatically showed only the arrow for 0.8.18")
+        try log("PASS")
+        NSApp.terminate(nil)
+    }
+
+    private static func failure(_ updates: InkpluckUpdates) async throws {
+        let invalidFeed = mode == "invalid-feed"
+        updates.start()
+        try await wait("manual menu enabled") { updates.canCheck }
+        observeWindows(until: "retry after feed outage") {
+            guard let retry = findButton("Try Again"), findButton("Cancel") != nil,
+                  windowDescriptions().localizedCaseInsensitiveContains("check for updates") else { return false }
+            if invalidFeed, !windowDescriptions().localizedCaseInsensitiveContains("signed") {
+                throw Failure("Expected a feed signature error: " + windowDescriptions())
+            }
+            try log("Retrying after " + (invalidFeed ? "feed signature failure" : "feed outage"))
+            retry.performClick(nil)
+            return true
+        }
+        expectCurrentVersion(updates)
+        updates.check()
+    }
+
+    private static func diskImage(_ updates: InkpluckUpdates) async throws {
+        updates.start()
+        try await wait("manual menu enabled on a disk image") { updates.canCheck }
+        observeWindows(until: "instructions to move Inkpluck to Applications") {
+            guard let close = findButton("Cancel Update") else { return false }
+            guard findButton("Try Again") == nil, windowDescriptions().contains("Applications folder") else {
+                throw Failure("Missing disk image recovery instructions: " + windowDescriptions())
+            }
+            try log("Read-only DMG explained how to install in Applications")
+            close.performClick(nil)
+            try log("PASS")
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+            return true
+        }
+        updates.check()
+    }
+
+    private static func checksOff(_ updates: InkpluckUpdates) async throws {
         schedulingProbe = updates.trialUpdater.observe(\.sessionInProgress, options: [.new]) { updater, _ in
             MainActor.assumeIsolated {
-                guard updater.sessionInProgress, !updater.canCheckForUpdates,
-                      let offer = updates.availableUpdate, offer.displayVersion == "0.8.18" else { return }
+                guard updater.sessionInProgress, !updater.canCheckForUpdates else { return }
                 schedulingProbe = nil
-                do {
-                    guard findButton("Install and Relaunch") == nil else { throw Failure("Scheduled check opened a dialog") }
-                    try log("Clicking Install and Relaunch during the scheduling probe")
-                    updates.installOfferedUpdate(build: offer.build)
-                } catch {
-                    try? log("FAIL " + error.localizedDescription)
-                    NSApp.terminate(nil)
-                }
+                updates.setAutomaticChecks(false)
             }
+        }
+        updates.start()
+        try await wait("automatic checks disabled during scheduling") {
+            schedulingProbe == nil && !updates.automaticChecks && !updates.trialUpdater.sessionInProgress
+        }
+        try log("Manual check after turning off automatic checks during scheduling")
+        expectCurrentVersion(updates)
+        updates.check()
+    }
+
+    /// Sparkle's window for an update, once its Markdown release notes are drawn as text.
+    private static func offerShown(version: String) throws -> Bool {
+        let notes = visibleViews.compactMap { ($0 as? NSTextView)?.string }.joined(separator: "\n")
+        guard notes.contains(version + " trial notes") else { return false }
+        guard notes.contains("Reads the local test feed"), !notes.contains("*") else {
+            throw Failure("The release notes were not drawn from Markdown: " + notes)
+        }
+        let labels = visibleViews.compactMap { ($0 as? NSTextField)?.stringValue }
+        guard labels.contains(where: { $0.contains(version + " is now available") }) else {
+            throw Failure("The update window names another version: " + windowDescriptions())
+        }
+        return true
+    }
+
+    /// The edit made here, after Install Update and before Install and Relaunch, must survive the relaunch.
+    private static func relaunchWhenReady(_ model: PanelModel) {
+        observeWindows(until: "Ready to Install") {
+            guard let relaunch = findButton("Install and Relaunch") else { return false }
+            guard windowDescriptions().contains("Ready to Install") else {
+                throw Failure("Install and Relaunch outside Ready to Install: " + windowDescriptions())
+            }
+            try finalizeEdit(model)
+            // The app can quit inside the click.
+            try log("Install and Relaunch")
+            relaunch.performClick(nil)
+            return true
         }
     }
 
@@ -226,12 +363,12 @@ enum UpdateTrial {
         model.editCopyPreview(edited)
         guard model.selectionText == edited else { throw Failure("Last-minute edit was lost") }
         defaults.set(model.previewParts, forKey: "TrialEditedParts")
-        try log("Install and Relaunch immediately after editing the preview to " + String(reflecting: edited))
+        try log("Edited the preview to " + String(reflecting: edited))
     }
 
     private static var visibleViews: [NSView] {
         func descendants(_ view: NSView) -> [NSView] {
-            [view] + view.subviews.flatMap(descendants)
+            view.isHidden ? [] : [view] + view.subviews.flatMap(descendants)
         }
         return NSApp.windows.filter(\.isVisible).compactMap(\.contentView).flatMap(descendants)
     }
@@ -240,21 +377,25 @@ enum UpdateTrial {
         visibleViews.compactMap { $0 as? NSButton }.first { $0.title == title && $0.isEnabled }
     }
 
-    private static func expectCurrentVersion(_ updates: InkpluckUpdates, withdrawnBuild: String? = nil) {
-        var pendingClick = withdrawnBuild
+    /// Sparkle ignores a check while a session, including its scheduling probe, is running or still ending. A person can't
+    /// click again that soon after closing Sparkle's window, but the trial can.
+    private static func sessionEnded(_ updates: InkpluckUpdates) -> Bool {
+        !updates.trialUpdater.sessionInProgress && updates.trialUpdater.canCheckForUpdates
+    }
+
+    /// Sparkle's update window, whose hidden title stays "Software Update".
+    private static var updateWindowVisible: Bool {
+        NSApp.windows.contains { $0.isVisible && $0.title == "Software Update" } || findButton("Install Update") != nil
+    }
+
+    private static func expectCurrentVersion(_ updates: InkpluckUpdates) {
         observeWindows(until: "current-version feedback") {
             guard let close = findButton("OK") else { return false }
             let labels = visibleViews.compactMap { ($0 as? NSTextField)?.stringValue }
             guard labels.contains(where: { $0.localizedCaseInsensitiveContains("up to date") }) else { return false }
             guard updates.availableUpdate == nil else { throw Failure("A stale update is still offered") }
-            if let build = pendingClick {
-                pendingClick = nil
-                // Submit a popover's saved build while Sparkle is still displaying another check's result.
-                updates.installOfferedUpdate(build: build)
-                try log("Queued a withdrawn offer during the current-version dialog")
-                close.performClick(nil)
-                return false
-            }
+            // The feed's full release notes link adds this button. The trial never opens it.
+            guard findButton("Version History") != nil else { throw Failure("Missing Version History: " + windowDescriptions()) }
             try log("Manual feedback: " + labels.filter { !$0.isEmpty }.joined(separator: " | "))
             close.performClick(nil)
             try log("PASS")
@@ -268,7 +409,24 @@ enum UpdateTrial {
         let windows = NSApp.windows.filter(\.isVisible).map(\.title)
         let buttons = visibleViews.compactMap { ($0 as? NSButton)?.title }
         let labels = visibleViews.compactMap { ($0 as? NSTextField)?.stringValue }
-        return (windows + buttons + labels).filter { !$0.isEmpty }.joined(separator: " | ")
+        let texts = visibleViews.compactMap { ($0 as? NSTextView)?.string }
+        return (windows + buttons + labels + texts).filter { !$0.isEmpty }.joined(separator: " | ")
+    }
+
+    private static func fail(_ error: Error) {
+        try? log("FAIL " + error.localizedDescription)
+        NSApp.terminate(nil)
+    }
+
+    /// Runs a later step on the main actor and reports its failure like any other.
+    private static func perform(_ step: @escaping @Sendable @MainActor () async throws -> Void) {
+        Task { @MainActor in
+            do {
+                try await step()
+            } catch {
+                fail(error)
+            }
+        }
     }
 
     // A main-actor Task alone can be suspended by the same AppKit alert it needs to dismiss.
@@ -280,8 +438,7 @@ enum UpdateTrial {
                     guard ContinuousClock.now < deadline else { throw Failure("Timed out waiting for " + description + ". Windows: " + windowDescriptions()) }
                     return try action()
                 } catch {
-                    try? log("FAIL " + error.localizedDescription)
-                    NSApp.terminate(nil)
+                    fail(error)
                     return true
                 }
             }
@@ -306,7 +463,9 @@ enum UpdateTrial {
         }
         guard let olderImage = model.historyEntries.last?.id else { throw Failure("Missing older image") }
         model.selectHistory(olderImage)
-        try await wait("older active image and its OCR geometry") {
+        // The first trial on a Mac also waits while macOS prepares the document reader for this bundle ID, which takes
+        // most of a minute and longer on a busy Mac. Live Text alone gives no geometry. Later trials reuse the preparation.
+        try await wait("older active image and its OCR geometry", seconds: 360) {
             model.activeHistoryID == olderImage && model.result?.fragmentMap != nil
         }
         guard let map = model.result?.fragmentMap,
