@@ -177,6 +177,8 @@ func removeFromContextMenu(_ index: Int, in host: NSView, model: PanelModel, cli
 @main
 struct FragmentCopyChecks {
     @MainActor static func main() {
+        // Each line reaches the mode's log at once, also when the output goes to a file and the mode then crashes.
+        setvbuf(stdout, nil, _IOLBF, 0)
         NSApplication.shared.setActivationPolicy(.prohibited)
         Task { @MainActor in
             do {

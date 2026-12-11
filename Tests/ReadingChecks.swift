@@ -36,7 +36,7 @@ enum ReadingChecks {
                 events.add("first ends")
             }
         }
-        try await Task.sleep(for: .milliseconds(60))
+        try await waitUntil("first reading holds the turn") { events.all == ["first starts"] }
         let background = Task(priority: .utility) { try await turns.run { events.add("background") } }
         try await Task.sleep(for: .milliseconds(60))
         let opened = Task(priority: .userInitiated) { try await turns.run { events.add("opened") } }
