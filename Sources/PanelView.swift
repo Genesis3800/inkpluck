@@ -17,8 +17,10 @@ struct PanelView: View {
     @State private var historyAction: HistorySidebarAction?
 
     var body: some View {
-        let width = min(model.hasHistory ? 892 : 710, screenSize.width - 16)
-        let height = min(582, screenSize.height - 24)
+        // The image area is about 811 × 460 points: 15% wider and 20% taller than in build 29. The sidebar, toolbar and
+        // Copy Preview keep their sizes. A smaller screen shrinks the image area first.
+        let width = min(model.hasHistory ? 998 : 814, screenSize.width - 16)
+        let height = min(660, screenSize.height - 24)
         let useStrip = model.hasHistory && width < 580
         let layout = useStrip ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         layout {

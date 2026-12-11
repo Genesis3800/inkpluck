@@ -154,7 +154,7 @@ enum LinkChecks {
         nine.move(to: CGPoint(x: 500, y: 390))
         try check(nine.buttons.visibleButtons.isEmpty, "The button goes away with the pointer")
 
-        // A full-screen Retina capture shows 13-point text about 4.5 points tall in the panel.
+        // A full-screen Retina capture shows 13-point text about 5 points tall in the panel.
         let zoom = CanvasZoom()
         let tinyLinks = try links(3, letter: 26, pitch: 40)
         let tiny = try await stage(CGSize(width: 3456, height: 2234), tinyLinks)

@@ -73,8 +73,8 @@ enum PanelZoomChecks {
         let fit = min(scroll.bounds.width / image.size.width, scroll.bounds.height / image.size.height)
         func isScale(_ scale: CGFloat) -> Bool { abs(scroll.magnification - scale) < 0.01 }
         try check(isScale(fit), "A newly opened screenshot fits entirely, including after text recognition")
-        if let screen = panel.screen, screen.visibleFrame.width >= 908, screen.visibleFrame.height >= 606 {
-            try check(host.fittingSize == CGSize(width: 892, height: 582), "The popup uses its new canvas allowance on a roomy screen")
+        if let screen = panel.screen, screen.visibleFrame.width >= 1014, screen.visibleFrame.height >= 684 {
+            try check(host.fittingSize == CGSize(width: 998, height: 660), "The popup uses its new canvas allowance on a roomy screen")
         }
         try await pressZoomSegment("zoomIn", in: host)
         try await waitUntil("zoom-in button") { isScale(fit * 1.25) }

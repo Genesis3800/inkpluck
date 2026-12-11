@@ -44,7 +44,7 @@ enum ZoomChecks {
         }, liveText: nil, clock: SystemReadingClock())
         let model = PanelModel(pasteboard: board, historyStore: store, readers: readers, preparation: preparation.steps)
         let host = NSHostingView(rootView: PanelView(model: model).environment(\.accessibilityEnabled, true))
-        let panel = NSPanel(contentRect: CGRect(x: -16000, y: -16000, width: 892, height: 582),
+        let panel = NSPanel(contentRect: CGRect(x: -16000, y: -16000, width: 998, height: 660),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.contentView = host
         panel.orderBack(nil)

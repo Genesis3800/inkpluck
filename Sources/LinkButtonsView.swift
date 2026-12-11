@@ -7,7 +7,7 @@ final class LinkButtonsView: NSView {
     /// With more links than this, buttons would hide the screenshot, so each one waits for the pointer.
     private static let crowd = 8
     /// In smaller text, a button would cover more than one line above its link, so it waits for the pointer too.
-    /// This is the font size in points on screen. A full-screen capture in the panel comes to about 4.
+    /// This is the font size in points on screen. A full-screen capture in the panel comes to about 5.
     private static let smallestText: CGFloat = 8
 
     var links: [ImageLink] = [] {

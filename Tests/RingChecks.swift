@@ -297,7 +297,7 @@ enum RingChecks {
     // MARK: Buttons stay in place
 
     private static func checkButtonsStayPut(_ root: URL) async throws {
-        for (name, width, update) in [("wide", 892.0, false), ("narrow", 560.0, false), ("update", 892.0, true)] {
+        for (name, width, update) in [("wide", 998.0, false), ("narrow", 560.0, false), ("update", 998.0, true)] {
             // Live Text finds nothing either, so the third image really has no text.
             let stage = try await ReadingStage(root.appending(path: name), images: 3, liveText: .empty)
             let updates = update ? StandInUpdates() : nil
@@ -335,7 +335,7 @@ enum RingChecks {
 
     private static func checkLooks(_ root: URL) async throws {
         let stage = try await ReadingStage(root, images: 1)
-        let window = PanelWindow(PanelView(model: stage.model), width: 892)
+        let window = PanelWindow(PanelView(model: stage.model), width: 998)
         defer { window.close() }
         try await stage.open(0)
         try await waitUntil("VoiceOver label") { window.hasElement(labelled: "Preparing image") }
@@ -447,7 +447,7 @@ extension RingChecks {
     private static func checkDragAcrossSwitch(_ root: URL) async throws {
         let stage = try await ReadingStage(root, images: 2)
         for index in 0..<2 { _ = try stage.store.saveReading(stage.reading(index), for: stage.ids[index]) }
-        let window = PanelWindow(PanelView(model: stage.model), width: 892)
+        let window = PanelWindow(PanelView(model: stage.model), width: 998)
         defer { window.close() }
         try await stage.open(0)
         guard let span = stage.model.result?.fragmentMap?.span(in: 0..<5) else { throw CheckFailure("No ALPHA on the first image.") }
@@ -475,7 +475,7 @@ extension RingChecks {
         let model = stage.model!
         try stage.store.saveSelection(SavedSelection(nativeText: "LIVE", nativeRanges: [NSRange(location: 0, length: 4)]), for: stage.ids[0])
         try stage.store.saveSelection(SavedSelection(nativeText: "IMAGE", nativeRanges: [NSRange(location: 0, length: 5)]), for: stage.ids[1])
-        let window = PanelWindow(PanelView(model: model), width: 892)
+        let window = PanelWindow(PanelView(model: model), width: 998)
         defer { window.close() }
         try await stage.open(0)
         let editor = try await focusPreview(in: window.host, showing: "LIVE")
@@ -555,7 +555,7 @@ final class PanelWindow {
     init(_ view: some View, width: CGFloat) {
         let host = NSHostingView(rootView: view.environment(\.accessibilityEnabled, true))
         self.host = host
-        panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: CGSize(width: width, height: 582)),
+        panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: CGSize(width: width, height: 660)),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.contentView = host
         panel.orderBack(nil)
