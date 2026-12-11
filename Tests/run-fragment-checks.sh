@@ -12,7 +12,7 @@ scratch=$(mktemp -d)
 trap 'for pid in $(jobs -p); do pkill -TERM -P "$pid" 2>/dev/null || true; kill -TERM "$pid" 2>/dev/null || true; done
       wait 2>/dev/null || true; rm -rf "$scratch"' EXIT
 trap 'exit 130' INT TERM
-now() { perl -MTime::HiRes=time -e 'printf "%.1f", time'; }
+now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 since() { perl -MTime::HiRes=time -e 'printf "%.1f", time - $ARGV[0]' "$1"; }
 started=$(now)
 
@@ -70,15 +70,13 @@ record() {
 }
 passed() { [ "$(cut -d' ' -f1 "$logs/$1.status" 2>/dev/null)" = 0 ]; }
 
-# Runs one mode, showing its output as it goes.
+# Runs one mode, showing its output as it goes. It runs as a job that the script waits for, so stopping the run stops it.
 run() {
     local name=$1 step status
     shift
     step=$(now)
-    set +e
-    "$binary" "$@" 2>&1 9>&- | tee "$logs/$name.log"
-    status=${PIPESTATUS[0]}
-    set -e
+    "$binary" "$@" 2>&1 9>&- | tee "$logs/$name.log" &
+    if wait $!; then status=0; else status=$?; fi
     echo "$status $(since "$step")" > "$logs/$name.status"
     record "$name"
 }
