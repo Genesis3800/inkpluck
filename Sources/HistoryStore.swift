@@ -164,10 +164,13 @@ final class HistoryStore: Sendable {
         var settings: HistorySettings { preferences ?? HistorySettings() }
 
         mutating func sortByRecency() {
-            entries.sort {
-                $0.date == $1.date ? $0.id.uuidString > $1.id.uuidString : $0.date > $1.date
-            }
+            entries.sort { HistoryStore.isNewer(($0.date, $0.id), than: ($1.date, $1.id)) }
         }
+    }
+
+    /// The history's order: newest first. Images saved at the same moment keep one fixed order, which the sidebar shares.
+    static func isNewer(_ a: (date: Date, id: UUID), than b: (date: Date, id: UUID)) -> Bool {
+        a.date == b.date ? a.id.uuidString > b.id.uuidString : a.date > b.date
     }
 
     private struct RemovalIntent: Codable {
@@ -247,7 +250,7 @@ final class HistoryStore: Sendable {
                 try Task.checkCancellation()
                 if let image = images[record.id] { return image }
                 let preview = try? storedThumbnail(for: record.id, lockForRepair: true)
-                let bytes = try fileSize(entryDirectory(record.id).appending(path: "image.png")) + fileSize(thumbnailURL(record.id))
+                let bytes = try fileSize(imageURL(record.id)) + fileSize(thumbnailURL(record.id))
                 let image = ScannedImage(preview: preview, imageBytes: bytes, draftPath: draftURL(record.id).path,
                                          readingPath: readingURL(record.id).path)
                 images[record.id] = image
@@ -380,7 +383,7 @@ final class HistoryStore: Sendable {
         let thumbnail: CGImage
         do {
             // Copy the original compressed bytes. On APFS clonefile shares their storage until a write.
-            let source = entryDirectory(id).appending(path: "image.png")
+            let source = imageURL(id)
             if clonefile(source.path, stagedImage.path, 0) != 0 {
                 try files.copyItem(at: source, to: stagedImage)
             }
@@ -455,7 +458,7 @@ final class HistoryStore: Sendable {
     /// have no resolution and count as Retina screenshots. Reads only the picture's header.
     @concurrent
     func pixelsPerPoint(for id: UUID) async -> Double {
-        guard let source = CGImageSourceCreateWithURL(entryDirectory(id).appending(path: "image.png") as CFURL, nil),
+        guard let source = CGImageSourceCreateWithURL(imageURL(id) as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return 2 }
         guard let resolution = properties[kCGImagePropertyDPIWidth] as? Double, resolution.isFinite, resolution > 0 else { return 2 }
         return resolution / 72
@@ -464,7 +467,7 @@ final class HistoryStore: Sendable {
     @concurrent
     func image(for id: UUID) async throws -> CGImage {
         try Task.checkCancellation()
-        return try Self.readImage(entryDirectory(id).appending(path: "image.png"))
+        return try Self.readImage(imageURL(id))
     }
 
     func indexedTranscriptIDs() throws -> Set<UUID> {
@@ -513,11 +516,7 @@ final class HistoryStore: Sendable {
             guard try contains(id) else { return nil }
             // Invalidate overlapping size reads before writing. A failed save may cause a
             // harmless retry; a crash cannot leave an undetectable committed edit.
-            var token = UUID().uuid
-            let written = withUnsafeBytes(of: &token) { pwrite(fd, $0.baseAddress, $0.count, 0) }
-            guard written == MemoryLayout<uuid_t>.size else {
-                throw POSIXError(written < 0 ? POSIXErrorCode(rawValue: errno) ?? .EIO : .EIO)
-            }
+            try invalidateSizeReads(fd)
             try data.write(to: draftURL(id), options: .atomic)
             if makeActive {
                 var index = try readIndex()
@@ -533,9 +532,8 @@ final class HistoryStore: Sendable {
     /// Roughly how long getting an image ready takes, which sets the progress ring's pace: short with a saved reading, and
     /// longer for bigger pictures. It reads only the picture's header.
     func readingEstimate(for id: UUID) -> Double {
-        let folder = entryDirectory(id)
         if FileManager.default.fileExists(atPath: readingURL(id).path) { return 0.1 }
-        guard let source = CGImageSourceCreateWithURL(folder.appending(path: "image.png") as CFURL, nil),
+        guard let source = CGImageSourceCreateWithURL(imageURL(id) as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Double,
               let height = properties[kCGImagePropertyPixelHeight] as? Double else { return 0.5 }
@@ -555,18 +553,14 @@ final class HistoryStore: Sendable {
     func saveReading(_ reading: TextReading, for id: UUID) throws -> DraftSize? {
         let data = try SavedReading.encode(reading)
         return try withIndexLock { fd in
-            guard try contains(id), FileManager.default.fileExists(atPath: entryDirectory(id).appending(path: "image.png").path) else {
+            guard try contains(id), FileManager.default.fileExists(atPath: imageURL(id).path) else {
                 return nil
             }
             let file = readingURL(id)
             if let size = try? fileSize(file), size <= SavedReading.fileSizeLimit, let existing = try? Data(contentsOf: file),
                case .newer = SavedReading.decode(existing) { return nil }
             // Like a draft, a new reading changes the entry's size, so invalidate overlapping size reads first.
-            var token = UUID().uuid
-            let written = withUnsafeBytes(of: &token) { pwrite(fd, $0.baseAddress, $0.count, 0) }
-            guard written == MemoryLayout<uuid_t>.size else {
-                throw POSIXError(written < 0 ? POSIXErrorCode(rawValue: errno) ?? .EIO : .EIO)
-            }
+            try invalidateSizeReads(fd)
             try data.write(to: file, options: .atomic)
             return DraftSize(bytes: try byteCount(for: id), savedAt: .now)
         }
@@ -616,6 +610,15 @@ final class HistoryStore: Sendable {
         let count = withUnsafeMutableBytes(of: &bytes) { pread(fd, $0.baseAddress, $0.count, 0) }
         guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         return count == MemoryLayout<uuid_t>.size ? UUID(uuid: bytes) : nil
+    }
+
+    /// Writes a new token to the lock file, so a snapshot whose size reads overlap this save reads them again.
+    private func invalidateSizeReads(_ fd: Int32) throws {
+        var token = UUID().uuid
+        let written = withUnsafeBytes(of: &token) { pwrite(fd, $0.baseAddress, $0.count, 0) }
+        guard written == MemoryLayout<uuid_t>.size else {
+            throw POSIXError(written < 0 ? POSIXErrorCode(rawValue: errno) ?? .EIO : .EIO)
+        }
     }
 
     func setActive(_ id: UUID?) throws {
@@ -813,7 +816,7 @@ final class HistoryStore: Sendable {
     }
 
     private func byteCount(for id: UUID) throws -> Int64 {
-        try fileSize(entryDirectory(id).appending(path: "image.png")) + fileSize(thumbnailURL(id)) + fileSize(draftURL(id)) +
+        try fileSize(imageURL(id)) + fileSize(thumbnailURL(id)) + fileSize(draftURL(id)) +
             fileSize(readingURL(id))
     }
 
@@ -840,7 +843,7 @@ final class HistoryStore: Sendable {
                 return image
             }
         }
-        let regenerated = try Self.thumbnail(of: entryDirectory(id).appending(path: "image.png"))
+        let regenerated = try Self.thumbnail(of: imageURL(id))
         // An unwritable thumbnail cache can still be displayed from the retained source.
         if lockForRepair {
             // Encode off-lock. Publish atomically only if a concurrent Clear/trim kept this ID.
@@ -860,6 +863,7 @@ final class HistoryStore: Sendable {
         return regenerated
     }
 
+    private func imageURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "image.png") }
     private func thumbnailURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "thumbnail.png") }
     private func draftURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "selection.json") }
     private func readingURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: SavedReading.fileName) }
@@ -932,7 +936,7 @@ final class HistoryStore: Sendable {
         var index = Index()
         for id in found {
             if stopping() { throw CancellationError() }
-            let image = entryDirectory(id).appending(path: "image.png")
+            let image = imageURL(id)
             let created = try? FileManager.default.attributesOfItem(atPath: image.path)[.creationDate] as? Date
             let fingerprint = (try? Self.readImage(image)).flatMap { try? Self.fingerprint($0) }
             index.entries.append(Record(id: id, date: created ?? .distantPast, fingerprint: fingerprint ?? "unreadable-\(id)"))
@@ -979,13 +983,7 @@ final class HistoryStore: Sendable {
     private func withIndexLock<T>(_ body: (Int32) throws -> T) throws -> T {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        let descriptor = open(directory.appending(path: ".lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { close(descriptor) }
-        while flock(descriptor, LOCK_EX) != 0 {
-            if errno != EINTR { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        }
-        return try body(descriptor)
+        return try withFileLock(directory.appending(path: ".lock"), body)
     }
 
     private static func writePNG(_ image: CGImage, to url: URL, pixelsPerPoint: Double? = nil) throws {
@@ -1033,4 +1031,15 @@ final class HistoryStore: Sendable {
         }
         return Data(hash.finalize()).base64EncodedString()
     }
+}
+
+/// Runs `body` while holding an exclusive lock on `file`, which is created if needed. Others locking the same file wait.
+func withFileLock<T>(_ file: URL, _ body: (Int32) throws -> T) throws -> T {
+    let descriptor = open(file.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    defer { close(descriptor) }
+    while flock(descriptor, LOCK_EX) != 0 {
+        if errno != EINTR { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+    return try body(descriptor)
 }

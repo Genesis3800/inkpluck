@@ -339,10 +339,7 @@ final class ImageHistory {
         let retainedCount = entries.count > HistorySettings.imageLimits.upperBound ? entries.count : limit
         entries.removeAll { $0.id == entry.id }
         entries.append(entry)
-        entries.sort {
-            if $0.date == $1.date { return $0.id.uuidString > $1.id.uuidString }
-            return $0.date > $1.date
-        }
+        entries.sort { HistoryStore.isNewer(($0.date, $0.id), than: ($1.date, $1.id)) }
         // Another copy may have freed a slot or raised the limit. Overflow then
         // means the sidebar is stale, not that its oldest row was evicted.
         if entries.count > retainedCount, let indexed = try? store.indexedImageIDs() {
@@ -373,12 +370,7 @@ final class ImageHistory {
         if case .clearCustom = plan.change { monitor?.checkNow() }
         let version = HistoryClipboardVersion(pasteboard)
         let delivered = monitor?.deliveredVersion == version.version
-        return try await withCheckedThrowingContinuation { completion in
-            guard let commands, case .enqueued = commands.yield(.change(plan, version, clipboardWasDelivered: delivered, .now, completion)) else {
-                completion.resume(throwing: CancellationError())
-                return
-            }
-        }
+        return try await send { .change(plan, version, clipboardWasDelivered: delivered, .now, $0) }
     }
 
     func setPaused(_ paused: Bool) async throws {
@@ -389,12 +381,7 @@ final class ImageHistory {
         // Stop before any suspension so a copy made while the switch changes cannot slip in.
         monitor?.paused = true
         do {
-            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
-                guard let commands, case .enqueued = commands.yield(.pause(paused, version, request, completion)) else {
-                    completion.resume(throwing: CancellationError())
-                    return
-                }
-            }
+            try await send { .pause(paused, version, request, $0) }
         } catch {
             if pauseRequest == request {
                 pauseRequest = nil
@@ -406,12 +393,7 @@ final class ImageHistory {
 
     /// Rebuilds a damaged list of images from the files that are still saved.
     func repair() async throws {
-        try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
-            guard let commands, case .enqueued = commands.yield(.repair(completion)) else {
-                completion.resume(throwing: CancellationError())
-                return
-            }
-        }
+        try await send { .repair($0) }
     }
 
     func checkClipboard() { monitor?.checkNow() }
@@ -481,10 +463,17 @@ final class ImageHistory {
 
     func copyImage(_ id: UUID, allowingSourceRemoval: Bool) async throws -> CopyImageResult {
         monitor?.checkNow()
-        return try await withCheckedThrowingContinuation { completion in
-            let command = Command.copyImage(id, allowingSourceRemoval: allowingSourceRemoval, entries: entries,
-                                            limit: limit, isPaused: isPaused, clipboardVersion: pasteboard.changeCount, completion)
-            guard let commands, case .enqueued = commands.yield(command) else {
+        return try await send {
+            .copyImage(id, allowingSourceRemoval: allowingSourceRemoval, entries: entries, limit: limit, isPaused: isPaused,
+                       clipboardVersion: pasteboard.changeCount, $0)
+        }
+    }
+
+    /// Queues a command for the writer, or throws CancellationError once the writer has stopped.
+    private func send<Value>(function: String = #function,
+                             _ command: (CheckedContinuation<Value, any Error>) -> Command) async throws -> Value {
+        try await withCheckedThrowingContinuation(function: function) { completion in
+            guard let commands, case .enqueued = commands.yield(command(completion)) else {
                 completion.resume(throwing: CancellationError())
                 return
             }
