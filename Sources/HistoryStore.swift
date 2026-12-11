@@ -23,11 +23,14 @@ struct SelectedFragment: Codable, Identifiable, Sendable {
     let id: UUID
     var span: FragmentSpan
     var text: String
+    /// Which drag added the piece, counted per image. All pieces of one drag share it. Drafts saved before it existed have none.
+    var drag: Int?
 
-    init(_ span: FragmentSpan) {
+    init(_ span: FragmentSpan, drag: Int? = nil) {
         id = UUID()
         self.span = span
         text = span.text
+        self.drag = drag
     }
 }
 

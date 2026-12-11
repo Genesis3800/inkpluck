@@ -105,6 +105,15 @@ final class PanelModel {
     @ObservationIgnored private var savedImageRanges: [NSRange]?
     @ObservationIgnored private var confirmation: Task<Void, Never>?
 
+    /// A selection that Delete or Remove took away, which ⌘Z puts back.
+    private enum Removal {
+        /// The pieces, each with the piece it comes before in the copy order (none at the end).
+        case fragments([(before: UUID?, fragment: SelectedFragment)])
+        case rows(Set<Int>, drags: [Int: Int])
+    }
+    /// The open image's removals, newest last.
+    @ObservationIgnored private var removals: [Removal] = []
+
     init(pasteboard: NSPasteboard = .general, historyStore: HistoryStore? = nil, readers: TextReaders = .system,
          preparation: ReaderReadiness.Steps = .system, openAddress: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         self.pasteboard = pasteboard
@@ -375,6 +384,7 @@ final class PanelModel {
         result = nil
         mode = .verify
         clearedSelection = nil
+        removals.removeAll()
         clearSelection()
         clearNotice()
     }
@@ -479,6 +489,8 @@ final class PanelModel {
         noteBackupInUse()
         savedDraft = nil
         savedImageRanges = nil
+        // Once Clear All on the image can't be undone, neither can the removals before it.
+        if clearedSelection?.mode == .verify { removals.removeAll() }
         clearedSelection = nil
         nativePreview = nil
         selection = text
@@ -535,6 +547,7 @@ final class PanelModel {
         guard case .idle = phase, mode == .verify, result?.document == nil || tableRecovery != nil,
               tableSelection?.isActive == true else { return }
         tableSelection?.isActive = false
+        removals.removeAll()
         saveDraft()
     }
 
@@ -545,28 +558,40 @@ final class PanelModel {
             notice = "The saved text has no image highlight. Open its transcript, or drag without ⌘ to replace it."
             return
         }
+        let drag = nextDrag
         let updated: [SelectedFragment]
+        var group: [UUID] = []
         if additive {
-            guard let combined = adding(span, in: map) else { return }
-            updated = combined
+            guard let combined = adding(span, in: map, drag: drag) else { return }
+            updated = combined.fragments
+            group = combined.group
         } else {
-            updated = [SelectedFragment(span)]
+            updated = [SelectedFragment(span, drag: drag)]
         }
         beginTextInteraction()
         clearNotice()
+        // Once Clear All can't be undone, neither can the removals before it.
+        if canUndoClearFragments { removals.removeAll() }
         clearedSelection = nil
         savedDraft = nil
         savedImageRanges = nil
         selection = ""
         nativeRanges = []
         nativePreview = nil
+        if additive {
+            // A removed selection that shares letters with this drag can't come back beside it.
+            placeRemovals(from: fragments, to: updated, group: group) { map.ranges(of: $0.span).contains { $0.overlaps(span.range) } }
+        } else {
+            removals.removeAll()
+        }
         fragments = updated
         saveDraft()
     }
 
     /// Keep each edited fragment intact. When a drag joins earlier fragments, place the
     /// joined group at its first gesture position; all other gestures keep their order.
-    private func adding(_ span: FragmentSpan, in map: FragmentMap) -> [SelectedFragment]? {
+    /// Also returns the joined group in its new order, empty when the drag joined nothing and went to the end.
+    private func adding(_ span: FragmentSpan, in map: FragmentMap, drag: Int) -> (fragments: [SelectedFragment], group: [UUID])? {
         var touched = IndexSet()
         var group: [(extent: Range<Int>, fragment: SelectedFragment)] = []
         var occupied: [(range: Range<Int>, owner: Int)] = []
@@ -579,12 +604,12 @@ final class PanelModel {
             occupied.append(contentsOf: overlaps.map { (range: $0, owner: group.count) })
             group.append((first.lowerBound..<last.upperBound, fragment))
         }
-        guard let anchor = touched.first else { return fragments + [SelectedFragment(span)] }
+        guard let anchor = touched.first else { return (fragments + [SelectedFragment(span, drag: drag)], []) }
 
         var extendedWhitespace = false
         func addGap(_ range: Range<Int>, beside owner: Int, leading: Bool) {
             if let gap = map.span(in: range) {
-                group.append((range, SelectedFragment(gap)))
+                group.append((range, SelectedFragment(gap, drag: drag)))
             } else if let spaces = map.whitespace(in: range) {
                 // A line break, or space with no glyph box, belongs to the neighbouring
                 // highlight. Remember its source range so another drag adds it only once.
@@ -615,7 +640,49 @@ final class PanelModel {
         var combined = fragments
         combined.remove(atOffsets: touched)
         combined.insert(contentsOf: ordered, at: anchor)
-        return !extendedWhitespace && combined.elementsEqual(fragments, by: { $0.id == $1.id }) ? nil : combined
+        if !extendedWhitespace && combined.elementsEqual(fragments, by: { $0.id == $1.id }) {
+            // The joined pieces were already together, but a removed piece among them would have moved out.
+            placeRemovals(from: fragments, to: fragments, group: ordered.map(\.id)) { _ in false }
+            return nil
+        }
+        return (combined, ordered.map(\.id))
+    }
+
+    /// A removed piece goes back where it would be had it stayed. Put every removal back in a copy of the order, newest
+    /// first as ⌘Z would, drop those the drag forgets, move the pieces the drag joins there as `adding` moved them, and
+    /// let each removed piece remember the next piece that will be there when ⌘Z restores it.
+    private func placeRemovals(from old: [SelectedFragment], to updated: [SelectedFragment], group: [UUID],
+                               forgetting forgets: (SelectedFragment) -> Bool) {
+        var order = old.map(\.id)
+        for case .fragments(let pieces) in removals.reversed() {
+            for piece in pieces {
+                order.insert(piece.fragment.id, at: piece.before.flatMap { order.firstIndex(of: $0) } ?? order.endIndex)
+            }
+        }
+        removals.removeAll { removal in
+            guard case .fragments(let pieces) = removal else { return true }
+            return pieces.contains { forgets($0.fragment) }
+        }
+        let oldIDs = Set(old.map(\.id))
+        var kept: Set<UUID> = []
+        for case .fragments(let pieces) in removals { kept.formUnion(pieces.map(\.fragment.id)) }
+        order.removeAll { !oldIDs.contains($0) && !kept.contains($0) }
+        let joined = Set(group).intersection(oldIDs)
+        if let anchor = order.firstIndex(where: joined.contains) {
+            order.removeAll(where: joined.contains)
+            order.insert(contentsOf: group, at: anchor)
+        } else {
+            order += updated.map(\.id).filter { !oldIDs.contains($0) }
+        }
+        var there = Set(updated.map(\.id))
+        for index in removals.indices.reversed() {
+            guard case .fragments(let pieces) = removals[index] else { continue }
+            removals[index] = .fragments(pieces.map { piece in
+                let position = order.firstIndex(of: piece.fragment.id) ?? order.endIndex
+                return (before: order[min(position + 1, order.endIndex)...].first { there.contains($0) }, fragment: piece.fragment)
+            })
+            there.formUnion(pieces.map(\.fragment.id))
+        }
     }
 
     func editCopyPreview(_ text: String, replacing range: NSRange? = nil) {
@@ -683,8 +750,75 @@ final class PanelModel {
     }
 
     func removeFragment(_ id: UUID) {
-        fragments.removeAll { $0.id == id }
+        removeFragments([id])
+    }
+
+    /// Delete removes the newest selection: every piece of the latest drag, or the latest block of cells. Pieces saved
+    /// without a drag number count as older and go one at a time from the end.
+    @discardableResult
+    func removeNewestSelection() -> Bool {
+        guard case .idle = phase, mode == .verify else { return false }
+        if isSelectingCells {
+            guard let selection = tableSelection else { return false }
+            let drags = selection.rowDrags ?? [:]
+            guard let newest = selection.rows.map({ drags[$0] ?? 0 }).max() else { return false }
+            var rows = selection.rows.filter { (drags[$0] ?? 0) == newest }
+            if newest == 0, let last = IndexSet(rows).rangeView.last { rows = Set(last) }
+            return removeRows(rows)
+        }
+        let ids: Set<UUID>
+        if let newest = fragments.compactMap(\.drag).max() {
+            ids = Set(fragments.filter { $0.drag == newest }.map(\.id))
+        } else {
+            ids = Set(fragments.suffix(1).map(\.id))
+        }
+        return removeFragments(ids)
+    }
+
+    @discardableResult
+    private func removeFragments(_ ids: Set<UUID>) -> Bool {
+        let removed = fragments.indices.filter { ids.contains(fragments[$0].id) }.map { index in
+            (before: fragments[(index + 1)...].first { !ids.contains($0.id) }?.id, fragment: fragments[index])
+        }
+        guard !removed.isEmpty else { return false }
+        removals.append(.fragments(removed))
+        fragments.removeAll { ids.contains($0.id) }
         saveDraft()
+        return true
+    }
+
+    /// ⌘Z puts back the last removed selection with its edits, its place in the copy order and its drag number.
+    @discardableResult
+    func restoreRemovedSelection() -> Bool {
+        guard case .idle = phase, mode == .verify, let removal = removals.last else { return false }
+        switch removal {
+        case .fragments(let pieces):
+            // Undoing Clear All or Join Wrapped Lines comes first: they are newer than any removal.
+            guard !isSelectingCells, !(canUndoClearFragments && !hasSelection), !canUndoJoinedLines else { return false }
+            for piece in pieces {
+                fragments.insert(piece.fragment, at: piece.before.flatMap { id in fragments.firstIndex { $0.id == id } } ?? fragments.endIndex)
+            }
+        case .rows(let rows, let drags):
+            guard isSelectingCells, var selection = tableSelection else { return false }
+            selection.rows.formUnion(rows)
+            if !drags.isEmpty { selection.rowDrags = (selection.rowDrags ?? [:]).merging(drags) { $1 } }
+            tableSelection = selection
+        }
+        removals.removeLast()
+        saveDraft()
+        return true
+    }
+
+    /// One more than any drag number on this image, including those of removed selections that ⌘Z can bring back.
+    private var nextDrag: Int {
+        var numbers = fragments.compactMap(\.drag) + (tableSelection?.rowDrags.map { Array($0.values) } ?? [])
+        for removal in removals {
+            switch removal {
+            case .fragments(let pieces): numbers += pieces.compactMap(\.fragment.drag)
+            case .rows(_, let drags): numbers += drags.values
+            }
+        }
+        return (numbers.max() ?? 0) + 1
     }
 
     func reportUnmappedAddition() {
@@ -792,6 +926,7 @@ final class PanelModel {
         let image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
         let draft = history.draft(for: id)
         clearedSelection = nil
+        removals.removeAll()
         previewBeforeJoining = nil
         backupInUse = false
         documentTextAfterLeaving = nil
@@ -1012,6 +1147,7 @@ final class PanelModel {
             return fragment
         }
         if let nativePreview { fragments.replacePreview(with: nativePreview) }
+        removals.removeAll()
         savedDraft = nil
         nativePreview = nil
         selection = ""
@@ -1112,6 +1248,7 @@ extension PanelModel {
         } else {
             tableSelection?.isActive.toggle()
         }
+        removals.removeAll()
         saveDraft()
     }
 
@@ -1128,7 +1265,16 @@ extension PanelModel {
         }
         var next = current.selectingTable(tableID)
         next.columns = columns
-        if additive { next.rows.formUnion(rows) } else { next.rows = Set(rows) }
+        let drag = nextDrag
+        if additive {
+            let added = Set(rows).subtracting(next.rows)
+            next.rows.formUnion(rows)
+            if !added.isEmpty { next.rowDrags = (next.rowDrags ?? [:]).merging(added.map { ($0, drag) }) { $1 } }
+        } else {
+            next.rows = Set(rows)
+            next.rowDrags = Dictionary(uniqueKeysWithValues: rows.map { ($0, drag) })
+        }
+        forgetRemovals(overlapping: rows, replacingAll: !additive || current.tableID != tableID || current.columns != columns)
         clearNotice()
         tableSelection = next
         saveDraft()
@@ -1143,7 +1289,15 @@ extension PanelModel {
               current.rows.isSuperset(of: original), !current.rows.contains(original.lowerBound - 1),
               !current.rows.contains(original.upperBound + 1) else { return }
         current.rows.subtract(original)
+        if let drags = current.rowDrags {
+            // Rows the band keeps keep their drag. Rows it gains take the drag of the band's nearest row.
+            current.rowDrags = drags.filter { !original.contains($0.key) }
+            for row in Set(rows).subtracting(current.rows) {
+                current.rowDrags?[row] = drags[min(max(row, original.lowerBound), original.upperBound)]
+            }
+        }
         current.rows.formUnion(rows)
+        forgetRemovals(overlapping: rows, replacingAll: current.columns != columns)
         current.columns = columns
         clearNotice()
         tableSelection = current
@@ -1160,9 +1314,28 @@ extension PanelModel {
         guard case .idle = phase, isSelectingCells, let table = selectedTable, table.id == tableID,
               table.contains(rows: rows, columns: columns), selectedColumnRange == columns,
               tableSelection?.rows.isSuperset(of: rows) == true else { return }
-        tableSelection?.rows.subtract(rows)
+        removeRows(Set(rows))
+    }
+
+    @discardableResult
+    private func removeRows(_ rows: Set<Int>) -> Bool {
+        guard var selection = tableSelection, !rows.isEmpty, rows.isSubset(of: selection.rows) else { return false }
+        removals.append(.rows(rows, drags: (selection.rowDrags ?? [:]).filter { rows.contains($0.key) }))
+        selection.rows.subtract(rows)
+        selection.rowDrags = selection.rowDrags?.filter { !rows.contains($0.key) }
+        tableSelection = selection
         clearNotice()
         saveDraft()
+        return true
+    }
+
+    /// A removed block that shares rows with a newer drag can't come back beside it. A drag that replaces the selection or
+    /// changes its table or columns leaves nothing to bring back.
+    private func forgetRemovals(overlapping rows: ClosedRange<Int>, replacingAll: Bool) {
+        removals.removeAll { removal in
+            guard !replacingAll, case .rows(let removed, _) = removal else { return true }
+            return !removed.isDisjoint(with: rows)
+        }
     }
 
     func tableCellText(row: Int, column: Int) -> String {

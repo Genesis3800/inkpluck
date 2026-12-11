@@ -176,6 +176,8 @@ struct TableSelection: Codable, Sendable {
     var columns: ClosedRange<Int>?
     var isActive = true
     var includesHeaders = false
+    /// Which drag added each selected row, counted per image. Rows saved before it existed have none and count as older.
+    var rowDrags: [Int: Int]?
     private typealias CellEdits = [Int: [Int: String]]
     private var edits: CellEdits = [:]
     private var otherTableEdits: [String: CellEdits]?

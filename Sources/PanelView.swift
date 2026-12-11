@@ -395,6 +395,8 @@ private struct PanelContent: View {
                                         model.commitFragment(span, additive: additive)
                                     },
                                     removeFragment: model.removeFragment,
+                                    removeNewestSelection: { model.result?.image === result.image && model.removeNewestSelection() },
+                                    restoreRemovedSelection: { model.result?.image === result.image && model.restoreRemovedSelection() },
                                     copyFragments: { model.copy(all: false) },
                                     unmappedAddition: model.reportUnmappedAddition,
                                     unlocatedText: model.reportUnlocatedText,

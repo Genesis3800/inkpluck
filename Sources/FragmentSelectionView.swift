@@ -31,9 +31,13 @@ final class FragmentSelectionView: NSView {
     var beginTextInteraction: () -> Void = {}
     var commitFragment: (FragmentSpan, Bool) -> Void = { _, _ in }
     var removeFragment: (UUID) -> Void = { _ in }
+    var removeNewestSelection: () -> Bool = { false }
+    var restoreRemovedSelection: () -> Bool = { false }
     var copyFragments: () -> Void = {}
     /// Called when the screenshot gains or loses keyboard focus.
     var focusChanged: (Bool) -> Void = { _ in }
+    /// Tells VoiceOver what Delete and ⌘Z did, as the footer doesn't change.
+    var announce: (String) -> Void = { FragmentSelectionView.postAnnouncement($0) }
     var cellSelection: CanvasCellSelection? {
         didSet {
             // Cancel a drag if its starting selection was replaced.
@@ -108,36 +112,35 @@ final class FragmentSelectionView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let start = convert(event.locationInWindow, from: nil)
+        // A click anywhere on the screenshot gives it the keyboard, for Delete, ⌘Z and pinching.
+        takeFocusFromClick()
         if let selection = cellSelection, !imageRect.isEmpty {
             let adding = event.modifierFlags.contains(.command)
             if !adding, let handle = handle(at: start), let id = selection.tableID {
                 cellDrag = CellDrag(tableID: id, start: start, anchor: handle.fixed, end: handle.moving, operation: .resize(handle))
             } else {
                 let point = pixels(at: start)
-                guard let table = selection.tables.first(where: { $0.bounds.contains(point) }) else {
-                    takeFocusFromClick()
-                    return
-                }
+                guard let table = selection.tables.first(where: { $0.bounds.contains(point) }) else { return }
                 let cell = table.cell(at: point)
                 cellDrag = CellDrag(tableID: table.id, start: start, anchor: cell, end: cell, operation: adding ? .add : .replace)
             }
-            takeFocusFromClick()
             needsDisplay = true
             return
         }
-        // A click away from the text only gives the screenshot keyboard focus, so that a pinch zooms it.
-        guard imageRect.contains(start) else {
-            takeFocusFromClick()
-            return
-        }
+        // A click away from the text only gives the screenshot keyboard focus.
+        guard imageRect.contains(start) else { return }
         guard let anchor = map?.caret(at: pixels(at: start), nearest: false) else {
             if event.modifierFlags.contains(.command), !highlights.isEmpty { unmappedAddition() }
-            takeFocusFromClick()
             return
         }
         beginTextInteraction()
-        takeFocusFromClick()
         drag = Drag(start: start, anchor: anchor, appending: event.modifierFlags.contains(.command))
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        // A right-click is a click on the screenshot too, so ⌘Z after Remove Fragment comes here.
+        takeFocusFromClick()
+        super.rightMouseDown(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -240,6 +243,11 @@ final class FragmentSelectionView: NSView {
             cancelGesture()
             return
         }
+        // Delete and forward Delete remove the newest selection, but not during a drag. They never sound the alert.
+        if event.keyCode == 51 || event.keyCode == 117, event.modifierFlags.isDisjoint(with: [.command, .option, .control]) {
+            if cellDrag == nil, drag == nil, removeNewestSelection() { announce("Selection removed") }
+            return
+        }
         super.keyDown(with: event)
     }
 
@@ -272,7 +280,18 @@ final class FragmentSelectionView: NSView {
             copyFragments()
             return true
         }
+        // A menu bar app has no Edit menu, so ⌘Z on the screenshot puts back the last removed selection here.
+        if window?.firstResponder === self, cellDrag == nil, drag == nil,
+           modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "z", restoreRemovedSelection() {
+            announce("Selection restored")
+            return true
+        }
         return super.performKeyEquivalent(with: event)
+    }
+
+    private static func postAnnouncement(_ message: String) {
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue])
     }
 
     @objc func copy(_ sender: Any?) {

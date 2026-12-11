@@ -247,6 +247,12 @@ final class LinkButtonsView: NSView {
 
     override func menu(for event: NSEvent) -> NSMenu? { canvas.menu(for: event) }
 
+    override func rightMouseDown(with event: NSEvent) {
+        // The menu can remove a selection, so ⌘Z afterwards must reach the screenshot.
+        canvas.takeFocusFromClick()
+        super.rightMouseDown(with: event)
+    }
+
     /// Right-clicking also works while a selection hides the link's button.
     func menuItems(for event: NSEvent) -> [NSMenuItem] {
         let point = convert(event.locationInWindow, from: nil)

@@ -9,6 +9,8 @@ struct SelectionCanvas: NSViewRepresentable {
     var beginTextInteraction: () -> Void = {}
     var commitFragment: (FragmentSpan, Bool) -> Void = { _, _ in }
     var removeFragment: (UUID) -> Void = { _ in }
+    var removeNewestSelection: () -> Bool = { false }
+    var restoreRemovedSelection: () -> Bool = { false }
     var copyFragments: () -> Void = {}
     var unmappedAddition: () -> Void = {}
     var unlocatedText: () -> Void = {}
@@ -34,6 +36,8 @@ struct SelectionCanvas: NSViewRepresentable {
         view.fragments.beginTextInteraction = {}
         view.fragments.commitFragment = { _, _ in }
         view.fragments.removeFragment = { _ in }
+        view.fragments.removeNewestSelection = { false }
+        view.fragments.restoreRemovedSelection = { false }
         view.fragments.copyFragments = {}
         view.fragments.unmappedAddition = {}
         view.fragments.unlocatedText = {}
@@ -90,6 +94,10 @@ private struct ZoomState: Equatable {
 
 /// AppKit normally pins small documents to one edge; center the screenshot on each axis that fits.
 private final class ImageClipView: NSClipView {
+    /// A click beside the picture is a click on the screenshot too, also as the first click in an inactive panel. It goes
+    /// on to the scroll view, which gives the screenshot the keyboard.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
         var bounds = super.constrainBoundsRect(proposedBounds)
         guard let frame = documentView?.frame else { return bounds }
@@ -149,7 +157,7 @@ final class SelectionScrollView: NSScrollView {
         screenshot.isEditable = false
         screenshot.allowsCutCopyPaste = false
         screenshot.setAccessibilityLabel("Displayed image")
-        screenshot.setAccessibilityHelp("Drag to select text, or Command-drag to add another selection.")
+        screenshot.setAccessibilityHelp(Self.textHelp)
         documentView = screenshot
         fragments.frame = screenshot.bounds
         fragments.autoresizingMask = [.width, .height]
@@ -174,6 +182,10 @@ final class SelectionScrollView: NSScrollView {
         guard let window else { return }
         center.addObserver(self, selector: #selector(windowResignedKey(_:)), name: NSWindow.didResignKeyNotification, object: window)
     }
+
+    private static let textHelp = "Drag to select text, or Command-drag to add another selection. Press Delete to remove the latest selection."
+    private static let cellHelp = "Drag across cells or resize a corner. Command-drag to add rows in the same columns. " +
+        "Press Delete to remove the latest selection."
 
     fileprivate func detachZoom() { controls?.detach(self) }
 
@@ -203,8 +215,7 @@ final class SelectionScrollView: NSScrollView {
         fragments.cellSelection = canvas.cellSelection
         let highlights = canvas.cellSelection == nil ? canvas.fragments.map { FragmentHighlight(id: $0.id, span: $0.span) } : []
         if changingTool {
-            screenshot.setAccessibilityHelp(canvas.cellSelection == nil ? "Drag to select text, or Command-drag to add another selection." :
-                                               "Drag across cells or resize a corner. Command-drag to add rows in the same columns.")
+            screenshot.setAccessibilityHelp(canvas.cellSelection == nil ? Self.textHelp : Self.cellHelp)
         }
         if newImage || fragments.highlights != highlights || linkButtons.links != canvas.links {
             fragments.highlights = highlights
@@ -214,6 +225,8 @@ final class SelectionScrollView: NSScrollView {
         fragments.beginTextInteraction = canvas.beginTextInteraction
         fragments.commitFragment = canvas.commitFragment
         fragments.removeFragment = canvas.removeFragment
+        fragments.removeNewestSelection = canvas.removeNewestSelection
+        fragments.restoreRemovedSelection = canvas.restoreRemovedSelection
         fragments.copyFragments = canvas.copyFragments
         fragments.unmappedAddition = canvas.unmappedAddition
         fragments.unlocatedText = canvas.unlocatedText
@@ -321,7 +334,7 @@ final class SelectionScrollView: NSScrollView {
         reportZoom()
     }
 
-    /// A click beside the picture gives the screenshot keyboard focus, so that a pinch zooms it.
+    /// A click beside the picture is a click on the screenshot too: it takes the keyboard, for Delete, ⌘Z and pinching.
     override func mouseDown(with event: NSEvent) {
         fragments.takeFocusFromClick()
     }

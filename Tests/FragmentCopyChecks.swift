@@ -209,6 +209,7 @@ struct FragmentCopyChecks {
                     try await TableChecks.run()
                     try await ParagraphChecks.run()
                     try await DocumentInteractionChecks.run()
+                    try await DeleteSelectionChecks.run()
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "appearance" {
                     try await AppearanceChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                     try await ChangelogChecks.run()

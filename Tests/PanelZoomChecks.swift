@@ -8,6 +8,11 @@ final class GestureTestPanel: NSPanel {
     /// Counted instead of handled, since a borderless panel's own handling would sound the alert.
     private(set) var cancelRequests = 0
     override func cancelOperation(_ sender: Any?) { cancelRequests += 1 }
+    /// Keys that nothing handled, which would sound the alert.
+    private(set) var unhandledKeys = 0
+    override func noResponder(for eventSelector: Selector) {
+        if eventSelector == #selector(NSResponder.keyDown(with:)) { unhandledKeys += 1 } else { super.noResponder(for: eventSelector) }
+    }
 }
 
 final class PinchEvent: NSEvent {
