@@ -316,14 +316,12 @@ def run_trials(scratch):
                     finally:
                         stop_trial(Path(install) / APP)
                 # Opening a found update from the arrow fetches neither the feed nor anything else again. Build 18
-                # checks once more after the relaunch.
+                # checks once more after the relaunch. Failure and invalid-feed fetch once, then once on Try Again.
                 expected = {"manual": (3, 1), "automatic": (2, 1), "tampered": (1, 1), "withdrawn": (2, 0),
-                            "skip": (3, 0), "checks-off": (1, 0), "permission": (1, 0)}
-                if mode in expected:
-                    assert (server.feed_requests, server.downloads) == expected[mode], (
-                        mode, server.feed_requests, server.downloads)
-                if mode in ("failure", "invalid-feed"):
-                    assert server.feed_requests >= 2 and server.downloads == 0, mode
+                            "skip": (3, 0), "checks-off": (1, 0), "permission": (1, 0), "failure": (2, 0),
+                            "invalid-feed": (2, 0)}
+                assert (server.feed_requests, server.downloads) == expected[mode], (
+                    mode, server.feed_requests, server.downloads)
             check_reminder_log(since)
         finally:
             server.shutdown()
