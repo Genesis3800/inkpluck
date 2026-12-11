@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 enum DocumentInteractionChecks {
     static func run() async throws {
+        try checkOpenedAddresses()
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -89,6 +90,29 @@ enum DocumentInteractionChecks {
         try await PanelZoomChecks.pressZoomSegment("actualSize", in: host)
         try await waitUntil("previous image at 100%") { surface.enclosingScrollView?.magnification == 1 }
         try await checkParagraph(in: host, model: model, clipboard: board)
+    }
+
+    /// A link button opens only a web page, also for a link from a damaged saved reading.
+    private static func checkOpenedAddresses() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var opened: [URL] = []
+        let model = PanelModel(pasteboard: board, openAddress: { opened.append($0); return true })
+        let letters = [CGRect(x: 10, y: 10, width: 10, height: 20)]
+        for address in ["file:///Applications", "smb://host/share", "x-apple-reminderkit://open", "https://name:secret@example.com",
+                        "http://user@example.com/page", "https:///no-host"] {
+            guard let url = URL(string: address) else { throw CheckFailure("Not an address: \(address)") }
+            opened = []
+            // The link itself may already refuse such an address.
+            let link = ImageLink(url: url, letters: letters)
+            try check(link.map { model.openLink($0) } != true && opened.isEmpty && (link == nil || model.notice != nil),
+                      "A link to \(address) doesn't open")
+        }
+        guard let url = URL(string: "https://example.com/page"), let link = ImageLink(url: url, letters: letters) else {
+            throw CheckFailure("No web link.")
+        }
+        opened = []
+        try check(model.openLink(link) && opened == [url] && model.notice == nil, "A link to a web page opens")
     }
 
     private static func checkParagraph(in host: NSView, model: PanelModel, clipboard: NSPasteboard) async throws {

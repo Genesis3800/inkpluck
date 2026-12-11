@@ -13,6 +13,10 @@ enum RingChecks {
         try await checkTranscriptWhileLoading(directory.appending(path: "transcript"))
         try await checkButtonsStayPut(directory.appending(path: "buttons"))
         try await checkLooks(directory.appending(path: "looks"))
+        try await checkFailureWhileSwitching(directory.appending(path: "failure-while-switching"))
+        try await checkDragAcrossSwitch(directory.appending(path: "drag-across-switch"))
+        try await checkTypingWhileRestoring(directory.appending(path: "typing"))
+        try await checkUpdateClosesConfirmation(directory.appending(path: "update"))
     }
 
     // MARK: The ring's shape over time
@@ -359,6 +363,119 @@ enum RingChecks {
         try await waitUntil("ring gone") { stage.model.loadProgress == nil }
         try await ReadingChecks.settle(0.2)
         try check(!window.hasElement(labelled: "Preparing image"), "Once it ends, the ring is gone, so nothing keeps animating")
+        await stage.finish()
+    }
+}
+
+extension RingChecks {
+    // MARK: Leaving an image while it is still being read
+
+    /// The image being left can still fail while the next one decodes. Its message doesn't stay on the next image.
+    private static func checkFailureWhileSwitching(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 2, liveText: .failing)
+        let model = stage.model!
+        _ = try stage.store.saveReading(stage.reading(1), for: stage.ids[1])
+        // A big picture takes a while to decode, so the first image's failure arrives meanwhile.
+        try bigPicture().write(to: stage.folder(1).appending(path: "image.png"))
+        try await stage.open(0)
+        try await stage.clock.pass(2.5)
+        model.selectHistory(stage.ids[1])
+        stage.document.answer(failure: true, width: stage.width(0))
+        try await waitUntil("first image failed") { model.notice != nil || model.activeHistoryID == stage.ids[1] }
+        try check(model.activeHistoryID == stage.ids[0] && model.notice == "Couldn’t read the text in this image.",
+                  "The image being left can fail while the next one decodes")
+        try await waitUntil("second image") { model.activeHistoryID == stage.ids[1] && model.result?.fragmentMap != nil }
+        try check(model.footerNotice == nil && model.result?.analysis.transcript == stage.text(1),
+                  "Its failure doesn't show on the image that opens")
+        await stage.finish()
+    }
+
+    private static func bigPicture() throws -> Data {
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 7000, pixelsHigh: 5000, bitsPerSample: 8,
+                                            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                            bytesPerRow: 0, bitsPerPixel: 0),
+              let png = bitmap.representation(using: .png, properties: [:]) else { throw CheckFailure("Could not make a big picture.") }
+        return png
+    }
+
+    /// A drag that began on the image being left can end after the next image is shown. It doesn't change that image.
+    private static func checkDragAcrossSwitch(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 2)
+        for index in 0..<2 { _ = try stage.store.saveReading(stage.reading(index), for: stage.ids[index]) }
+        let window = PanelWindow(PanelView(model: stage.model), width: 892)
+        defer { window.close() }
+        try await stage.open(0)
+        guard let span = stage.model.result?.fragmentMap?.span(in: 0..<5) else { throw CheckFailure("No ALPHA on the first image.") }
+        var canvas: FragmentSelectionView?
+        try await waitUntil("canvas of the first image") {
+            window.host.layoutSubtreeIfNeeded()
+            canvas = descendant(of: window.host) { (view: FragmentSelectionView) in view.map != nil && view.sourceSize == stage.size(0) }
+            return canvas != nil
+        }
+        guard let begin = canvas?.beginTextInteraction, let commit = canvas?.commitFragment else { throw CheckFailure("No canvas.") }
+        try await stage.open(1)
+        try await waitUntil("second image ready") { stage.model.result?.fragmentMap != nil }
+        begin()
+        commit(span, false)
+        try check(stage.model.fragments.isEmpty && (try stage.store.selection(for: stage.ids[1])).fragments.isEmpty,
+                  "A drag from the image being left doesn't change the selection of the image that opens")
+        await stage.finish()
+    }
+
+    // MARK: Typing while saved text is found
+
+    /// Saved text found behind the copy preview while someone types in it leaves the caret where it was.
+    private static func checkTypingWhileRestoring(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 2)
+        let model = stage.model!
+        try stage.store.saveSelection(SavedSelection(nativeText: "LIVE", nativeRanges: [NSRange(location: 0, length: 4)]), for: stage.ids[0])
+        try stage.store.saveSelection(SavedSelection(nativeText: "IMAGE", nativeRanges: [NSRange(location: 0, length: 5)]), for: stage.ids[1])
+        let window = PanelWindow(PanelView(model: model), width: 892)
+        defer { window.close() }
+        try await stage.open(0)
+        let editor = try await focusPreview(in: window.host, showing: "LIVE")
+        editor.insertText("!", replacementRange: NSRange(location: 4, length: 0))
+        try await waitUntil("typed in the preview") { model.selectionText == "LIVE!" }
+        editor.setSelectedRange(NSRange(location: 3, length: 0))
+        try await stage.clock.pass(3)
+        try await waitUntil("Live Text's text") { model.canCopyAll && model.nativeRanges == [NSRange(location: 0, length: 4)] }
+        try await ReadingChecks.settle(0.2)
+        window.host.layoutSubtreeIfNeeded()
+        try check(editor.string == "LIVE!" && editor.selectedRange() == NSRange(location: 3, length: 0),
+                  "Saved ranges found in Live Text's text leave the copy preview's caret where it was")
+        try previewUndo(in: window.panel)
+        try check(model.selectionText == "LIVE", "Typing from before they were found can still be undone")
+        stage.document.answer(with: stage.reading(0), width: stage.width(0))
+        try await ReadingChecks.settle()
+
+        try await stage.open(1)
+        let second = try await focusPreview(in: window.host, showing: "IMAGE")
+        second.insertText("!", replacementRange: NSRange(location: 5, length: 0))
+        try await waitUntil("typed in the preview again") { model.selectionText == "IMAGE!" }
+        second.setSelectedRange(NSRange(location: 2, length: 0))
+        try await waitUntil("second reading started") { stage.document.waiting == 1 }
+        stage.document.answer(with: stage.reading(1), width: stage.width(1))
+        try await waitUntil("saved text found on the image") { !model.fragments.isEmpty }
+        try await ReadingChecks.settle(0.2)
+        window.host.layoutSubtreeIfNeeded()
+        try check(second.string == "IMAGE!" && second.selectedRange() == NSRange(location: 2, length: 0) && model.selectionText == "IMAGE!",
+                  "Saved text found on the image leaves the copy preview's caret where it was")
+        await stage.finish()
+    }
+
+    // MARK: Installing an update
+
+    private static func checkUpdateClosesConfirmation(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 2)
+        let model = stage.model!
+        try await stage.open(0)
+        await model.requestClearHistory()
+        try check(model.storageConfirmation != nil, "Clear History asks first")
+        try await model.finishEditingForUpdate()
+        await model.confirmStorageChange()
+        try check(model.storageConfirmation == nil && model.historyEntries.count == 2,
+                  "Installing an update closes an open storage confirmation and changes nothing")
+        model.resumeAfterFailedUpdate()
         await stage.finish()
     }
 }

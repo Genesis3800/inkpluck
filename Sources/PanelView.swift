@@ -329,8 +329,14 @@ private struct PanelContent: View {
                     } else {
                         SelectionCanvas(image: result.image, fragmentMap: result.fragmentMap,
                                         fragments: model.fragments,
-                                        beginTextInteraction: model.beginTextInteraction,
-                                        commitFragment: { model.commitFragment($0, additive: $1) },
+                                        beginTextInteraction: {
+                                            guard model.result?.image === result.image else { return }
+                                            model.beginTextInteraction()
+                                        },
+                                        commitFragment: { span, additive in
+                                            guard model.result?.image === result.image else { return }
+                                            model.commitFragment(span, additive: additive)
+                                        },
                                         removeFragment: model.removeFragment,
                                         copyFragments: { model.copy(all: false) },
                                         unmappedAddition: model.reportUnmappedAddition,
@@ -503,6 +509,8 @@ private struct ReadableTranscript: NSViewRepresentable {
             view.copySelection = copySelection
             view.isEditable = false
             view.isRichText = false
+            // Writing Tools can send text off the Mac. Everything here stays on it.
+            view.writingToolsBehavior = .none
             view.font = .preferredFont(forTextStyle: .body)
             view.textContainerInset = NSSize(width: 6, height: 6)
             view.setAccessibilityLabel("Extracted text")

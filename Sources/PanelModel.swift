@@ -185,6 +185,8 @@ final class PanelModel {
     }
 
     func finishEditingForUpdate() async throws {
+        // A storage confirmation can't be confirmed any more, so it must not stay open and hold up the relaunch.
+        if storageConfirmation != nil { cancelStorageChange() }
         finishingUpdate = true
         await history?.pauseCaptureForUpdate()
         do { try prepareForUpdateRelaunch() }
@@ -547,10 +549,13 @@ final class PanelModel {
         }
         var next = span.range.lowerBound
         var ranges: [Range<Int>] = []
+        var overlapped: [(id: UUID, ranges: [Range<Int>])] = []
         if additive {
             // Keep edits to previously selected characters when a later drag overlaps them. Saved drags may come from an
             // earlier reading whose character ranges don't fit this one, so find them by their place on the image.
-            let occupied = fragments.flatMap { map.ranges(of: $0.span) }.sorted { $0.lowerBound < $1.lowerBound }
+            let placed = fragments.map { (id: $0.id, ranges: map.ranges(of: $0.span)) }
+            overlapped = placed.filter { $0.ranges.contains { $0.overlaps(span.range) } }
+            let occupied = placed.flatMap(\.ranges).sorted { $0.lowerBound < $1.lowerBound }
             for range in occupied where range.overlaps(span.range) {
                 if next < range.lowerBound { ranges.append(next..<range.lowerBound) }
                 next = max(next, range.upperBound)
@@ -567,8 +572,33 @@ final class PanelModel {
         selection = ""
         nativeRanges = []
         nativePreview = nil
-        if additive { fragments.append(contentsOf: additions) } else { fragments = additions }
+        if additive { insert(additions, around: overlapped) } else { fragments = additions }
         saveDraft()
+    }
+
+    /// A drag across earlier pieces adds its new characters beside them, so the copied text keeps its reading order. A drag
+    /// that overlaps nothing comes after the earlier pieces, in gesture order.
+    private func insert(_ additions: [SelectedFragment], around overlapped: [(id: UUID, ranges: [Range<Int>])]) {
+        var added: Set<UUID> = []
+        for addition in additions {
+            let range = addition.span.range
+            // Directly before the overlapped piece that follows it in the text, or else directly after the one before it.
+            let following = overlapped.filter { $0.ranges.allSatisfy { $0.lowerBound >= range.upperBound } }
+                .min { ($0.ranges.first?.lowerBound ?? 0) < ($1.ranges.first?.lowerBound ?? 0) }
+            let preceding = overlapped.filter { $0.ranges.allSatisfy { $0.upperBound <= range.lowerBound } }
+                .max { ($0.ranges.last?.upperBound ?? 0) < ($1.ranges.last?.upperBound ?? 0) }
+            if let following, let index = fragments.firstIndex(where: { $0.id == following.id }) {
+                fragments.insert(addition, at: index)
+            } else if let preceding, var index = fragments.firstIndex(where: { $0.id == preceding.id }) {
+                index += 1
+                // Characters added after the same piece keep their own order.
+                while index < fragments.endIndex, added.contains(fragments[index].id) { index += 1 }
+                fragments.insert(addition, at: index)
+            } else {
+                fragments.append(addition)
+            }
+            added.insert(addition.id)
+        }
     }
 
     func editCopyPreview(_ text: String, replacing range: NSRange? = nil) {
@@ -748,6 +778,8 @@ final class PanelModel {
         backupInUse = false
         documentTextAfterLeaving = nil
         failedHistoryID = nil
+        // The image being left can fail while this one decodes. Its message doesn't belong here.
+        if notice == Self.unreadable { clearNotice() }
         mode = draft.mode
         fragments = draft.fragments
         tableSelection = draft.tableSelection
@@ -1004,18 +1036,23 @@ final class PanelModel {
     func openLink(_ link: ImageLink) -> Bool {
         guard case .idle = phase else { return false }
         clearNotice()
-        let opened = openAddress(link.url)
+        // Only a web page opens, never another app or a file, even if a damaged saved reading holds another address.
+        let url = link.url
+        let isWebAddress = ["http", "https"].contains(url.scheme?.lowercased()) && url.host()?.isEmpty == false &&
+            url.user() == nil && url.password() == nil
+        let opened = isWebAddress && openAddress(url)
         if !opened { notice = "Couldn’t open the link. Copy it instead." }
         return opened
     }
 
+    /// Writes `string` as plain text, and `tabular` too as tabular text if there is one.
     @discardableResult
-    private func writeToPasteboard(_ string: String, confirmation message: String, tabular: Bool = false) -> Bool {
-        guard !string.isEmpty || tabular else { return false }
+    private func writeToPasteboard(_ string: String, confirmation message: String, tabular: String? = nil) -> Bool {
+        guard !string.isEmpty || tabular != nil else { return false }
         clearNotice()
         let item = NSPasteboardItem()
         item.setString(string, forType: .string)
-        if tabular { item.setString(string, forType: .tabularText) }
+        if let tabular { item.setString(tabular, forType: .tabularText) }
         pasteboard.clearContents()
         guard pasteboard.writeObjects([item]) else {
             notice = "Couldn’t write to the clipboard. Try copying again."
@@ -1126,7 +1163,17 @@ extension PanelModel {
 
     func copyTable() {
         guard canCopyTable, let selectedTable, let tableSelection else { return }
-        writeToPasteboard(tableSelection.tsv(in: selectedTable), confirmation: "Copied table.", tabular: true)
+        let tabular = tableSelection.tsv(in: selectedTable)
+        var plain = tabular
+        // One cell pastes as its own text, without the quotes that keep a spreadsheet's cells apart. A tab or line break
+        // would split it into several cells there, so such a cell keeps them.
+        let rows = tableSelection.previewRows(in: selectedTable)
+        if rows.count == 1, let row = rows.first, let columns = tableSelection.selectedColumns(in: selectedTable),
+           columns.count == 1 {
+            let value = tableSelection.text(in: selectedTable, row: row, column: columns.lowerBound)
+            if !value.contains(where: { $0 == "\t" || $0.isNewline }) { plain = value }
+        }
+        writeToPasteboard(plain, confirmation: "Copied table.", tabular: tabular)
     }
 }
 
