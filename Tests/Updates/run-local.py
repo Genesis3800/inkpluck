@@ -4,6 +4,7 @@ import base64
 import fcntl
 import functools
 import http.server
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -34,8 +35,8 @@ class FeedHandler(http.server.SimpleHTTPRequestHandler):
                 self.server.mode in ("withdrawn", "failure", "invalid-feed") and self.server.feed_requests > 1
             ):
                 self.path = "/withdrawn.xml"
-            elif self.server.mode == "replacement" and self.server.feed_requests > 1:
-                self.path = "/replacement.xml"
+            elif self.server.mode == "skip" and self.server.feed_requests > 2:
+                self.path = "/newer.xml"
         elif self.path.endswith(".dmg"):
             self.server.downloads += 1
             if self.server.mode == "tampered":
@@ -50,6 +51,7 @@ def run(*args, **kwargs):
 def stage_project(stage):
     for name in ("Sources", "Configuration", "Inkpluck.xcodeproj", "Assets.xcassets"):
         shutil.copytree(ROOT / name, stage / name)
+    shutil.copy2(ROOT / "CHANGELOG.md", stage)
     entry = stage / "Sources/InkpluckApp.swift"
     original = entry.read_text()
     tested = original.replace("PanelModel(historyStore: HistoryStore())", "UpdateTrial.makeModel()")
@@ -113,6 +115,9 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
                 lines = log_path.read_text().splitlines()
                 diagnostics = [line for line in lines if "error:" in line or "warning:" in line]
                 raise RuntimeError("Build failed:\n" + "\n".join(diagnostics or lines[-20:]))
+            warnings = sorted({line for line in log_path.read_text().splitlines() if ".swift:" in line and "warning:" in line})
+            if warnings:
+                print(f"Build {build} warnings:", *warnings, sep="\n  ", flush=True)
             app = archive / "Products/Applications" / APP
             with (app / "Contents/Info.plist").open("rb") as file:
                 info = plistlib.load(file)
@@ -135,8 +140,8 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
             run("hdiutil", "convert", "-quiet", scratch / f"uncompressed-{build}.dmg", "-format", "ULMO",
                 "-o", feed / f"Inkpluck-{build}.dmg")
         signer = tools_at(packages)
-        # The replacement changes only the advertised version. The trial declines it before downloading.
-        for version, name, archive_build in [(18, "appcast.xml", 18), (17, "withdrawn.xml", 17), (19, "replacement.xml", 18)]:
+        # Build 19 reuses build 18's disk image. The skip trial only finds it and never downloads it.
+        for version, name, archive_build in [(18, "appcast.xml", 18), (17, "withdrawn.xml", 17), (19, "newer.xml", 18)]:
             image = feed / f"Inkpluck-{archive_build}.dmg"
             signature = run(signer, "--ed-key-file", seed, "-p", image,
                             capture_output=True, text=True).stdout.strip()
@@ -149,6 +154,10 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
             ET.SubElement(item, "title").text = f"Inkpluck test build {version}"
             ET.SubElement(item, f"{{{namespace}}}version").text = str(version)
             ET.SubElement(item, f"{{{namespace}}}shortVersionString").text = f"0.8.{version}"
+            # Release notes as the release script writes them. The loopback link only adds Version History.
+            notes = ET.SubElement(item, "description", {f"{{{namespace}}}format": "markdown"})
+            notes.text = f"Inkpluck **0.8.{version}** trial notes\n\n- Reads the *local* test feed.\n"
+            ET.SubElement(item, f"{{{namespace}}}fullReleaseNotesLink").text = base + "/history.html"
             ET.SubElement(item, "enclosure", {"url": base + "/" + image.name, "length": str(image.stat().st_size),
                                               "type": "application/octet-stream", f"{{{namespace}}}edSignature": signature})
             appcast = feed / name
@@ -164,7 +173,7 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
         seed.unlink(missing_ok=True)
 
 
-def trial(mode, scratch, install, feed):
+def trial(mode, scratch, install, feed, server):
     mount = scratch / "mount"
     mount.mkdir(exist_ok=True)
     run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, feed / "Inkpluck-17.dmg",
@@ -181,28 +190,38 @@ def trial(mode, scratch, install, feed):
                 stop_trial(mount / APP)
         finally:
             run("hdiutil", "detach", mount, stdout=subprocess.DEVNULL)
-    launch_trial(mode, app)
+    if mode == "permission":
+        # With fresh preferences Sparkle asks on the second launch, never on the first.
+        trial_id = launch_trial(mode, app)
+        stop_trial(app)
+        assert server.feed_requests == 0, "permission: the first launch checked for updates"
+        launch_trial(mode, app, trial_id)
+    else:
+        launch_trial(mode, app)
 
 
-def launch_trial(mode, app):
-    trial_id = mode + "-" + uuid.uuid4().hex
-    run("open", "-g", "-n", app, "--args", "--trial", trial_id)
+def launch_trial(mode, app, trial_id=None):
+    """Open the app for a new trial, or again for one that continues, and follow its report until it passes."""
+    trial_id = trial_id or mode + "-" + uuid.uuid4().hex
     data = Path.home() / "Library/Containers" / BUNDLE_ID / "Data/Library/Application Support/SparkleTrial"
     log = data / (trial_id + ".log")
-    deadline = time.monotonic() + 180
-    previous = ""
+    previous = log.read_text() if log.exists() else ""
+    earlier = len(previous)
+    run("open", "-g", "-n", app, "--args", "--trial", trial_id)
+    # Room for the first preparation of the document reader for this bundle ID.
+    deadline = time.monotonic() + 480
     while time.monotonic() < deadline:
         report = log.read_text() if log.exists() else ""
         if report != previous:
             print(report[len(previous):], end="", flush=True)
             previous = report
-        if "FAIL " in report:
+        if "FAIL " in report[earlier:]:
             raise RuntimeError(f"{mode} trial failed")
-        if "PASS\n" in report:
+        if "PASS\n" in report[earlier:]:
             with (app / "Contents/Info.plist").open("rb") as file:
                 assert plistlib.load(file)["CFBundleVersion"] == ("18" if mode in ("manual", "automatic") else "17")
             run("codesign", "--verify", "--deep", "--strict", app)
-            return
+            return trial_id
         time.sleep(0.25)
     raise TimeoutError(f"{mode} trial did not finish; see {log}")
 
@@ -229,6 +248,28 @@ def stop_trial(app):
         else:
             return
     raise RuntimeError(f"Could not stop test app {binary}")
+
+
+def check_reminder_log(since):
+    """Sparkle warns once per process when a menu-bar app schedules checks without gentle reminders."""
+    predicate = f'subsystem == "org.sparkle-project.Sparkle" AND process == "{APP[:-4]}"'
+    output = run("log", "show", "--style", "ndjson", "--start", since, "--predicate", predicate,
+                 capture_output=True, text=True).stdout
+    messages = []
+    for line in output.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and "eventMessage" in entry:
+            messages.append(entry["eventMessage"])
+    # The failure trials always log errors, so an empty result means the query itself didn't work.
+    if not messages:
+        raise RuntimeError("The system log has no Sparkle messages from the trial apps to check")
+    warnings = [message for message in messages if "gentle reminders" in message]
+    assert not warnings, warnings[0]
+    print(f"None of the {len(messages)} Sparkle log messages from the trial apps warns about gentle reminders.",
+          flush=True)
 
 
 def main():
@@ -259,28 +300,31 @@ def run_trials(scratch):
             make_builds(scratch, feed, base)
             apps = Path.home() / "Applications"
             apps.mkdir(exist_ok=True)
+            since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 1))
             for mode in ["manual", "automatic", "failure", "withdrawn", "tampered", "invalid-feed",
-                         "disk-image", "replacement", "checks-off"]:
+                         "disk-image", "skip", "checks-off", "permission"]:
                 server.mode = mode
                 server.feed_requests = 0
                 server.downloads = 0
                 if mode == "disk-image":
-                    trial(mode, scratch, None, feed)
+                    trial(mode, scratch, None, feed, server)
                     assert server.feed_requests == server.downloads == 0, mode
                     continue
                 with tempfile.TemporaryDirectory(prefix="Inkpluck update trial ", dir=apps) as install:
                     try:
-                        trial(mode, scratch, Path(install), feed)
+                        trial(mode, scratch, Path(install), feed, server)
                     finally:
                         stop_trial(Path(install) / APP)
-                if mode in ("failure", "withdrawn", "invalid-feed", "replacement"):
+                # Opening a found update from the arrow fetches neither the feed nor anything else again. Build 18
+                # checks once more after the relaunch.
+                expected = {"manual": (3, 1), "automatic": (2, 1), "tampered": (1, 1), "withdrawn": (2, 0),
+                            "skip": (3, 0), "checks-off": (1, 0), "permission": (1, 0)}
+                if mode in expected:
+                    assert (server.feed_requests, server.downloads) == expected[mode], (
+                        mode, server.feed_requests, server.downloads)
+                if mode in ("failure", "invalid-feed"):
                     assert server.feed_requests >= 2 and server.downloads == 0, mode
-                if mode == "withdrawn":
-                    assert server.feed_requests >= 3
-                if mode in ("manual", "automatic", "tampered"):
-                    assert server.downloads == 1, mode
-                if mode == "checks-off":
-                    assert server.feed_requests == 1 and server.downloads == 0, mode
+            check_reminder_log(since)
         finally:
             server.shutdown()
     print("Passed both signed Sparkle DMG upgrades and all updater edge-case trials.", flush=True)
