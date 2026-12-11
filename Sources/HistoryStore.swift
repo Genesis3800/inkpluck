@@ -489,9 +489,13 @@ final class HistoryStore: Sendable {
     func selection(for id: UUID) throws -> SavedSelection {
         try withIndexLock {
             let file = draftURL(id)
-            guard try readIndex().entries.contains(where: { $0.id == id }),
-                  FileManager.default.fileExists(atPath: file.path) else { return SavedSelection() }
-            return try JSONDecoder().decode(SavedSelection.self, from: Data(contentsOf: file))
+            guard try contains(id), FileManager.default.fileExists(atPath: file.path) else { return SavedSelection() }
+            do { return try JSONDecoder().decode(SavedSelection.self, from: Data(contentsOf: file)) }
+            catch let error as DecodingError {
+                // The next edit would replace it. Keep the unreadable original beside it, replacing an earlier one.
+                _ = rename(file.path, entryDirectory(id).appending(path: "selection-damaged.json").path)
+                throw error
+            }
         }
     }
 
@@ -534,7 +538,8 @@ final class HistoryStore: Sendable {
     /// The document reader's saved result for an image, or nil if it has none.
     func savedReading(for id: UUID) throws -> SavedReading.Contents? {
         let file = readingURL(id)
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        guard let info = try fileInfo(atPath: file.path) else { return nil }
+        guard info.st_size <= SavedReading.fileSizeLimit else { return .unusable }
         return SavedReading.decode(try Data(contentsOf: file))
     }
 
@@ -547,7 +552,8 @@ final class HistoryStore: Sendable {
                 return nil
             }
             let file = readingURL(id)
-            if let existing = try? Data(contentsOf: file), case .newer = SavedReading.decode(existing) { return nil }
+            if let size = try? fileSize(file), size <= SavedReading.fileSizeLimit, let existing = try? Data(contentsOf: file),
+               case .newer = SavedReading.decode(existing) { return nil }
             // Like a draft, a new reading changes the entry's size, so invalidate overlapping size reads first.
             var token = UUID().uuid
             let written = withUnsafeBytes(of: &token) { pwrite(fd, $0.baseAddress, $0.count, 0) }
@@ -861,7 +867,11 @@ final class HistoryStore: Sendable {
         var index: Index
         do { index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL)) }
         catch is DecodingError { throw Self.damaged("The history index can’t be read.") }
-        let recovered = index.pendingRemoval != nil
+        // Only an edited or damaged index repeats an ID. Keep its first record; the shared folder stays.
+        var seen = Set<UUID>()
+        let count = index.entries.count
+        index.entries.removeAll { !seen.insert($0.id).inserted }
+        let recovered = index.pendingRemoval != nil || index.entries.count != count
         if let intent = index.pendingRemoval {
             let removed = intent.ids.filter { !FileManager.default.fileExists(atPath: entryDirectory($0).path) }
             index.entries.removeAll { removed.contains($0.id) }

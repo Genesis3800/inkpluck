@@ -234,6 +234,7 @@ extension HistoryChecks {
         try await checkMaximum(pixels, directory: directory.appending(path: "oversized"))
         try await checkLeftovers(pixels, directory: directory.appending(path: "leftovers"))
         try await checkInterruptedEviction(pixels, directory: directory.appending(path: "interrupted-eviction"))
+        try await checkDamagedFiles(pixels, directory: directory.appending(path: "damaged-files"))
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.opened()
         try await wait("legacy image") { model.historySettingsReady && model.result?.fragmentMap != nil }
@@ -1005,5 +1006,69 @@ extension HistoryChecks {
         try expect(failed && after.entries.count == 1 && after.entries[0].id != ids[0] && after.entries[0].thumbnail != nil &&
                    !names.contains("entry-\(ids[0])") && !names.contains { $0.hasPrefix("removing-") },
                    "An eviction stopped partway keeps the new image and drops the half-deleted one")
+    }
+
+    private static func checkDamagedFiles(_ pixels: CGImage, directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        guard let entry = try await store.insert(pixels) else { throw HistoryFailure("Missing damaged-file fixture") }
+        let files = FileManager.default
+        let folder = directory.appending(path: "entry-\(entry.id)")
+        let garbage = Data("{ not a selection".utf8)
+        try garbage.write(to: folder.appending(path: "selection.json"))
+        var reported = false
+        do { _ = try store.selection(for: entry.id) } catch is DecodingError { reported = true }
+        try store.saveSelection(SavedSelection(nativeText: "new edit"), for: entry.id)
+        try expect(reported && (try? Data(contentsOf: folder.appending(path: "selection-damaged.json"))) == garbage &&
+                   (try store.selection(for: entry.id)).nativeText == "new edit",
+                   "An unreadable saved selection is reported and kept aside before the next edit replaces it")
+
+        let index = directory.appending(path: "index.json")
+        var archive = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String: Any]
+        let records = archive["entries"] as! [[String: Any]]
+        archive["entries"] = records + records
+        try JSONSerialization.data(withJSONObject: archive).write(to: index, options: .atomic)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let history = ImageHistory(store: HistoryStore(directory: directory), pasteboard: board)
+        history.search.prioritizeEditor(true)
+        history.start {}
+        try await wait("history with a repeated record") { history.isReady }
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String: Any]
+        try expect(history.entries.map(\.id) == [entry.id] && (saved["entries"] as? [Any])?.count == 1 &&
+                   files.fileExists(atPath: folder.appending(path: "image.png").path),
+                   "An index that lists an image twice opens with one row, saves the repair and keeps the image")
+        await history.finish()
+
+        // A valid reading in a file over 8 MB: letter boxes of random bytes don't compress.
+        let count = 600_000
+        var boxes = [UInt8](repeating: 0, count: count * 16)
+        arc4random_buf(&boxes, boxes.count)
+        var huge = SavedReading(TextReading.empty(size: CGSize(width: 100, height: 100)))
+        huge.lines = [SavedReading.Line(text: String(repeating: "a", count: count), boxes: Data(boxes), bounds: [0, 0, 10, 10],
+                                        direction: [1, 0], wraps: nil, paragraph: 0, selectable: true, start: 0, dropsHyphen: false)]
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let packed = try (encoder.encode(huge) as NSData).compressed(using: .lzfse) as Data
+        let readingFile = folder.appending(path: SavedReading.fileName)
+        try packed.write(to: readingFile)
+        let small = TextReading(size: CGSize(width: 100, height: 40), text: "kept", lines: [], tables: [], links: [])
+        guard case .unusable? = try store.savedReading(for: entry.id), packed.count > 8 * 1024 * 1024,
+              try store.saveReading(small, for: entry.id) != nil, case .reading(let replaced)? = try store.savedReading(for: entry.id) else {
+            throw HistoryFailure("A saved reading over 8 MB was read")
+        }
+        try expect(replaced == small, "A saved reading over 8 MB is never read, and a new reading replaces it")
+
+        // A small file that expands past 64 MB.
+        var expanding = SavedReading(small)
+        expanding.text = String(repeating: "a", count: 64 * 1024 * 1024 + 1)
+        let bomb = try (encoder.encode(expanding) as NSData).compressed(using: .lzfse) as Data
+        expanding.text = ""
+        guard case .unusable = SavedReading.decode(bomb), bomb.count < 1024 * 1024 else {
+            throw HistoryFailure("A saved reading that expands past 64 MB was read")
+        }
+        guard case .reading(let restored) = SavedReading.decode(try SavedReading.encode(small)) else {
+            throw HistoryFailure("A small saved reading was unusable")
+        }
+        try expect(restored == small, "A saved reading that would expand past 64 MB is unusable, and an ordinary one still reads back")
     }
 }
