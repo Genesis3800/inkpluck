@@ -25,6 +25,7 @@ enum ReadingChecks {
         try await checkOldSelections(directory.appending(path: "old"))
         try await checkDraftAfterTemporaryReading(directory.appending(path: "draft-recovery"))
         try await checkSearchReplacement(directory.appending(path: "search"))
+        try await checkSearchKeepsOpenedImage(directory.appending(path: "search-opened"))
         try await checkCapturedImageCatchUp(directory.appending(path: "capture-while-preparing"))
         try await checkSearchTextAtQuit(directory.appending(path: "search-quit"))
         try await checkSearchRowRetry(directory.appending(path: "search-retry"))
@@ -818,6 +819,51 @@ enum ReadingChecks {
         stage.model.historySearch?.query = "ALPHA"
         try await waitUntil("found by the document reader's words") { stage.model.historySearch?.matches.contains(stage.ids[0]) == true }
         try check(stage.hasSavedReading(0), "The document reader's text replaces Live Text's in search, and an open search follows")
+        await stage.finish()
+    }
+
+    /// A new image opened the moment it arrives may already be read by search. The editor follows that reading instead of
+    /// cancelling it, so the reading doesn't wait for the editor's own copy of the picture. Search still gives way for others.
+    private static func checkSearchKeepsOpenedImage(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 2, indexed: false, autostart: false)
+        let held = HeldReader<String>()
+        let cancelled = EventList()
+        let picture = try await stage.store.image(for: stage.ids[0])
+        let search = HistorySearch(store: stage.store) { id in
+            let text = try await held.read(picture)
+            if Task.isCancelled { cancelled.add(id.uuidString) }
+            return text
+        }
+        search.updateEntries(stage.ids)
+        try await waitUntil("search reads an image") { held.waiting == 1 && search.indexingID != nil }
+        guard let first = search.indexingID, let second = stage.ids.first(where: { $0 != first }) else {
+            throw CheckFailure("Missing images.")
+        }
+        search.prioritizeEditor(true, opening: first)
+        held.answer(with: "FIRST")
+        try await waitUntil("the opened image indexed") { search.indexedCount == 1 }
+        try await settle()
+        try check(cancelled.all.isEmpty && held.calls == 1,
+                  "Search keeps reading the image the editor opens, and starts no other image until the editor is done")
+        search.prioritizeEditor(false)
+        try await waitUntil("search reads the other image") { held.waiting == 1 && search.indexingID == second }
+        search.prioritizeEditor(true, opening: first)
+        held.answer(with: "SECOND")
+        try await waitUntil("the other reading cancelled") { cancelled.all == [second.uuidString] }
+        try await settle()
+        try check(search.indexedCount == 1 && search.indexingID == nil, "Search still gives way when the editor opens another image")
+
+        search.prioritizeEditor(false)
+        try await waitUntil("search retries the cancelled image") { held.waiting == 1 && search.indexingID == second }
+        search.prioritizeEditor(true, opening: second)
+        search.updateEntries([first])
+        held.answer(with: "REMOVED")
+        try await waitUntil("removing the opened image cancels its search") { search.indexingID == nil }
+        let indexedIDs = try stage.store.indexedTranscriptIDs()
+        try check(cancelled.all == [second.uuidString, second.uuidString] && indexedIDs == [first],
+                  "Removing the image still cancels its shared search and discards the pending result")
+        search.stop()
+        held.releaseAll()
         await stage.finish()
     }
 

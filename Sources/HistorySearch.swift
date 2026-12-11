@@ -128,9 +128,15 @@ final class HistorySearch {
         reloadIndex()
     }
 
-    func prioritizeEditor(_ busy: Bool) {
+    /// The editor needs the reader while it loads an image, so the search worker gives way. If the worker is reading the image
+    /// being opened, it carries on: the editor follows that reading, which started before the editor had its own picture.
+    func prioritizeEditor(_ busy: Bool, opening id: UUID? = nil) {
         editorBusy = busy
-        if busy { worker?.cancel() } else { startWorker() }
+        if !busy {
+            startWorker()
+        } else if id == nil || indexingID != id {
+            worker?.cancel()
+        }
     }
 
     /// Text the editor already has for an image without a search row, such as Live Text's while it stands in.
@@ -229,7 +235,7 @@ final class HistorySearch {
                     return
                 }
             }
-            while !Task.isCancelled, let id = nextID {
+            while !Task.isCancelled, !editorBusy, let id = nextID {
                 do {
                     try await index(id)
                 } catch is TranscriptIndex.CacheReset {

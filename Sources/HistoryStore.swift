@@ -21,7 +21,7 @@ struct NumberedHistoryEntry: Identifiable, Sendable {
 
 struct SelectedFragment: Codable, Identifiable, Sendable {
     let id: UUID
-    let span: FragmentSpan
+    var span: FragmentSpan
     var text: String
 
     init(_ span: FragmentSpan) {
@@ -143,6 +143,7 @@ final class HistoryStore: Sendable {
         let settings: HistorySettings
         let usedBytes: Int64
         let sampledAt: ContinuousClock.Instant
+        let cleanupPending: Bool
     }
 
     struct DraftSize: Sendable {
@@ -201,6 +202,8 @@ final class HistoryStore: Sendable {
     private let membership = Mutex<(version: FileVersion, ids: Set<UUID>)?>(nil)
     // The sidebar owns the bitmap. Remember its file version so refreshing Storage can reuse it.
     private let cachedThumbnails = Mutex<[UUID: CachedThumbnail]>([:])
+    // Repeated edits need to validate the existing draft only if another writer replaced it.
+    private let validatedDraft = Mutex<(id: UUID, version: FileVersion)?>(nil)
     private var indexURL: URL { directory.appending(path: "index.json") }
     private var transcripts: TranscriptIndex { TranscriptIndex(directory: directory) }
 
@@ -221,23 +224,21 @@ final class HistoryStore: Sendable {
         let known = Set(index.entries.map(\.id))
         cachedThumbnails.withLock { $0 = $0.filter { known.contains($0.key) } }
         var orphans: [String] = [], leftovers: [String] = []
-        for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) {
+        let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
+        for name in names ?? [] {
             if let id = entryID(named: name) {
                 if !known.contains(id) { orphans.append(name) }
             } else if Self.isLeftover(name) {
                 leftovers.append(name)
             }
         }
+        // The index can be readable even when macOS denies listing the directory.
+        // Keep its images available and defer the sweep until the directory is accessible.
+        var cleanupPending = names == nil
         if !orphans.isEmpty || !leftovers.isEmpty {
-            try withIndexLock {
-                let indexed = Set(try readIndex().entries.map { entryDirectory($0.id).lastPathComponent })
-                for name in orphans where !indexed.contains(name) {
-                    let orphan = directory.appending(path: name)
-                    guard FileManager.default.fileExists(atPath: orphan.path) else { continue }
-                    try ensureRemovable(orphan)
-                    try FileManager.default.removeItem(at: orphan)
-                }
-                removeLeftovers(leftovers)
+            cleanupPending = try withIndexLock {
+                let indexed = Set(try readIndex().entries.map(\.id))
+                return removeLeftovers(leftovers + orphans.filter { entryID(named: $0).map(indexed.contains) == false }) != nil
             }
         }
 
@@ -283,7 +284,7 @@ final class HistoryStore: Sendable {
             if let sampledAt {
                 let usedBytes = entries.reduce(Int64(0)) { $0 + $1.byteCount }
                 return Snapshot(entries: entries, activeID: entries.contains { $0.id == index.activeID } ? index.activeID : nil,
-                                settings: index.settings, usedBytes: usedBytes, sampledAt: sampledAt)
+                                settings: index.settings, usedBytes: usedBytes, sampledAt: sampledAt, cleanupPending: cleanupPending)
             }
             retries += 1
         }
@@ -499,13 +500,26 @@ final class HistoryStore: Sendable {
     func selection(for id: UUID) throws -> SavedSelection {
         try withIndexLock {
             let file = draftURL(id)
-            guard try contains(id), FileManager.default.fileExists(atPath: file.path) else { return SavedSelection() }
-            do { return try JSONDecoder().decode(SavedSelection.self, from: Data(contentsOf: file)) }
-            catch let error as DecodingError {
-                // The next edit would replace it. Keep the unreadable original beside it, replacing an earlier one.
-                _ = rename(file.path, entryDirectory(id).appending(path: "selection-damaged.json").path)
-                throw error
+            guard try contains(id), let version = try fileVersion(of: file) else { return SavedSelection() }
+            return try readSelection(at: file, for: id, version: version)
+        }
+    }
+
+    // Call under the index lock. A decoding error reaches the caller only after the original is safe.
+    private func readSelection(at file: URL, for id: UUID, version: FileVersion) throws -> SavedSelection {
+        let data = try Data(contentsOf: file)
+        do {
+            let draft = try JSONDecoder().decode(SavedSelection.self, from: data)
+            validatedDraft.withLock { $0 = (id, version) }
+            return draft
+        } catch let error as DecodingError {
+            let folder = entryDirectory(id)
+            var backup = folder.appending(path: "selection-damaged.json")
+            if try fileInfo(atPath: backup.path) != nil {
+                backup = folder.appending(path: "selection-damaged-\(UUID()).json")
             }
+            try FileManager.default.moveItem(at: file, to: backup)
+            throw error
         }
     }
 
@@ -514,10 +528,17 @@ final class HistoryStore: Sendable {
         let data = try JSONEncoder().encode(draft)
         return try withIndexLock { fd in
             guard try contains(id) else { return nil }
+            let file = draftURL(id)
+            if let version = try fileVersion(of: file),
+               !validatedDraft.withLock({ $0?.id == id && $0?.version == version }) {
+                do { _ = try readSelection(at: file, for: id, version: version) }
+                catch is DecodingError { /* The original was backed up. */ }
+            }
             // Invalidate overlapping size reads before writing. A failed save may cause a
             // harmless retry; a crash cannot leave an undetectable committed edit.
             try invalidateSizeReads(fd)
-            try data.write(to: draftURL(id), options: .atomic)
+            try data.write(to: file, options: .atomic)
+            if let version = try fileVersion(of: file) { validatedDraft.withLock { $0 = (id, version) } }
             if makeActive {
                 var index = try readIndex()
                 if index.activeID != id {
@@ -686,6 +707,12 @@ final class HistoryStore: Sendable {
 
     private func commit(_ index: inout Index, removing ids: Set<UUID>, settings: HistorySettings,
                         clearing: Bool, addedID: UUID? = nil) throws {
+        if clearing {
+            let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            let indexed = Set(index.entries.map(\.id))
+            let abandoned = names.filter { Self.isLeftover($0) || entryID(named: $0).map(indexed.contains) == false }
+            if let error = removeLeftovers(abandoned) { throw error }
+        }
         // Check all candidates before deleting any. A Finder-locked file must remain
         // represented in Settings so the user can unlock it and retry.
         for id in ids {
@@ -715,9 +742,6 @@ final class HistoryStore: Sendable {
             index.pendingRemoval = nil
         } else if clearing {
             try transcripts.removing([], clear: true) {}
-        }
-        if clearing, let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) {
-            removeLeftovers(names.filter(Self.isLeftover))
         }
         index.preferences = settings
         index.entries.removeAll { ids.contains($0.id) }
@@ -775,23 +799,33 @@ final class HistoryStore: Sendable {
     }
 
     /// Call with the index lock held. A staging folder whose lock another running copy holds is still being prepared.
-    /// Removal is best effort: a leftover that can't be removed now is tried again later.
-    private func removeLeftovers(_ names: [String]) {
+    private func removeLeftovers(_ names: [String]) -> (any Error)? {
+        var firstError: (any Error)?
         for name in names {
             let folder = directory.appending(path: name, directoryHint: .isDirectory)
             var lock: Int32 = -1
-            if name.hasPrefix("staging-") {
-                lock = open(folder.appending(path: Self.stagingLock).path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
-                // Without its lock file, the copy that made it stopped while creating or installing it, under the index lock.
-                guard lock >= 0 || errno == ENOENT else { continue }
-                if lock >= 0, flock(lock, LOCK_EX | LOCK_NB) != 0 {
-                    close(lock)
-                    continue
+            defer { if lock >= 0 { close(lock) } }
+            do {
+                if name.hasPrefix("staging-") {
+                    lock = open(folder.appending(path: Self.stagingLock).path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+                    if lock >= 0 {
+                        if flock(lock, LOCK_EX | LOCK_NB) != 0 {
+                            if errno == EWOULDBLOCK { continue }
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                    } else if errno != ENOENT {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
                 }
+                try FileManager.default.removeItem(at: folder)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                // Another copy may have removed it between the snapshot's scan and this lock.
+                continue
+            } catch {
+                if firstError == nil { firstError = error }
             }
-            try? FileManager.default.removeItem(at: folder)
-            if lock >= 0 { close(lock) }
         }
+        return firstError
     }
 
     private func accepts(_ settings: HistorySettings, _ clipboard: HistoryClipboardVersion?, _ submitted: HistoryMoment) -> Bool {

@@ -127,6 +127,55 @@ enum StorageCleanupChecks {
         try check(Set(disk.entries.map(\.id)) == Set(original).subtracting(chosen), "Confirm removes only the two reviewed screenshots on disk")
         await model.finishHistory()
 
+        let files = FileManager.default
+        let store = HistoryStore(directory: directory)
+        let clearPlan = HistoryChange.clear.plan(for: disk.entries.map(\.id))
+        let stamp = HistoryClipboardVersion(board: "fixture", boot: "fixture", version: 1)
+        // With search permission, individual indexed files can be read, even if the directory can't be listed.
+        try files.setAttributes([.posixPermissions: 0o300], ofItemAtPath: directory.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        let restricted = try await store.snapshot()
+        var clearFailed = false
+        do { _ = try store.apply(clearPlan, clipboard: stamp, requestedAt: .now) } catch { clearFailed = true }
+        try check(restricted.entries.map(\.id) == disk.entries.map(\.id) && restricted.cleanupPending && clearFailed,
+                  "A readable index stays usable when directory listing fails, and Clear refuses to claim completion")
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let restored = try await store.snapshot()
+        try check(!restored.cleanupPending && restored.entries.map(\.id) == disk.entries.map(\.id),
+                  "Restoring directory access clears the pending notice and retains every indexed image")
+        _ = try store.apply(clearPlan, clipboard: stamp, requestedAt: .now)
+
+        // Reopen actual Settings on zero entries and an abandoned screenshot that macOS still holds.
+        let leftover = directory.appending(path: "removing-\(UUID())")
+        try files.createDirectory(at: leftover, withIntermediateDirectories: false)
+        let blocked = leftover.appending(path: "image.png")
+        try png.write(to: blocked)
+        try files.setAttributes([.immutable: true], ofItemAtPath: blocked.path)
+        defer { try? files.setAttributes([.immutable: false], ofItemAtPath: blocked.path) }
+        let retryBoard = NSPasteboard.withUniqueName()
+        defer { retryBoard.releaseGlobally() }
+        let retryModel = PanelModel(pasteboard: retryBoard, historyStore: store)
+        let retryHost = NSHostingView(rootView: InkpluckSettingsView(model: retryModel, loginItem: LoginItem(), navigation: navigation)
+            .environment(\.accessibilityEnabled, true))
+        panel.contentView = retryHost
+        try await waitUntil("pending cleanup in Settings") { retryModel.historySettingsReady && retryModel.historyCleanupPending }
+        let clearButton = try await button("clearEntireHistory")
+        try check(retryModel.historyEntries.isEmpty && clearButton.isAccessibilityEnabled?() == true,
+                  "Storage enables Clear History with zero saved images when cleanup needs a retry")
+        try await press("clearEntireHistory")
+        try await waitUntil("cleanup-only confirmation") { retryModel.storageConfirmation != nil }
+        try files.setAttributes([.immutable: false], ofItemAtPath: blocked.path)
+        try await press("confirmStorageChange")
+        try await waitUntil("cleanup-only confirmation finishes") {
+            !retryModel.isChangingHistory && !retryModel.historyCleanupPending && !files.fileExists(atPath: leftover.path)
+        }
+        try await waitUntil("Clear is disabled after retry") {
+            findButton("clearEntireHistory")?.isAccessibilityEnabled?() == false
+        }
+        try check(retryModel.settingsError == nil && retryModel.historyEntries.isEmpty,
+                  "Confirming the retry removes the abandoned screenshot and returns Storage to its normal empty state")
+        await retryModel.finishHistory()
+
         guard let crop = pixels.cropping(to: CGRect(x: 0, y: 0, width: pixels.width - 1, height: pixels.height)),
               let newPNG = NSBitmapImageRep(cgImage: crop).representation(using: .png, properties: [:]) else {
             throw CheckFailure("Could not prepare a distinct screenshot")
