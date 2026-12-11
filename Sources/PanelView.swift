@@ -204,7 +204,7 @@ private struct CanvasZoomControls: View {
 }
 
 // MenuBarExtra doesn't expose presentation state. A temporary focus change
-// (such as opening More options) should not cancel recognition.
+// (such as opening More options) should not count as closing the panel.
 private struct PanelVisibility: NSViewRepresentable {
     let changed: (Bool) -> Void
     let openSettings: () -> Void

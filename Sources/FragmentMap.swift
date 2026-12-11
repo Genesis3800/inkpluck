@@ -178,8 +178,8 @@ extension FragmentMap {
         return span(in: range)
     }
 
-    /// Recover saved Live Text positions against the fast recognizer's independent text.
-    /// When its transcript differs, match a unique enclosing line or whole token on both sides.
+    /// Finds transcript ranges on the image. The document reader's own text maps through its traced lines. Text that differs
+    /// from the map's, such as Live Text's while it stands in, needs a unique enclosing line or whole token on both sides.
     func restoredSpans(for ranges: [NSRange], in transcript: String) -> [FragmentSpan]? {
         if !traces.isEmpty, tracedText == transcript { return tracedSpans(for: ranges, in: transcript) }
         let mapped = String(characters)

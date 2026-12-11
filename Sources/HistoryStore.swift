@@ -52,7 +52,7 @@ struct SavedSelection: Codable, Sendable {
     var tableSelection: TableSelection?
 
     /// A range can remain in bounds after recognition changes but point to different words.
-    /// VisionKit inserts separators between disjoint ranges in its selectedText representation.
+    /// Drafts saved by builds that selected through VisionKit's overlay may have separators between disjoint ranges.
     func trustedRanges(in transcript: String) -> [NSRange] {
         guard !nativeRanges.isEmpty, !nativeText.isEmpty else { return [] }
         let saved = nativeText as NSString

@@ -82,7 +82,7 @@ final class HistorySearch {
     /// The document reader's text for images whose row may hold Live Text's, when saving it with the reading failed. It stays
     /// until it is saved. One that failed waits for the next search, so a database that keeps failing isn't tried in a loop.
     @ObservationIgnored private var replacements: [UUID: String] = [:]
-    // The editor needs the same text. Keep it so opening an indexed screenshot does not read it again.
+    /// Whether the IDs already in the search index have been read.
     @ObservationIgnored private var loaded = false
     @ObservationIgnored private var editorBusy = false
     @ObservationIgnored private var stopped = false
