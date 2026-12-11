@@ -720,7 +720,8 @@ final class PanelModel {
         phase = .reading
         loadingHistoryID = id
         startProgress(for: id, estimate: history.readingEstimate(for: id))
-        historySearch?.prioritizeEditor(true)
+        // A document reading of this image that search has started is shared. Live Text's backup isn't.
+        historySearch?.prioritizeEditor(true, opening: history.readings.readiness.isReady ? id : nil)
         work = Task(name: "Open image") { [weak self] in
             guard !Task.isCancelled, let self else { return }
             defer {
