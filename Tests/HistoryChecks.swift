@@ -232,6 +232,8 @@ extension HistoryChecks {
         try await checkClearDuringUpdateRestoration(pixels, directory: directory.appending(path: "clear-during-update"))
         try await checkEditsDuringCleanup(pixels, directory: directory.appending(path: "edit-during-cleanup"))
         try await checkMaximum(pixels, directory: directory.appending(path: "oversized"))
+        try await checkLeftovers(pixels, directory: directory.appending(path: "leftovers"))
+        try await checkInterruptedEviction(pixels, directory: directory.appending(path: "interrupted-eviction"))
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.opened()
         try await wait("legacy image") { model.historySettingsReady && model.result?.fragmentMap != nil }
@@ -945,5 +947,63 @@ extension HistoryChecks {
         emptyOCR.copy(all: false)
         try expect(board.string(forType: .string) == "Retained edit", "Retained preview edits copy without any new OCR")
         await emptyOCR.finishHistory()
+    }
+}
+
+extension HistoryChecks {
+    /// What a crash leaves behind: a full-size image in a staging or removal folder.
+    private static func checkLeftovers(_ pixels: CGImage, directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        guard let entry = try await store.insert(pixels) else { throw HistoryFailure("Missing leftover fixture") }
+        let files = FileManager.default
+        func names() throws -> [String] { try files.contentsOfDirectory(atPath: directory.path).filter { !$0.hasPrefix(".") } }
+        try expect(try names().sorted() == ["entry-\(entry.id)", "index.json"], "A capture leaves no staging folder behind")
+        func leftover(_ name: String, lockFile: Bool) throws -> URL {
+            let folder = directory.appending(path: name)
+            try files.createDirectory(at: folder, withIntermediateDirectories: false)
+            try files.copyItem(at: directory.appending(path: "entry-\(entry.id)/image.png"), to: folder.appending(path: "image.png"))
+            if lockFile { try Data().write(to: folder.appending(path: ".lock")) }
+            return folder
+        }
+        let stopped = try [leftover("staging-\(UUID())", lockFile: true), leftover("staging-\(UUID())", lockFile: false),
+                           leftover("removing-\(UUID())", lockFile: false)]
+        let busy = try leftover("staging-\(UUID())", lockFile: true)
+        // Another running copy still preparing its files holds this lock.
+        let lock = open(busy.appending(path: ".lock").path, O_RDWR | O_CLOEXEC)
+        guard lock >= 0, flock(lock, LOCK_EX) == 0 else { throw HistoryFailure("Could not lock the busy staging folder") }
+        let reopened = try await HistoryStore(directory: directory).snapshot()
+        try expect(reopened.entries.map(\.id) == [entry.id] && !stopped.contains { files.fileExists(atPath: $0.path) } &&
+                   files.fileExists(atPath: busy.appending(path: "image.png").path),
+                   "Opening history removes staging and removal leftovers, but not a folder another running copy is still preparing")
+        close(lock)
+        _ = try leftover("removing-\(UUID())", lockFile: false)
+        let stamp = HistoryClipboardVersion(board: "fixture", boot: "fixture", version: 1)
+        let cleared = try store.apply(HistoryChange.clear.plan(for: [entry.id]), clipboard: stamp, requestedAt: .now)
+        try expect(cleared == .applied && (try names()) == ["index.json"], "Clear History also removes staging and removal leftovers")
+    }
+
+    /// Deleting an evicted image stops partway, as after a crash, at a folder that can't be emptied.
+    private static func checkInterruptedEviction(_ pixels: CGImage, directory: URL) async throws {
+        let ids = try await seedArchive(pixels, directory: directory, count: 1, limit: 1)
+        let files = FileManager.default
+        let stuck = directory.appending(path: "entry-\(ids[0])/stuck")
+        try files.createDirectory(at: stuck, withIntermediateDirectories: false)
+        try Data([1]).write(to: stuck.appending(path: "file"))
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: stuck.path)
+        func unstick() {
+            for folder in ["entry-\(ids[0])", "removing-\(ids[0])"] {
+                try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.appending(path: "\(folder)/stuck").path)
+            }
+        }
+        defer { unstick() }
+        let store = HistoryStore(directory: directory)
+        let newer = try await ImageImport.decode(.bytes(variant(pixels, number: 3)))
+        let failed = (try? await store.insert(newer)) == nil
+        unstick()
+        let after = try await store.snapshot()
+        let names = try files.contentsOfDirectory(atPath: directory.path)
+        try expect(failed && after.entries.count == 1 && after.entries[0].id != ids[0] && after.entries[0].thumbnail != nil &&
+                   !names.contains("entry-\(ids[0])") && !names.contains { $0.hasPrefix("removing-") },
+                   "An eviction stopped partway keeps the new image and drops the half-deleted one")
     }
 }
