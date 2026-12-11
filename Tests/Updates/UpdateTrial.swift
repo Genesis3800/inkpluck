@@ -491,11 +491,12 @@ enum UpdateTrial {
         try log("Edited the preview to " + String(reflecting: edited))
     }
 
+    private static func descendants(_ view: NSView) -> [NSView] {
+        view.isHidden ? [] : [view] + view.subviews.flatMap(descendants)
+    }
+
     private static var visibleViews: [NSView] {
-        func descendants(_ view: NSView) -> [NSView] {
-            view.isHidden ? [] : [view] + view.subviews.flatMap(descendants)
-        }
-        return NSApp.windows.filter(\.isVisible).compactMap(\.contentView).flatMap(descendants)
+        NSApp.windows.filter(\.isVisible).compactMap(\.contentView).flatMap(descendants)
     }
 
     private static func findButton(_ title: String) -> NSButton? {
@@ -514,15 +515,32 @@ enum UpdateTrial {
     }
 
     private static func expectCurrentVersion(_ updates: InkpluckUpdates) {
+        var confirmation: (message: String, close: NSButton)?
+        let inspect: @MainActor (NSWindow) -> Void = { window in
+            guard confirmation == nil, let content = window.contentView else { return }
+            let views = descendants(content)
+            let texts = views.compactMap { ($0 as? NSTextField)?.stringValue }.filter { !$0.isEmpty }
+            let buttons = views.compactMap { $0 as? NSButton }
+            guard texts.contains(where: { $0.localizedCaseInsensitiveContains("up to date") }),
+                  let close = buttons.first(where: { $0.title == "OK" && $0.isEnabled }),
+                  buttons.contains(where: { $0.title == "Version History" && $0.isEnabled }) else { return }
+            confirmation = (texts.joined(separator: " | "), close)
+        }
+        // A keyboard equivalent can close a real modal between two timer ticks on a live Mac.
+        // Capture the alert's own text and buttons as soon as AppKit presents or draws it.
+        let observers = [NSWindow.didBecomeKeyNotification, NSWindow.didUpdateNotification].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { notification in
+                guard let window = notification.object as? NSWindow else { return }
+                MainActor.assumeIsolated { inspect(window) }
+            }
+        }
         observeWindows(until: "current-version feedback") {
-            guard let close = findButton("OK") else { return false }
-            let labels = visibleViews.compactMap { ($0 as? NSTextField)?.stringValue }
-            guard labels.contains(where: { $0.localizedCaseInsensitiveContains("up to date") }) else { return false }
+            NSApp.windows.filter(\.isVisible).forEach(inspect)
+            guard let confirmation else { return false }
+            observers.forEach(NotificationCenter.default.removeObserver)
             guard updates.availableUpdate == nil else { throw Failure("A stale update is still offered") }
-            // The feed's full release notes link adds this button. The trial never opens it.
-            guard findButton("Version History") != nil else { throw Failure("Missing Version History: " + windowDescriptions()) }
-            try log("Manual feedback: " + labels.filter { !$0.isEmpty }.joined(separator: " | "))
-            close.performClick(nil)
+            try log("Manual feedback: " + confirmation.message)
+            if confirmation.close.window?.isVisible == true { confirmation.close.performClick(nil) }
             try log("PASS")
             // Sparkle may be returning from an AppKit modal loop.
             DispatchQueue.main.async { NSApp.terminate(nil) }
