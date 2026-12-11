@@ -380,7 +380,6 @@ final class StandInUpdates: UpdateChecking {
     var automaticChecks: Bool { false }
     func setAutomaticChecks(_ enabled: Bool) {}
     func check() {}
-    func installOfferedUpdate(build: String) {}
     func acknowledgeUpdate() {}
 }
 

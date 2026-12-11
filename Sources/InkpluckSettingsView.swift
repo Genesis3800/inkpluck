@@ -15,7 +15,6 @@ protocol UpdateChecking: AnyObject {
     var automaticChecks: Bool { get }
     func setAutomaticChecks(_ enabled: Bool)
     func check()
-    func installOfferedUpdate(build: String)
     func acknowledgeUpdate()
 }
 

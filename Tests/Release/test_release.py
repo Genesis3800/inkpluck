@@ -66,8 +66,9 @@ class ReleaseChecks(unittest.TestCase):
             info = {"CFBundleIdentifier": "local.inkpluck.Inkpluck", "CFBundleVersion": "19",
                     "CFBundleShortVersionString": "1.0.0", "SUPublicEDKey": "test-key", "SUFeedURL": release.FEED,
                     "SURequireSignedFeed": True, "SUVerifyUpdateBeforeExtraction": True}
-            (app / "Contents").mkdir(parents=True)
+            (app / "Contents/Resources").mkdir(parents=True)
             (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+            (app / "Contents/Resources/CHANGELOG.md").write_bytes((source / "CHANGELOG.md").read_bytes())
             dmg = work / "Inkpluck-19.dmg"
 
             def simulate(*command, **kwargs):
@@ -405,9 +406,11 @@ class ReleaseNotesChecks(unittest.TestCase):
     def test_release_notes_come_from_the_version_entry(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)
-            (source / "CHANGELOG.md").write_text("# Changelog\n\n## 1.0.10\n\n- Not this one.\n\n"
-                                                 "## 1.0.1 (31)\n\n- Faster.\n- Fixed a crash.\n\n## 1.0.0\n\n- First release.\n")
-            self.assertEqual(release.release_notes(source, "1.0.1"), "- Faster.\n- Fixed a crash.")
+            (source / "CHANGELOG.md").write_text("<!--\n## 1.0.1\n- Only for maintainers.\n-->\n# Inkpluck Changelogs\n\n"
+                                                 "## 1.0.10\n\n- Not this one.\n\n---\n\n"
+                                                 "## 1.0.1 · Build 31 · 18 December 2026\n\n- Faster.\n- Fixed a [crash](https://example.com).\n\n"
+                                                 "---\n\n## 1.0.0\n\n- First release.\n")
+            self.assertEqual(release.release_notes(source, "1.0.1"), "- Faster.\n- Fixed a [crash](https://example.com).")
             self.assertEqual(release.release_notes(source, "1.0.0"), "- First release.")
             with self.assertRaisesRegex(release.ReleaseError, "no entry for 1.0.2"):
                 release.release_notes(source, "1.0.2")

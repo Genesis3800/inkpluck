@@ -15,11 +15,11 @@ final class InkpluckUpdates: UpdateChecking {
     @ObservationIgnored var resumeAfterFailedRelaunch: (() -> Void)?
     @ObservationIgnored private let updater: SPUUpdater
     @ObservationIgnored private let driver: InkpluckUpdateDriver
+    @ObservationIgnored private let reminders: UpdateReminders
     @ObservationIgnored private var observations: [NSKeyValueObservation] = []
     @ObservationIgnored private var startupError: Error?
-
-    private enum UserRequest { case check, install(String) }
-    @ObservationIgnored private var queuedRequest: UserRequest?
+    /// A check asked for while Sparkle couldn't start one: after Try Again, or during one of its brief scheduling probes.
+    @ObservationIgnored private var checkPending = false
 
     private static let expectedBuildKey = "InkpluckExpectedUpdateBuild"
 
@@ -38,9 +38,12 @@ final class InkpluckUpdates: UpdateChecking {
         let matchedBuild = expected != nil && expected == bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         didJustUpdate = matchedBuild
         if expected != nil { UserDefaults.standard.removeObject(forKey: Self.expectedBuildKey) }
-        driver = InkpluckUpdateDriver(hostBundle: bundle, delegate: nil)
+        // The driver keeps its delegate weakly, so this object holds it.
+        reminders = UpdateReminders()
+        driver = InkpluckUpdateDriver(hostBundle: bundle, delegate: reminders)
         updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: driver, delegate: driver)
         driver.owner = self
+        reminders.owner = self
     }
 
     func start() {
@@ -72,10 +75,9 @@ final class InkpluckUpdates: UpdateChecking {
     private func refresh() {
         canCheck = updater.canCheckForUpdates
         automaticChecks = updater.automaticallyChecksForUpdates
-        // Sparkle also opens brief scheduling sessions which do not finish an update cycle.
-        if canCheck, !updater.sessionInProgress, let next = queuedRequest {
-            queuedRequest = nil
-            request(next)
+        if canCheck, checkPending {
+            checkPending = false
+            updater.checkForUpdates()
         }
     }
 
@@ -85,34 +87,19 @@ final class InkpluckUpdates: UpdateChecking {
         refresh()
     }
 
+    /// Checks now. With an update already found, Sparkle brings its update window to the front instead of checking again.
     func check() {
         if let error = startupError {
             NSAlert(error: error).runModal()
+        } else if updater.canCheckForUpdates {
+            updater.checkForUpdates()
         } else {
-            request(.check)
+            checkPending = true
         }
-    }
-
-    func installOfferedUpdate(build: String) {
-        request(.install(build))
-    }
-
-    private func request(_ request: UserRequest) {
-        if updater.sessionInProgress {
-            // A manual check may focus Sparkle's existing dialog. An install always needs its own recheck.
-            if case .check = request, availableUpdate == nil, updater.canCheckForUpdates {
-                updater.checkForUpdates()
-            } else {
-                queuedRequest = request
-            }
-            return
-        }
-        if case .install(let build) = request { driver.requestedBuild = build }
-        updater.checkForUpdates()
     }
 
     fileprivate func finishCycle(retry: Bool) {
-        if retry { queuedRequest = .check }
+        if retry { checkPending = true }
         refresh()
     }
 
@@ -125,52 +112,58 @@ final class InkpluckUpdates: UpdateChecking {
     }
 }
 
-/// Sparkle drives permission, checking, downloading, verification and installation.
-/// Inkpluck keeps a discovered release in its toolbar until the user chooses to install.
+/// Sparkle's gentle reminders for a menu-bar app: an update found by a scheduled check shows as an arrow in the
+/// panel's toolbar instead of a window, unless Inkpluck is in front right after the user's own action.
+@MainActor
+private final class UpdateReminders: NSObject, @MainActor SPUStandardUserDriverDelegate {
+    weak var owner: InkpluckUpdates?
+
+    var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    func standardUserDriverShouldHandleShowingScheduledUpdate(_ update: SUAppcastItem,
+                                                            andInImmediateFocus immediateFocus: Bool) -> Bool {
+        immediateFocus && NSApp.isActive
+    }
+
+    func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem,
+                                                   state: SPUUserUpdateState) {
+        guard !state.userInitiated else { return }
+        owner?.availableUpdate = UpdateOffer(build: update.versionString, displayVersion: update.displayVersionString)
+    }
+
+    func standardUserDriverWillFinishUpdateSession() {
+        owner?.availableUpdate = nil
+    }
+}
+
+/// Sparkle drives permission, checking, downloading, verification and installation, with its standard windows.
+/// Inkpluck saves the editor and pauses capture right before it relaunches.
 @MainActor
 private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUUpdaterDelegate {
     weak var owner: InkpluckUpdates?
     private var retryAfterError = false
-    fileprivate var requestedBuild: String?
     private var authorizedBuild: String?
     private var finishingEditor = false
 
     override func showUpdateFound(with item: SUAppcastItem, state: SPUUserUpdateState,
                                   reply: @escaping (SPUUserUpdateChoice) -> Void) {
-        guard !item.isInformationOnlyUpdate else {
-            requestedBuild = nil
-            setOffer(nil)
-            super.showUpdateFound(with: item, state: state, reply: reply)
-            return
-        }
-        super.dismissUpdateInstallation()
-        setOffer(item)
-        // A toolbar click authorizes a specific build. Rechecking may find a different one.
-        let confirmed = state.userInitiated && requestedBuild == item.versionString
-        requestedBuild = nil
-        guard confirmed || (state.userInitiated && confirmInstall(of: item)) else {
-            reply(.dismiss)
-            return
-        }
-        guard saveEditor() else {
-            reply(state.stage == .installing ? .skip : .dismiss)
-            return
-        }
-        setOffer(nil)
-        authorizedBuild = item.versionString
-        if state.stage == .installing {
-            // Resuming a prepared installation bypasses showReady(toInstallAndRelaunch:).
-            finishEditorAndInstall(reply)
-        } else {
-            reply(.install)
+        super.showUpdateFound(with: item, state: state) { [weak self] choice in
+            guard let self, choice == .install, !item.isInformationOnlyUpdate else {
+                reply(choice)
+                return
+            }
+            authorizedBuild = item.versionString
+            if state.stage == .installing {
+                // Resuming a prepared installation relaunches without showReady(toInstallAndRelaunch:). If saving fails,
+                // the update stays ready to install on quit; skipping here would skip the version.
+                finishEditorAndInstall(reply, otherwise: .dismiss)
+            } else {
+                reply(.install)
+            }
         }
     }
 
-    private func setOffer(_ item: SUAppcastItem?) {
-        owner?.availableUpdate = item.map { UpdateOffer(build: $0.versionString, displayVersion: $0.displayVersionString) }
-    }
-
-    func updaterDidNotFindUpdate(_ updater: SPUUpdater) { setOffer(nil) }
+    func updaterDidNotFindUpdate(_ updater: SPUUpdater) { owner?.availableUpdate = nil }
 
     func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
         // The user can turn off automatic checks after Sparkle schedules its timer.
@@ -179,32 +172,18 @@ private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUU
         }
     }
 
-    private func confirmInstall(of item: SUAppcastItem) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = "Inkpluck \(item.displayVersionString) is available"
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        alert.informativeText = "You’re using \(version). Your current edit will be saved before Inkpluck relaunches."
-        alert.addButton(withTitle: "Install and Relaunch")
-        alert.addButton(withTitle: "Later").keyEquivalent = "\u{1b}"
-        NSApp.activate()
-        return alert.runModal() == .alertFirstButtonReturn
-    }
-
     override func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
-        if authorizedBuild != nil {
-            finishEditorAndInstall(reply)
-        } else {
-            super.showReady { [weak self] choice in
-                if choice == .install, let self {
-                    self.finishEditorAndInstall(reply)
-                } else {
-                    reply(choice)
-                }
+        super.showReady { [weak self] choice in
+            if choice == .install, let self {
+                // At this stage, skipping cancels the prepared installation, including install on quit.
+                self.finishEditorAndInstall(reply, otherwise: .skip)
+            } else {
+                reply(choice)
             }
         }
     }
 
-    private func finishEditorAndInstall(_ reply: @escaping (SPUUserUpdateChoice) -> Void) {
+    private func finishEditorAndInstall(_ reply: @escaping (SPUUserUpdateChoice) -> Void, otherwise: SPUUserUpdateChoice) {
         Task { @MainActor in
             finishingEditor = true
             do {
@@ -217,7 +196,7 @@ private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUU
             } catch {
                 resumeEditor()
                 showSaveError(error)
-                reply(.skip) // At this stage, cancel the prepared installation, including install on quit.
+                reply(otherwise)
             }
         }
     }
@@ -234,16 +213,6 @@ private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUU
 
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
         if let build = authorizedBuild { owner?.willInstall(build: build) }
-    }
-
-    private func saveEditor() -> Bool {
-        do {
-            try owner?.prepareForRelaunch?()
-            return true
-        } catch {
-            showSaveError(error)
-            return false
-        }
     }
 
     private func showSaveError(_ error: Error) {
@@ -275,7 +244,6 @@ private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUU
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
-        requestedBuild = nil
         authorizedBuild = nil
         // A successful relaunch terminates this process. A completed cycle here can resume capture.
         resumeEditor()

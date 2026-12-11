@@ -226,6 +226,9 @@ def archive_and_package(source, work, dmg, version, build, packages, public, ide
                 "SURequireSignedFeed": True, "SUVerifyUpdateBeforeExtraction": True}
     for key, value in expected.items():
         require(info.get(key) == value, f"Archived app has unexpected {key}.")
+    bundled = app / "Contents/Resources/CHANGELOG.md"
+    require(bundled.is_file() and bundled.read_bytes() == (source / "CHANGELOG.md").read_bytes(),
+            "The app's Changelogs don't match CHANGELOG.md.")
     if identity:
         run(source / "Scripts/package-dmg", app, dmg, team, fingerprint)
     else:
@@ -252,11 +255,14 @@ def release_notes(source, version):
     """The notes under "## <version>" in CHANGELOG.md, which the update window shows before installing."""
     changelog = source / "CHANGELOG.md"
     require(changelog.is_file(), "CHANGELOG.md is missing.")
-    lines = changelog.read_text().splitlines()
+    # Comments hold notes for whoever writes the file. Changelogs and the update window leave them out.
+    lines = re.sub(r"<!--.*?(-->|\Z)", "", changelog.read_text(), flags=re.S).splitlines()
     heading = re.compile(rf"## {re.escape(version)}(\s|$)")
-    start = next((index for index, line in enumerate(lines) if heading.match(line)), None)
+    start = next((index for index, line in enumerate(lines) if heading.match(line.strip())), None)
     require(start is not None, f"CHANGELOG.md has no entry for {version}. Add one before releasing.")
-    end = next((index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")), len(lines))
+    # A version's notes end at the next heading or at the line of dashes before the next version.
+    ends = re.compile(r"#{1,2} |([-*_] *){3,}$")
+    end = next((index for index in range(start + 1, len(lines)) if ends.match(lines[index].strip())), len(lines))
     notes = "\n".join(lines[start + 1:end]).strip()
     require(any(line.startswith(("- ", "* ")) for line in notes.splitlines()),
             f"The {version} entry in CHANGELOG.md has no bullet points.")

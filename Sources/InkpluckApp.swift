@@ -8,7 +8,7 @@ struct InkpluckApp: App {
     var body: some Scene {
         MenuBarExtra {
             PanelView(model: delegate.model, updates: delegate.updates, openSettings: delegate.openSettings,
-                      openAbout: delegate.openAbout)
+                      openAbout: delegate.openAbout, openChangelogs: delegate.openChangelogs)
         } label: {
             Image("InkpluckMenuBar", label: Text("Inkpluck"))
         }
@@ -27,9 +27,12 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
     #endif
     private lazy var settings = SettingsWindowPresenter(model: model, updates: updates)
     private let about = AboutWindowController()
+    private let changelogs = ChangelogWindowController()
     private var finishingHistory = false
 
     func openAbout() { about.show() }
+
+    func openChangelogs() { changelogs.show() }
 
     func openSettings(_ pane: SettingsPane) { settings.show(pane) }
 

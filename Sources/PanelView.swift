@@ -7,6 +7,7 @@ struct PanelView: View {
     var updates: (any UpdateChecking)?
     var openSettings: (SettingsPane) -> Void = { _ in }
     var openAbout: () -> Void = {}
+    var openChangelogs: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @State private var panelOpen = false
     @State private var zoom = CanvasZoom()
@@ -32,17 +33,16 @@ struct PanelView: View {
                              openSettings: { showSettings(.general) }, openAbout: {
                                  dismiss()
                                  openAbout()
+                             }, openChangelogs: {
+                                 dismiss()
+                                 openChangelogs()
                              })
                 Divider()
                 if let updates, updates.didJustUpdate {
-                    HStack {
-                        Label("Inkpluck was updated.", systemImage: "checkmark.circle")
-                        Spacer()
-                        Button("Back to Editor", action: updates.acknowledgeUpdate)
-                            .buttonStyle(.link)
-                    }
-                    .font(.callout)
-                    .padding(.horizontal, 14).padding(.vertical, 6)
+                    UpdatedNotice(close: updates.acknowledgeUpdate, openChangelogs: {
+                        dismiss()
+                        openChangelogs()
+                    })
                 }
                 PanelContent(model: model, zoom: zoom)
                 Divider()
@@ -91,7 +91,7 @@ private struct PanelToolbar: View {
     @Environment(\.dismiss) private var dismiss
     let openSettings: () -> Void
     let openAbout: () -> Void
-    @State private var presentedOffer: UpdateOffer?
+    let openChangelogs: () -> Void
     @State private var showingSourceNotice = false
 
     private var appIcon: some View {
@@ -129,8 +129,12 @@ private struct PanelToolbar: View {
                 .disabled(!model.showsTranscript && !model.canCopyAll)
                 .accessibilityIdentifier("toggleTranscript")
             }
-            if let updates, let offer = presentedOffer ?? updates.availableUpdate {
-                Button { presentedOffer = offer } label: {
+            if let updates, let offer = updates.availableUpdate {
+                // Sparkle's window for the update it found, with its notes, Skip, Remind Me Later and Install.
+                Button {
+                    dismiss()
+                    updates.check()
+                } label: {
                     Label("Update available", systemImage: "arrow.down.circle")
                 }
                 .labelStyle(.iconOnly)
@@ -138,36 +142,6 @@ private struct PanelToolbar: View {
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(.tint)
                 .help("Inkpluck \(offer.displayVersion) is available")
-                .popover(item: $presentedOffer, arrowEdge: .bottom) { displayedOffer in
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 10) {
-                            Image(nsImage: NSApplication.shared.applicationIconImage)
-                                .resizable().frame(width: 36, height: 36).accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Inkpluck \(displayedOffer.displayVersion) is available").font(.headline)
-                                if let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
-                                    Text("You’re using \(current).").font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        Text("Your current edit will be saved before Inkpluck relaunches.")
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack {
-                            Spacer()
-                            Button("Later") { presentedOffer = nil }
-                                .keyboardShortcut(.cancelAction)
-                            Button("Install and Relaunch") {
-                                presentedOffer = nil
-                                dismiss()
-                                updates.installOfferedUpdate(build: displayedOffer.build)
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    }
-                    .controlSize(.regular)
-                    .padding(16).frame(width: 300)
-                    .background(PanelPalette.window)
-                }
             }
             Menu {
                 Button("Check for Updates…") {
@@ -178,9 +152,10 @@ private struct PanelToolbar: View {
                         showingSourceNotice = true
                     }
                 }
-                .disabled(updates?.canCheck == false && updates?.availableUpdate == nil)
+                .disabled(updates?.canCheck == false)
                 Button("Settings…", action: openSettings)
                     .keyboardShortcut(",", modifiers: .command)
+                Button("Changelogs", action: openChangelogs)
                 Button("About", action: openAbout)
                 Divider()
                 Button("Quit") { NSApp.terminate(nil) }
@@ -555,5 +530,41 @@ private final class TranscriptTextView: NSTextView {
         }
         copy(nil)
         return true
+    }
+}
+
+/// After an update: one line with a link to the Changelogs and a button that closes it.
+struct UpdatedNotice: View {
+    let close: () -> Void
+    let openChangelogs: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle")
+                .foregroundStyle(PanelPalette.success)
+                .accessibilityHidden(true)
+            Text(message)
+            Button("See Changelogs", action: openChangelogs)
+                .buttonStyle(.link)
+            Spacer(minLength: 0)
+            Button(action: close) {
+                Image(systemName: "xmark.circle")
+                    .foregroundStyle(PanelPalette.dismiss)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Close")
+            .accessibilityLabel("Close")
+        }
+        .font(.callout)
+        .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 4)
+    }
+
+    private var message: String {
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            return "Inkpluck was updated to \(version)."
+        }
+        return "Inkpluck was updated."
     }
 }
