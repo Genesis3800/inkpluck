@@ -16,11 +16,7 @@ enum HistoryChecks {
     }
 
     private static func wait(_ label: String, until condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(30)
-        while !condition() {
-            guard ContinuousClock.now < deadline else { throw HistoryFailure("Timed out: " + label) }
-            try await Task.sleep(for: .milliseconds(25))
-        }
+        try await waitUntil(label, timeout: .seconds(30), condition)
     }
 
     private static func variant(_ image: CGImage, number: Int) throws -> Data {
