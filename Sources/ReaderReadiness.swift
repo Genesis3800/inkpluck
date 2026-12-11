@@ -187,7 +187,7 @@ final class ReaderReadiness {
     /// Whether images can be read with the document reader. Until then, Live Text stands in at once.
     private(set) var isReady: Bool
     /// Called when readiness changes or a preparation finishes, including a failed first preparation.
-    @ObservationIgnored var onChange: (() -> Void)?
+    var onChange: (() -> Void)?
 
     private let steps: Steps
     private let clock: any ReadingClock
@@ -449,8 +449,8 @@ enum DocumentReaderPreparation {
     /// macOS keeps the prepared models in the app's own caches folder as com.apple.e5rt.e5bundlecache. Deleting them makes it
     /// prepare the reader again, without restarting the app. Only a folder with exactly that name, in the app's own caches
     /// folder or one level down in a folder named after this app, is removed. Other apps' folders are never looked at.
-    static func discardPreparedModels(in caches: URL? = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first) throws {
-        guard let caches else { return }
+    static func discardPreparedModels() throws {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
         let name = "com.apple.e5rt.e5bundlecache"
         // Unsandboxed builds keep it in a folder named after the bundle or the program.
         let owners = [Bundle.main.bundleIdentifier, ProcessInfo.processInfo.processName]

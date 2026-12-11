@@ -290,56 +290,52 @@ private struct PanelContent: View {
 
     var body: some View {
         Group {
-            // The previous image stays until the new picture is decoded, and then everything switches at once. So what the
-            // panel shows is the same in both phases.
-            switch model.phase {
-            case .idle, .reading:
-                if let result = model.result {
-                    if model.showsTranscript {
-                        ReadableTranscript(text: result.analysis.transcript, restoredRanges: model.nativeRanges,
-                                           copySelection: { model.copy(all: false) }) { text, ranges in
-                            model.selectNative(text, ranges: ranges, image: result.image, mode: .transcript)
-                        }
-                        .id(ObjectIdentifier(result.image))
-                    } else {
-                        SelectionCanvas(image: result.image, fragmentMap: result.fragmentMap,
-                                        fragments: model.fragments,
-                                        beginTextInteraction: {
-                                            guard model.result?.image === result.image else { return }
-                                            model.beginTextInteraction()
-                                        },
-                                        commitFragment: { span, additive in
-                                            guard model.result?.image === result.image else { return }
-                                            model.commitFragment(span, additive: additive)
-                                        },
-                                        removeFragment: model.removeFragment,
-                                        copyFragments: { model.copy(all: false) },
-                                        unmappedAddition: model.reportUnmappedAddition,
-                                        unlocatedText: model.reportUnlocatedText,
-                                        cellSelection: model.isSelectingCells ? CanvasCellSelection(tables: model.tables,
-                                            tableID: model.tableSelection?.tableID, rows: model.tableSelection?.rows ?? [],
-                                            columns: model.selectedColumnRange,
-                                            commit: { table, rows, columns, additive in
-                                                guard model.result?.image === result.image else { return }
-                                                model.commitCells(tableID: table, rows: rows, columns: columns, additive: additive)
-                                            },
-                                            resize: { table, original, rows, columns in
-                                                guard model.result?.image === result.image else { return }
-                                                model.resizeCells(tableID: table, replacingRows: original, rows: rows, columns: columns)
-                                            }) : nil,
-                                        links: model.links,
-                                        copyLink: { model.result?.image === result.image && model.copyLink($0) },
-                                        openLink: { model.result?.image === result.image && model.openLink($0) },
-                                        pixelsPerPoint: result.pixelsPerPoint, zoom: zoom)
+            // The previous image stays until the new picture is decoded, and then everything switches at once.
+            if let result = model.result {
+                if model.showsTranscript {
+                    ReadableTranscript(text: result.analysis.transcript, restoredRanges: model.nativeRanges,
+                                       copySelection: { model.copy(all: false) }) { text, ranges in
+                        model.selectNative(text, ranges: ranges, image: result.image, mode: .transcript)
                     }
-                } else if model.loadProgress != nil {
-                    // The first image is still being decoded. Leave the area empty meanwhile.
-                    Color.clear
+                    .id(ObjectIdentifier(result.image))
                 } else {
-                    VStack(spacing: 7) {
-                        Image(systemName: "photo.on.rectangle").font(.title).foregroundStyle(PanelPalette.secondaryText)
-                        Text("No image selected").font(.headline)
-                    }
+                    SelectionCanvas(image: result.image, fragmentMap: result.fragmentMap,
+                                    fragments: model.fragments,
+                                    beginTextInteraction: {
+                                        guard model.result?.image === result.image else { return }
+                                        model.beginTextInteraction()
+                                    },
+                                    commitFragment: { span, additive in
+                                        guard model.result?.image === result.image else { return }
+                                        model.commitFragment(span, additive: additive)
+                                    },
+                                    removeFragment: model.removeFragment,
+                                    copyFragments: { model.copy(all: false) },
+                                    unmappedAddition: model.reportUnmappedAddition,
+                                    unlocatedText: model.reportUnlocatedText,
+                                    cellSelection: model.isSelectingCells ? CanvasCellSelection(tables: model.tables,
+                                        tableID: model.tableSelection?.tableID, rows: model.tableSelection?.rows ?? [],
+                                        columns: model.selectedColumnRange,
+                                        commit: { table, rows, columns, additive in
+                                            guard model.result?.image === result.image else { return }
+                                            model.commitCells(tableID: table, rows: rows, columns: columns, additive: additive)
+                                        },
+                                        resize: { table, original, rows, columns in
+                                            guard model.result?.image === result.image else { return }
+                                            model.resizeCells(tableID: table, replacingRows: original, rows: rows, columns: columns)
+                                        }) : nil,
+                                    links: model.links,
+                                    copyLink: { model.result?.image === result.image && model.copyLink($0) },
+                                    openLink: { model.result?.image === result.image && model.openLink($0) },
+                                    pixelsPerPoint: result.pixelsPerPoint, zoom: zoom)
+                }
+            } else if model.loadProgress != nil {
+                // The first image is still being decoded. Leave the area empty meanwhile.
+                Color.clear
+            } else {
+                VStack(spacing: 7) {
+                    Image(systemName: "photo.on.rectangle").font(.title).foregroundStyle(PanelPalette.secondaryText)
+                    Text("No image selected").font(.headline)
                 }
             }
         }

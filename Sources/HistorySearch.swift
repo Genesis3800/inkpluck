@@ -71,7 +71,6 @@ final class HistorySearch {
     }
     private(set) var storageBytes: Int64 = 0
 
-    private let store: HistoryStore
     private let database: SearchDatabase
     /// Text for an image's search row, or nil if the image has left history. It comes from the saved reading, the document
     /// reader, or Live Text when that stands in.
@@ -93,7 +92,6 @@ final class HistorySearch {
     @ObservationIgnored private var indexInode: UInt64?
 
     init(store: HistoryStore, readText: @escaping (UUID) async throws -> String?) {
-        self.store = store
         self.readText = readText
         database = SearchDatabase(store)
     }
