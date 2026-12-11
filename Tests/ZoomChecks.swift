@@ -25,7 +25,24 @@ enum ZoomChecks {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let store = HistoryStore(directory: directory)
-        let model = PanelModel(pasteboard: board, historyStore: store)
+        // Fit and 100% depend only on a picture's size and resolution, so a stand-in reader gives each picture one line at once.
+        // The default mode checks Fit after a real reading.
+        // The reader's preparation steps refer to this stand-in weakly, so it is kept until the end.
+        let preparation = PreparationStandIn(remembered: ReadingStage.build)
+        defer { preparation.releaseAll() }
+        let readers = TextReaders(document: { pixels in
+            let text = "Invoice 4821 for the March order"
+            let width = CGFloat(pixels.width) / 2 / CGFloat(text.count)
+            let boxes = text.enumerated().map { letter in
+                letter.element == " " ? CGRect.null : CGRect(x: 40 + CGFloat(letter.offset) * width, y: CGFloat(pixels.height) / 2 - 48,
+                                                             width: width, height: 48)
+            }
+            let line = TextReading.Line(text: text, boxes: boxes,
+                                        bounds: CGRect(x: 40, y: CGFloat(pixels.height) / 2 - 48, width: CGFloat(text.count) * width, height: 48),
+                                        direction: CGVector(dx: 1, dy: 0), wraps: false, paragraph: 0, selectable: true, start: 0)
+            return TextReading(size: CGSize(width: pixels.width, height: pixels.height), text: text, lines: [line], tables: [], links: [])
+        }, liveText: nil, clock: SystemReadingClock())
+        let model = PanelModel(pasteboard: board, historyStore: store, readers: readers, preparation: preparation.steps)
         let host = NSHostingView(rootView: PanelView(model: model).environment(\.accessibilityEnabled, true))
         let panel = NSPanel(contentRect: CGRect(x: -16000, y: -16000, width: 892, height: 582),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
