@@ -376,6 +376,8 @@ private struct HistoryCleanupView: View {
                 }
                 .id(proposal.id)
                 .interactiveDismissDisabled()
+                // Quitting, for example to install an update, doesn't wait for an answer. The change is then not made.
+                .presentationPreventsAppTermination(false)
             }
         }
     }

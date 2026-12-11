@@ -340,6 +340,22 @@ struct FragmentCopyChecks {
         model.undoClearFragments()
         try check(!model.canUndoClearFragments && model.selectionText == "KEYPAD",
                   "A new selection supersedes Undo for the previous Clear All")
+        guard let middle = map.span(in: (keypad.range.lowerBound + 3)..<(keypad.range.lowerBound + 5)) else {
+            throw CheckFailure("No PA inside KEYPAD.")
+        }
+        model.commitFragment(middle, additive: false)
+        model.commitFragment(spans[0], additive: true)
+        model.commitFragment(keypad, additive: true)
+        try check(model.fragments.map(\.text) == ["KEY", "PA", "D", "WAY"] && model.selectionText == "KEYPADWAY",
+                  "Command-dragging across a selected piece adds the letters before and after it in reading order")
+        host.layoutSubtreeIfNeeded()
+        guard let canvas: FragmentSelectionView = descendant(of: host, matching: { _ in true }) else {
+            throw CheckFailure("Missing selection canvas.")
+        }
+        let cancelRequests = panel.cancelRequests
+        canvas.cancelOperation(nil)
+        try check(panel.cancelRequests == cancelRequests + 1 && model.selectionText == "KEYPADWAY",
+                  "Cancelling on the image without a drag passes the request on to the panel")
         model.commitFragment(spans[0], additive: false)
         model.commitFragment(spans[1], additive: true)
         let repeatEditor = try await focusPreview(in: host, showing: "WAYKEY")

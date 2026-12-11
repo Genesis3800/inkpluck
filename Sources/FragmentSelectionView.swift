@@ -220,7 +220,9 @@ final class FragmentSelectionView: NSView {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if cellDrag != nil || drag != nil { cancelGesture() } else { super.cancelOperation(sender) }
+        // NSView doesn't implement cancelOperation(_:) itself, so pass it along the responder chain instead of to super.
+        if cellDrag != nil || drag != nil { cancelGesture() }
+        else { nextResponder?.tryToPerform(#selector(cancelOperation(_:)), with: sender) }
     }
 
     override func keyDown(with event: NSEvent) {

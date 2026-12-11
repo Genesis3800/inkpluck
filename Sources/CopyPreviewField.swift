@@ -65,6 +65,8 @@ private struct PreviewEditor: NSViewRepresentable {
         view.isAutomaticQuoteSubstitutionEnabled = false
         view.isAutomaticDashSubstitutionEnabled = false
         view.isAutomaticSpellingCorrectionEnabled = false
+        // Writing Tools can send text off the Mac. Everything here stays on it.
+        view.writingToolsBehavior = .none
         view.font = .preferredFont(forTextStyle: .body)
         view.textColor = .textColor
         view.textContainerInset = NSSize(width: 8, height: 6)
@@ -111,24 +113,33 @@ private final class PreviewTextView: NSTextView {
     private var editRange: NSRange?
     private var previousSelection = NSRange(location: 0, length: 0)
 
-    func synchronize(_ text: String, source: PreviewSource) {
+    /// Returns true if the editor kept its caret: nothing changed, or only the selection behind the same text did.
+    @discardableResult
+    func synchronize(_ text: String, source: PreviewSource) -> Bool {
         guard source != self.source || !synchronizedText.utf8.elementsEqual(text.utf8) ||
-                !string.utf8.elementsEqual(text.utf8) else { return }
-        textUndo.removeAllActions()
+                !string.utf8.elementsEqual(text.utf8) else { return true }
+        // Saved ranges or pieces can be restored behind the same text while someone types. On the same image and view the
+        // caret stays. Undo stays only if the pieces are the same, since each undo step restores their boundaries.
+        let keepsCaret = self.source.map { $0.image == source.image && $0.mode == source.mode } == true &&
+            string.utf8.elementsEqual(text.utf8)
+        if !keepsCaret || self.source?.fragmentIDs != source.fragmentIDs { textUndo.removeAllActions() }
         self.source = source
         synchronizedText = text
         editRange = nil
+        guard !keepsCaret else { return true }
         string = text
         setSelectedRange(NSRange(location: 0, length: 0))
         scrollRangeToVisible(selectedRange())
+        return false
     }
 
     // The current image or selection can change before SwiftUI refreshes this editor.
     private func hasCurrentSource() -> Bool {
         guard let model, model.canEditCopyPreview,
               source == PreviewSource(model), synchronizedText.utf8.elementsEqual(model.selectionText.utf8) else {
-            if let model { synchronize(model.selectionText, source: PreviewSource(model)) }
-            return false
+            guard let model else { return false }
+            // Typing carries on if only the selection behind the same text changed.
+            return synchronize(model.selectionText, source: PreviewSource(model)) && model.canEditCopyPreview
         }
         return true
     }

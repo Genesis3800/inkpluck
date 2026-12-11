@@ -33,6 +33,7 @@ struct TableCopyPreview: View {
                                     .accessibilityLabel("Row \(row + 1), column \(column + 1)")
                                     .accessibilityIdentifier("tableCell-\(row)-\(column)")
                                     .textFieldStyle(.plain)
+                                    .writingToolsBehavior(.disabled)
                                     .focused($cell, equals: position)
                                     .fontWeight(row == 0 && model.includesTableHeaders ? .semibold : .regular)
                                     .padding(.horizontal, 7)

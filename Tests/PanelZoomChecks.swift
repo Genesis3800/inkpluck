@@ -5,6 +5,9 @@ import VisionKit
 /// AppKit schedules trackpad scrolling against the window's screen, even in an off-screen test.
 final class GestureTestPanel: NSPanel {
     override var screen: NSScreen? { super.screen ?? NSScreen.main }
+    /// Counted instead of handled, since a borderless panel's own handling would sound the alert.
+    private(set) var cancelRequests = 0
+    override func cancelOperation(_ sender: Any?) { cancelRequests += 1 }
 }
 
 private final class PinchEvent: NSEvent {
@@ -256,6 +259,9 @@ enum PanelZoomChecks {
         guard let view = textView(), !view.string.isEmpty, view.string == model.result?.analysis.transcript else {
             throw CheckFailure("Show Transcript must retain the original Apple recognition.")
         }
+        let noWritingTools = NSWritingToolsBehavior.none
+        try check(view.writingToolsBehavior == noWritingTools && copyPreview(in: host)?.writingToolsBehavior == noWritingTools,
+                  "The transcript and the copy preview don't offer Writing Tools")
         let string = view.string as NSString
         view.selectedRanges = ["KEY", "WAY"].map { NSValue(range: string.range(of: $0)) }
         try await waitUntil("partial transcript selection") { model.selectionText == "KEYWAY" }

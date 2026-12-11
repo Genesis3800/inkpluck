@@ -110,6 +110,21 @@ enum TableChecks {
         model.copyTable()
         let escaped = "\"A\t\"\"quoted\"\"\nseat\"\t$9\n12\t$49"
         try check(board.string(forType: .tabularText) == escaped, "Tabs, quotes and newlines in edited cells keep their boundaries")
+        model.commitCells(tableID: table.id, rows: 3...3, columns: 1...1, additive: false)
+        model.editTableCell(row: 3, column: 1, text: "27\" Monitor")
+        model.copyTable()
+        try check(board.string(forType: .string) == "27\" Monitor" && board.string(forType: .tabularText) == "\"27\"\" Monitor\"",
+                  "One copied cell pastes its own text as plain text and stays quoted as tabular text")
+        model.editTableCell(row: 3, column: 1, text: "12")
+        model.commitCells(tableID: table.id, rows: 1...1, columns: 1...1, additive: false)
+        model.copyTable()
+        let quotedCell = "\"A\t\"\"quoted\"\"\nseat\""
+        try check(board.string(forType: .string) == quotedCell && board.string(forType: .tabularText) == quotedCell,
+                  "One copied cell with a tab or line break stays quoted as plain text too")
+        model.commitCells(tableID: table.id, rows: 1...1, columns: 1...2, additive: false)
+        model.commitCells(tableID: table.id, rows: 3...3, columns: 1...2, additive: true)
+        model.copyTable()
+        try check(board.string(forType: .tabularText) == escaped, "The earlier cells and their edits are selected again")
         model.toggleCellSelection()
         model.toggleCellSelection()
         try check(model.tableCellText(row: 3, column: 2) == "$49", "Leaving cell selection preserves its corrections")
