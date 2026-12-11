@@ -10,13 +10,8 @@ struct DocumentLine: Sendable {
 }
 
 struct DocumentLayout: Sendable {
-    var formatting = ParagraphFormatting(paragraphs: [])
-    var tables: [DocumentTable] = []
-
-    init(formatting: ParagraphFormatting = ParagraphFormatting(paragraphs: []), tables: [DocumentTable] = []) {
-        self.formatting = formatting
-        self.tables = tables
-    }
+    let formatting: ParagraphFormatting
+    let tables: [DocumentTable]
 
     init(_ reading: TextReading) {
         formatting = ParagraphFormatting(paragraphs: reading.paragraphs)

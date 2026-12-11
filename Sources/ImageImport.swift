@@ -108,7 +108,7 @@ enum ImageImport {
         let pixelsPerPoint: Double
     }
 
-    /// Normalize orientation once, sharing this same decoded image between display and recognition.
+    /// Decodes a picture and turns it upright.
     @concurrent
     static func decode(_ input: Input) async throws -> CGImage {
         try await decodeKeepingSize(input).image

@@ -1,6 +1,5 @@
 import AppKit
 import Observation
-import VisionKit
 
 enum ResultViewMode: String, Codable, Sendable {
     case verify, transcript
@@ -33,18 +32,13 @@ final class PanelModel {
     }
 
     struct Result {
-        enum Geometry {
-            case pending
-            case ready(FragmentMap?)
-        }
-
         let image: NSImage
         let pixels: CGImage
         /// Pixels per point at the size the picture had on screen, which the zoom calls 100%.
         var pixelsPerPoint: CGFloat = 1
         /// What Copy All copies: the document reader's text, or Live Text's while it stands in.
         var analysis: Recognition
-        var geometry: Geometry
+        var fragmentMap: FragmentMap?
         var links: [ImageLink] = []
         var document: DocumentLayout?
         /// Live Text's text stands in until the document reader's result arrives.
@@ -53,16 +47,6 @@ final class PanelModel {
         var awaitingText = false
         /// Both readers failed.
         var readFailed = false
-
-        var preparingFragments: Bool {
-            if case .pending = geometry { return true }
-            return false
-        }
-
-        var fragmentMap: FragmentMap? {
-            if case .ready(let map) = geometry { return map }
-            return nil
-        }
     }
 
     /// The text that Copy All copies and the transcript shows.
@@ -789,12 +773,11 @@ final class PanelModel {
         missingDraftID = nil
         history.activate(id)
         result = Result(image: image, pixels: pixels, pixelsPerPoint: CGFloat(pixelsPerPoint), analysis: Recognition(transcript: ""),
-                        geometry: .pending, awaitingText: true)
+                        awaitingText: true)
+        phase = .idle
         if let saved {
-            phase = .idle
             applyDocument(saved, for: id)
         } else {
-            phase = .idle
             watchedID = id
             history.readings.watch(id, pixels: pixels) { [weak self] update in self?.receive(update, for: id) }
         }
@@ -820,7 +803,6 @@ final class PanelModel {
             guard result?.awaitingText == true else { return }
             result?.awaitingText = false
             result?.readFailed = true
-            result?.geometry = .ready(nil)
             failedHistoryID = id
             notice = Self.unreadable
         }
@@ -833,7 +815,7 @@ final class PanelModel {
         // or close the panel.
         let keepsBackupText = panelVisible && current.usesBackup && (backupInUse || mode == .transcript)
         let map = FragmentMap(reading)
-        current.geometry = .ready(map.isEmpty ? nil : map)
+        current.fragmentMap = map.isEmpty ? nil : map
         current.links = reading.links
         current.document = DocumentLayout(reading)
         current.awaitingText = false

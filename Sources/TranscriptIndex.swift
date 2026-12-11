@@ -87,13 +87,7 @@ struct TranscriptIndex: Sendable {
     }
 
     private func withLock<T>(_ body: () throws -> T) throws -> T {
-        let lock = open(directory.appending(path: ".search-lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard lock >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { close(lock) }
-        while flock(lock, LOCK_EX) != 0 {
-            if errno != EINTR { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        }
-        return try body()
+        try withFileLock(directory.appending(path: ".search-lock")) { _ in try body() }
     }
 
     private final class Database {

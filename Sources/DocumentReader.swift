@@ -375,9 +375,7 @@ enum DocumentReader {
                 if let table = DocumentTable(table, imageSize: size) { piece.tables.append(table) }
             }
             for code in document.barcodes {
-                let bounds = code.boundingBox.toImageCoordinates(size, origin: .upperLeft).intersection(CGRect(origin: .zero, size: size))
-                if let payload = code.payloadString, let url = await ImageLinks.webAddress(inCode: payload),
-                   let link = ImageLink(url: url, letters: [bounds]) { piece.codes.append(link) }
+                if let link = await webLink(in: code, size: size) { piece.codes.append(link) }
             }
         }
         piece.transcript = transcripts.joined(separator: "\n")
@@ -473,11 +471,16 @@ enum DocumentReader {
         let size = CGSize(width: image.width, height: image.height)
         var links: [ImageLink] = []
         for code in try await request.perform(on: image, orientation: .up) {
-            let bounds = code.boundingBox.toImageCoordinates(size, origin: .upperLeft).intersection(CGRect(origin: .zero, size: size))
-            if let payload = code.payloadString, let url = await ImageLinks.webAddress(inCode: payload),
-               let link = ImageLink(url: url, letters: [bounds]) { links.append(link) }
+            if let link = await webLink(in: code, size: size) { links.append(link) }
         }
         return links
+    }
+
+    /// A link for a QR code that holds a web address and nothing else.
+    private static func webLink(in code: BarcodeObservation, size: CGSize) async -> ImageLink? {
+        let bounds = code.boundingBox.toImageCoordinates(size, origin: .upperLeft).intersection(CGRect(origin: .zero, size: size))
+        guard let payload = code.payloadString, let url = await ImageLinks.webAddress(inCode: payload) else { return nil }
+        return ImageLink(url: url, letters: [bounds])
     }
 }
 

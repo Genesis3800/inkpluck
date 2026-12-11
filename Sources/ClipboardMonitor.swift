@@ -17,7 +17,6 @@ final class ClipboardMonitor {
     private let onImage: (Int, ImageImport.Input) -> Void
     private let onCopy: (_ skipped: Int) -> Void
     private let onAccessChange: (NSPasteboard.AccessBehavior) -> Void
-    private let accessBehavior: (NSPasteboard) -> NSPasteboard.AccessBehavior
     private var polling: Task<Void, Never>?
     private var previousAccess: NSPasteboard.AccessBehavior?
     private var examinedVersion: Int?
@@ -32,14 +31,12 @@ final class ClipboardMonitor {
         pasteboard: NSPasteboard,
         onImage: @escaping (Int, ImageImport.Input) -> Void,
         onCopy: @escaping (_ skipped: Int) -> Void,
-        onAccessChange: @escaping (NSPasteboard.AccessBehavior) -> Void,
-        accessBehavior: @escaping (NSPasteboard) -> NSPasteboard.AccessBehavior = { $0.accessBehavior }
+        onAccessChange: @escaping (NSPasteboard.AccessBehavior) -> Void
     ) {
         self.pasteboard = pasteboard
         self.onImage = onImage
         self.onCopy = onCopy
         self.onAccessChange = onAccessChange
-        self.accessBehavior = accessBehavior
     }
 
     func start() {
@@ -63,7 +60,7 @@ final class ClipboardMonitor {
         guard !checking, !suspendedForUpdate else { return }
         checking = true
         defer { checking = false }
-        let access = accessBehavior(pasteboard)
+        let access = pasteboard.accessBehavior
         if access != previousAccess {
             previousAccess = access
             examinedVersion = nil
@@ -87,7 +84,7 @@ final class ClipboardMonitor {
     }
 
     func requestAccess() {
-        switch accessBehavior(pasteboard) {
+        switch pasteboard.accessBehavior {
         case .ask, .alwaysDeny:
             if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard") {
                 NSWorkspace.shared.open(url)

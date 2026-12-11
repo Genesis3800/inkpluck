@@ -35,9 +35,9 @@ final class ImageReadings {
 
     let readiness: ReaderReadiness
     /// The document reader's text arrived for an image, to replace its search text.
-    @ObservationIgnored var onDocumentText: ((UUID, DocumentText) -> Void)?
+    var onDocumentText: ((UUID, DocumentText) -> Void)?
     /// A saved reading changed an image's size in Storage.
-    @ObservationIgnored var onSaved: ((UUID, HistoryStore.DraftSize) -> Void)?
+    var onSaved: ((UUID, HistoryStore.DraftSize) -> Void)?
 
     private let store: HistoryStore
     private let readers: TextReaders
@@ -163,15 +163,14 @@ final class ImageReadings {
     // MARK: The editor
 
     /// Starts sending what is known about an image to `handler` until `stopWatching` is called. Reading carries on afterwards.
-    @discardableResult
-    func watch(_ id: UUID, pixels: CGImage, handler: @escaping (Update) -> Void) -> UUID {
+    func watch(_ id: UUID, pixels: CGImage, handler: @escaping (Update) -> Void) {
         stopWatching(id)
         let watch = Watch(id: id, pixels: pixels, opened: readers.clock.now, handler: handler)
         watches[id] = watch
         readiness.imageOpened()
         guard savedIDs.contains(id) else {
             startReading(for: watch)
-            return watch.token
+            return
         }
         // Its reading was saved, maybe just after the panel looked for the file. Load it rather than read the image again.
         watch.timers.append(Task { [weak self, weak watch] in
@@ -184,7 +183,6 @@ final class ImageReadings {
                 startReading(for: watch)
             }
         })
-        return watch.token
     }
 
     /// Follows the image's document reading, or lets Live Text stand in at once while the reader isn't ready.
@@ -214,12 +212,6 @@ final class ImageReadings {
     func stopWatching(_ id: UUID) {
         guard let watch = watches.removeValue(forKey: id) else { return }
         end(watch)
-    }
-
-    func stopWatching(token: UUID) {
-        guard let entry = watches.first(where: { $0.value.token == token }) else { return }
-        watches[entry.key] = nil
-        end(entry.value)
     }
 
     private func end(_ watch: Watch) {
