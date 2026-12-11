@@ -10,8 +10,7 @@ final class InkpluckUpdates: UpdateChecking {
     fileprivate(set) var availableUpdate: UpdateOffer?
     private(set) var didJustUpdate: Bool
 
-    @ObservationIgnored var prepareForRelaunch: (() throws -> Void)?
-    @ObservationIgnored var finishEditingForRelaunch: (() async throws -> Void)?
+    @ObservationIgnored var finishEditingForRelaunch: ((@escaping @MainActor (Result<Void, any Error>) -> Void) -> Void)?
     @ObservationIgnored var resumeAfterFailedRelaunch: (() -> Void)?
     @ObservationIgnored private let updater: SPUUpdater
     @ObservationIgnored private let driver: InkpluckUpdateDriver
@@ -42,6 +41,8 @@ final class InkpluckUpdates: UpdateChecking {
         reminders = UpdateReminders()
         driver = InkpluckUpdateDriver(hostBundle: bundle, delegate: reminders)
         updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: driver, delegate: driver)
+        // Ask shared caches to revalidate the /latest/ redirect and feed as well as bypassing Sparkle's local cache.
+        updater.httpHeaders = ["Cache-Control": "no-cache"]
         driver.owner = self
         reminders.owner = self
     }
@@ -103,6 +104,11 @@ final class InkpluckUpdates: UpdateChecking {
         refresh()
     }
 
+    /// Sparkle can install a prepared update when the app exits without asking it to relaunch.
+    func checkpointForQuit(_ completion: @escaping @MainActor (Bool) -> Void) -> Bool {
+        driver.checkpointForQuit(completion)
+    }
+
     func acknowledgeUpdate() {
         didJustUpdate = false
     }
@@ -142,25 +148,57 @@ private final class UpdateReminders: NSObject, @MainActor SPUStandardUserDriverD
 private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUUpdaterDelegate {
     weak var owner: InkpluckUpdates?
     private var retryAfterError = false
+    private var recheck = UpdateOfferRecheck()
+    private var loadedSignedFeed = false
     private var authorizedBuild: String?
-    private var finishingEditor = false
+    private var installationStage = UpdateInstallationStage.idle
+    private let editorCheckpoint = UpdateEditorCheckpoint()
 
     override func showUpdateFound(with item: SUAppcastItem, state: SPUUserUpdateState,
                                   reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        if state.stage == .installing {
+            installationStage = .ready(item.versionString)
+            authorizedBuild = item.versionString
+        }
+        let respond: (SPUUserUpdateChoice) -> Void = { [weak self] choice in
+            if choice == .skip, state.stage == .installing { self?.beginCancellingPreparedBuild() }
+            reply(choice)
+        }
+        let offer = UpdateArtifact(fileURL: item.fileURL, properties: item.propertiesDictionary as NSDictionary)
+        let freshOffer = loadedSignedFeed && state.stage == .notDownloaded
+        // Dismissing a resumed offer can leave an installer armed or a downloaded archive queued.
+        // Skip discards both. The subsequent manual check clears Sparkle's skipped-version preference.
+        let discard: SPUUserUpdateChoice = freshOffer ? .dismiss : .skip
+        switch recheck.evaluate(offer, freshSignedCheck: freshOffer && state.userInitiated) {
+        case .install where !item.isInformationOnlyUpdate:
+            authorizedBuild = item.versionString
+            super.dismissUpdateInstallation()
+            respond(.install)
+            return
+        case .reject:
+            if state.stage == .installing { beginCancellingPreparedBuild() }
+            let error = NSError(domain: SUSparkleErrorDomain, code: Int(SUError.appcastParseError.rawValue),
+                                userInfo: [NSLocalizedDescriptionKey: "The current signed update offer could not be confirmed."])
+            showUpdaterError(error) { respond(discard) }
+            return
+        default:
+            break
+        }
         super.showUpdateFound(with: item, state: state) { [weak self] choice in
             guard let self, choice == .install, !item.isInformationOnlyUpdate else {
-                reply(choice)
+                respond(choice)
                 return
             }
-            authorizedBuild = item.versionString
-            if state.stage == .installing {
-                // Resuming a prepared installation relaunches without showReady(toInstallAndRelaunch:). If saving fails,
-                // the update stays ready to install on quit; skipping here would skip the version.
-                finishEditorAndInstall(reply, otherwise: .dismiss)
-            } else {
-                reply(.install)
-            }
+            recheck.request(offer)
+            respond(discard)
         }
+    }
+
+    // Sparkle calls this for a newly fetched appcast, never for a resumed download or installation.
+    func updater(_ updater: SPUUpdater, didFinishLoading appcast: SUAppcast) {
+        // A fresh appcast also means Sparkle found no prepared installer to resume.
+        installationStage = .idle
+        loadedSignedFeed = appcast.signingValidationStatus == .succeeded
     }
 
     func updaterDidNotFindUpdate(_ updater: SPUUpdater) { owner?.availableUpdate = nil }
@@ -172,39 +210,61 @@ private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUU
         }
     }
 
+    func updater(_ updater: SPUUpdater, willExtractUpdate item: SUAppcastItem) {
+        if authorizedBuild == item.versionString { installationStage = .extracting(item.versionString) }
+    }
+
     override func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        if let authorizedBuild { installationStage = .ready(authorizedBuild) }
         super.showReady { [weak self] choice in
             if choice == .install, let self {
                 // At this stage, skipping cancels the prepared installation, including install on quit.
-                self.finishEditorAndInstall(reply, otherwise: .skip)
+                self.editorCheckpoint.save(start: self.saveEditor) { saved in
+                    if !saved { self.beginCancellingPreparedBuild() }
+                    reply(saved ? .install : .skip)
+                }
             } else {
+                if choice == .skip { self?.beginCancellingPreparedBuild() }
                 reply(choice)
             }
         }
     }
 
-    private func finishEditorAndInstall(_ reply: @escaping (SPUUserUpdateChoice) -> Void, otherwise: SPUUserUpdateChoice) {
-        Task { @MainActor in
-            finishingEditor = true
-            do {
-                if let finish = owner?.finishEditingForRelaunch {
-                    try await finish()
-                } else {
-                    try owner?.prepareForRelaunch?()
-                }
-                reply(.install)
-            } catch {
-                resumeEditor()
-                showSaveError(error)
-                reply(otherwise)
+    func checkpointForQuit(_ completion: @escaping @MainActor (Bool) -> Void) -> Bool {
+        if installationStage == .cancelling {
+            completion(false)
+            return true
+        }
+        guard let owner else { return false }
+        return editorCheckpoint.checkpointForQuit(preparedBuild: installationStage.buildOnQuit, start: saveEditor,
+                                                  recordBuild: owner.willInstall, reply: completion)
+    }
+
+    private func saveEditor(_ reply: @escaping UpdateEditorCheckpoint.Reply) {
+        guard let finish = owner?.finishEditingForRelaunch else {
+            reply(false)
+            return
+        }
+        finish { [self] result in
+            switch result {
+            case .success:
+                reply(true)
+            case .failure(let error):
+                reply(false)
+                // Let AppKit leave its termination modal loop before opening the error alert.
+                DispatchQueue.main.async { self.showSaveError(error) }
             }
         }
     }
 
     private func resumeEditor() {
-        guard finishingEditor else { return }
-        finishingEditor = false
-        owner?.resumeAfterFailedRelaunch?()
+        if editorCheckpoint.reset() { owner?.resumeAfterFailedRelaunch?() }
+    }
+
+    private func beginCancellingPreparedBuild() {
+        guard installationStage != .cancelling else { return }
+        installationStage = .cancelling
+        resumeEditor()
     }
 
     func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
@@ -244,10 +304,21 @@ private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUU
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        // Dismissing Ready keeps the installer armed across cycles. A failed or
+        // skipped installation retires it. An unrelated check can end separately.
+        switch installationStage {
+        case .cancelling, .extracting:
+            installationStage = .idle
+        case .ready(let build) where error != nil && authorizedBuild == build:
+            installationStage = .idle
+        default:
+            break
+        }
         authorizedBuild = nil
         // A successful relaunch terminates this process. A completed cycle here can resume capture.
         resumeEditor()
-        let retry = retryAfterError
+        loadedSignedFeed = false
+        let retry = recheck.finishCycle() || retryAfterError
         retryAfterError = false
         owner?.finishCycle(retry: retry)
     }

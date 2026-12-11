@@ -4,6 +4,7 @@ from importlib.util import module_from_spec, spec_from_loader
 import json
 from pathlib import Path
 import plistlib
+import runpy
 from subprocess import CompletedProcess
 import tempfile
 import unittest
@@ -402,6 +403,18 @@ class ReleaseChecks(unittest.TestCase):
             self.assertTrue((root / "notary-log.json").is_file())
 
 
+class CompatibilityChecks(unittest.TestCase):
+    def test_finder_and_executable_require_macos_26(self):
+        check = runpy.run_path(str(release.ROOT / "Scripts/check-release"))["check_minimum_macos"]
+        for plist, binary in [("26.0", "26.0"), ("26.0.0", "26.0")]:
+            check({"LSMinimumSystemVersion": plist}, f" platform MACOS\n    minos {binary}\n")
+        with self.assertRaises(SystemExit):
+            check({"LSMinimumSystemVersion": "26.0"}, " platform IOS\n    minos 26.0\n")
+        for plist, binary in [(None, "26.0"), ("15.0", "26.0"), ("26.0", "15.0"), ("26.0", "27.0")]:
+            with self.subTest(plist=plist, binary=binary), self.assertRaises(SystemExit):
+                check({"LSMinimumSystemVersion": plist}, f" platform MACOS\n    minos {binary}\n")
+
+
 class ReleaseNotesChecks(unittest.TestCase):
     def test_release_notes_come_from_the_version_entry(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -433,6 +446,9 @@ class ReleaseNotesChecks(unittest.TestCase):
             release.verify_channel(channel, "1.0.0", 19, Path("tools"), [], False, notes="- First release.")
             with self.assertRaisesRegex(release.ReleaseError, "differ from CHANGELOG"):
                 release.verify_channel(channel, "1.0.0", 19, Path("tools"), [], False, notes="- Something else.")
+            (channel / "appcast.xml").write_text(feed("").replace(">26.0<", ">15.0<"))
+            with self.assertRaisesRegex(release.ReleaseError, "minimum macOS version"):
+                release.verify_channel(channel, "1.0.0", 19, Path("tools"), [], False, notes="- First release.")
             (channel / "appcast.xml").write_text(feed("<sparkle:releaseNotesLink>https://example.com</sparkle:releaseNotesLink>"))
             with self.assertRaisesRegex(release.ReleaseError, "instead of embedding"):
                 release.verify_channel(channel, "1.0.0", 19, Path("tools"), [], False, notes="- First release.")
