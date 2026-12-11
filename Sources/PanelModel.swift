@@ -80,6 +80,7 @@ final class PanelModel {
     @ObservationIgnored private var followsCopiesUntil: Date?
     @ObservationIgnored private var keepsEditorOnOpen = false
     @ObservationIgnored private var finishingUpdate = false
+    @ObservationIgnored private var draftNeedsCheckpoint = false
     @ObservationIgnored private var clearingHistory = false
     @ObservationIgnored private var settingsSession = UUID()
     @ObservationIgnored private var work: Task<Void, Never>?
@@ -163,20 +164,30 @@ final class PanelModel {
     func finishHistory() async { await history?.finish() }
     func prepareForUpdateRelaunch() throws {
         guard !isChangingHistory, work == nil else { throw UpdateCheckpointError.changingHistory }
-        guard !fragments.isEmpty || !selection.isEmpty || tableSelection?.rows.isEmpty == false else { return }
+        guard draftNeedsCheckpoint || !fragments.isEmpty || !selection.isEmpty || tableSelection?.rows.isEmpty == false else { return }
         guard let history, let id = activeHistoryID else { throw UpdateCheckpointError.missingImage }
         try history.checkpointForUpdate(currentDraft, for: id)
+        draftNeedsCheckpoint = false
+    }
+
+    func finishEditingForUpdate(_ completion: @escaping @MainActor (Swift.Result<Void, any Error>) -> Void) {
+        if storageConfirmation != nil { cancelStorageChange() }
+        finishingUpdate = true
+        let checkpoint: @MainActor () -> Void = {
+            do {
+                try self.prepareForUpdateRelaunch()
+                completion(.success(()))
+            } catch {
+                self.resumeAfterFailedUpdate()
+                completion(.failure(error))
+            }
+        }
+        if let history { history.pauseCaptureForUpdate(checkpoint) } else { checkpoint() }
     }
 
     func finishEditingForUpdate() async throws {
-        // A storage confirmation can't be confirmed any more, so it must not stay open and hold up the relaunch.
-        if storageConfirmation != nil { cancelStorageChange() }
-        finishingUpdate = true
-        await history?.pauseCaptureForUpdate()
-        do { try prepareForUpdateRelaunch() }
-        catch {
-            resumeAfterFailedUpdate()
-            throw error
+        try await withCheckedThrowingContinuation { continuation in
+            finishEditingForUpdate { continuation.resume(with: $0) }
         }
     }
 
@@ -360,6 +371,7 @@ final class PanelModel {
         documentTextAfterLeaving = nil
         tableSelection = nil
         activeHistoryID = nil
+        draftNeedsCheckpoint = false
         result = nil
         mode = .verify
         clearedSelection = nil
@@ -514,7 +526,8 @@ final class PanelModel {
         followsCopiesUntil = nil // The user is working on this image.
         previewBeforeJoining = nil
         guard let history, let id = activeHistoryID else { return }
-        history.save(currentDraft, for: id)
+        // An empty draft can be the user's latest edit, for example after Clear All.
+        draftNeedsCheckpoint = !history.save(currentDraft, for: id)
     }
 
     func beginTextInteraction() {
@@ -791,6 +804,7 @@ final class PanelModel {
         restoreNativeText(draft, transcript: "")
         savedDraft = draft
         activeHistoryID = id
+        draftNeedsCheckpoint = false
         missingDraftID = nil
         history.activate(id)
         result = Result(image: image, pixels: pixels, pixelsPerPoint: CGFloat(pixelsPerPoint), analysis: Recognition(transcript: ""),

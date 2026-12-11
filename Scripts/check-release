@@ -31,6 +31,16 @@ def check_executable(path, requirement, require_timestamp):
         sys.exit(f"Missing secure timestamp: {path}")
 
 
+def check_minimum_macos(info, build_commands):
+    # Finder/Launch Services reads the plist before starting the executable.
+    versions = ("26", "26.0", "26.0.0")
+    if info.get("LSMinimumSystemVersion") not in versions:
+        sys.exit("The app must declare macOS 26.0 as its minimum for Finder.")
+    minimum = re.search(r"^\s*platform\s+MACOS\s*\n\s*minos\s+(\S+)\s*$", build_commands, re.MULTILINE)
+    if not minimum or minimum.group(1) not in versions:
+        sys.exit("The executable must target macOS 26.0.")
+
+
 def check_update_channel(info, official):
     feed = info.get("SUFeedURL", "")
     key = info.get("SUPublicEDKey", "")
@@ -87,6 +97,7 @@ def main():
     check_update_channel(info, bool(team_requirement) or args.non_notarized)
 
     binary = contents / "MacOS" / info["CFBundleExecutable"]
+    check_minimum_macos(info, subprocess.check_output(["xcrun", "vtool", "-arch", "arm64", "-show-build", binary], text=True))
     linked = subprocess.check_output(["xcrun", "otool", "-L", binary], text=True)
     has_updater = "@rpath/Sparkle.framework/" in linked
     if (team_requirement or info.get("SUFeedURL")) and not has_updater:

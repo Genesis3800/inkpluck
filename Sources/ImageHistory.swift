@@ -80,7 +80,7 @@ final class ImageHistory {
         case capture(Capture)
         case copyImage(UUID, allowingSourceRemoval: Bool, entries: [HistoryEntry], limit: Int, isPaused: Bool, clipboardVersion: Int,
                        CheckedContinuation<CopyImageResult, any Error>)
-        case drain(CheckedContinuation<Void, Never>)
+        case drain(@Sendable () -> Void)
         case change(HistoryChangePlan, HistoryClipboardVersion, clipboardWasDelivered: Bool, HistoryMoment, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case pause(Bool, HistoryClipboardVersion, UUID, CheckedContinuation<Void, any Error>)
         case repair(CheckedContinuation<Void, any Error>)
@@ -123,7 +123,7 @@ final class ImageHistory {
             for await command in stream {
                 switch command {
                 case .drain(let completion):
-                    completion.resume()
+                    completion()
                 case .capture(let capture):
                     if case .file = capture.input, quitting.isRequested { continue }
                     do {
@@ -399,15 +399,20 @@ final class ImageHistory {
     }
 
     func checkClipboard() { monitor?.checkNow() }
-    func pauseCaptureForUpdate() async {
-        // Leave unread clipboard images for the relaunched app. Drain captures already queued
-        // before checkpointing the edited row.
+    func pauseCaptureForUpdate(_ drained: @escaping @MainActor () -> Void) {
+        // Leave unread clipboard images for next launch. Drain already accepted captures before checking the edited row.
         monitor?.suspendedForUpdate = true
-        await withCheckedContinuation { completion in
-            guard let commands, case .enqueued = commands.yield(.drain(completion)) else {
-                completion.resume()
-                return
-            }
+        let notify: @Sendable () -> Void = {
+            // Quit can start inside a main-queue action. AppKit runs a nested modal loop
+            // there, so a main-queue task cannot deliver the checkpoint.
+            let loop = CFRunLoopGetMain()
+            let modes = [RunLoop.Mode.common.rawValue, RunLoop.Mode.modalPanel.rawValue] as CFArray
+            CFRunLoopPerformBlock(loop, modes) { MainActor.assumeIsolated { drained() } }
+            CFRunLoopWakeUp(loop)
+        }
+        guard let commands, case .enqueued = commands.yield(.drain(notify)) else {
+            notify()
+            return
         }
     }
 
@@ -499,16 +504,25 @@ final class ImageHistory {
         }
     }
 
-    func save(_ draft: SavedSelection, for id: UUID) {
-        if storageChangesInFlight > 0 { deferredDrafts[id] = draft }
-        else { persist(draft, for: id) }
+    /// Returns true when this draft has reached disk.
+    @discardableResult
+    func save(_ draft: SavedSelection, for id: UUID) -> Bool {
+        if storageChangesInFlight > 0 {
+            deferredDrafts[id] = draft
+            return false
+        }
+        return persist(draft, for: id)
     }
 
-    private func persist(_ draft: SavedSelection, for id: UUID) {
+    @discardableResult
+    private func persist(_ draft: SavedSelection, for id: UUID) -> Bool {
         do {
-            if try !writeDraft(draft, for: id) { onMissingDraft?(id) }
+            if try writeDraft(draft, for: id) { return true }
+            onMissingDraft?(id)
+        } catch {
+            show("Couldn’t save the selection. \(error.localizedDescription)", from: .draftSave)
         }
-        catch { show("Couldn’t save the selection. \(error.localizedDescription)", from: .draftSave) }
+        return false
     }
 
     /// A saved reading changed an image's size. Writes made off the main thread can arrive out of order.

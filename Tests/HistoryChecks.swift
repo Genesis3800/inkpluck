@@ -224,6 +224,9 @@ extension HistoryChecks {
         try await checkMissingIndex(pixels, directory: directory.appending(path: "missing-index"))
         try await checkLegacySelections(pixels, directory: directory.appending(path: "legacy-selections"))
         try await checkClearCustom(pixels, directory: directory.appending(path: "clear-custom"))
+        try checkUpdateOffers()
+        try checkQuitCheckpoint()
+        try await checkFailedClearAtQuit(pixels, directory: directory.appending(path: "clear-at-quit"))
         try await checkUpdateRelaunch(pixels, directory: directory.appending(path: "update-relaunch"))
         try await checkClearDuringUpdateRestoration(pixels, directory: directory.appending(path: "clear-during-update"))
         try await checkEditsDuringCleanup(pixels, directory: directory.appending(path: "edit-during-cleanup"))
@@ -344,6 +347,120 @@ extension HistoryChecks {
         let enlarged = try await store.snapshot()
         try expect(cleared.historyEntries.count == 22 && enlarged.entries.count == 22 && enlarged.settings.limit == 27,
                    "A custom limit above 20 is honored by both the sidebar and the persisted archive")
+    }
+
+    private static func checkUpdateOffers() throws {
+        func artifact(_ file: String, signature: String) -> UpdateArtifact {
+            let properties: NSDictionary = [
+                "sparkle:version": "18",
+                "enclosure": ["sparkle:edSignature": signature]
+            ]
+            return UpdateArtifact(fileURL: URL(string: "https://example.com/" + file), properties: properties)
+        }
+        let original = artifact("18.dmg", signature: "original")
+        var guardState = UpdateOfferRecheck()
+        func startRecheck() throws {
+            guardState.request(original)
+            guard guardState.finishCycle() else { throw HistoryFailure("Install did not request a fresh check") }
+        }
+
+        try startRecheck()
+        // A withdrawn or unavailable feed ends the check without delivering a replacement item.
+        try expect(!guardState.finishCycle() && guardState.evaluate(original, freshSignedCheck: true) == .present,
+                   "An ended recheck discards prior approval even if the original release reappears")
+        try startRecheck()
+        try expect(guardState.evaluate(original, freshSignedCheck: false) == .reject,
+                   "A cached or unverified offer cannot authorize the download")
+        for changed in [artifact("other.dmg", signature: "original"), artifact("18.dmg", signature: "replaced")] {
+            try startRecheck()
+            try expect(guardState.evaluate(changed, freshSignedCheck: true) == .present,
+                       "A changed URL or signature at the same build requires new user approval")
+        }
+        try startRecheck()
+        let same = artifact("18.dmg", signature: "original")
+        try expect(guardState.evaluate(same, freshSignedCheck: true) == .install &&
+                   guardState.evaluate(same, freshSignedCheck: true) == .present,
+                   "An identical, freshly verified release uses the install approval exactly once")
+    }
+
+    private static func checkQuitCheckpoint() throws {
+        let checkpoint = UpdateEditorCheckpoint()
+        var complete: (@MainActor (Bool) -> Void)?
+        var attempts = 0
+        var replies: [Bool] = []
+        var recorded: String?
+        func requestQuit(build: String?) -> Bool {
+            checkpoint.checkpointForQuit(preparedBuild: build, start: { done in
+                attempts += 1
+                complete = done
+            }, recordBuild: { recorded = $0 }, reply: { replies.append($0) })
+        }
+        try expect(!requestQuit(build: nil) && attempts == 0 && recorded == nil && replies.isEmpty,
+                   "Ordinary Quit without a prepared update takes the normal termination path")
+        try expect(requestQuit(build: "18") && requestQuit(build: "18") && attempts == 1 &&
+                   recorded == nil && replies.isEmpty, "Quit at Ready waits for one editor checkpoint")
+        complete?(false)
+        try expect(replies == [false, false] && recorded == nil, "A failed save vetoes Quit and records no install")
+        try expect(requestQuit(build: "18") && attempts == 2, "Quit retries the save after the failure")
+        complete?(true)
+        try expect(replies == [false, false, true] && recorded == "18",
+                   "Quit records the prepared build only after the editor checkpoint succeeds")
+        recorded = nil
+        replies = []
+        try expect(requestQuit(build: "18") && attempts == 3 && replies.isEmpty,
+                   "A later Quit checkpoints new edits even after an earlier successful save")
+        complete?(false)
+        try expect(replies == [false] && recorded == nil,
+                   "A save failure after earlier success still vetoes the current Quit")
+        _ = requestQuit(build: "18")
+        complete?(true)
+        try expect(attempts == 4 && replies == [false, true] && recorded == "18",
+                   "Retry after the later veto checkpoints and records the update")
+        _ = checkpoint.reset()
+        recorded = nil
+        replies = []
+        _ = requestQuit(build: "19")
+        let cancelled = complete
+        try expect(checkpoint.reset() && replies == [false],
+                   "Cancelling the update while its save is pending releases a waiting Quit")
+        _ = requestQuit(build: "20")
+        cancelled?(true)
+        try expect(replies == [false] && recorded == nil,
+                   "A late result from the cancelled save cannot authorize another update")
+        complete?(true)
+        try expect(replies == [false, true] && recorded == "20",
+                   "Only the new attempt can allow Quit after cancellation")
+    }
+
+    private static func checkFailedClearAtQuit(_ pixels: CGImage, directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let store = HistoryStore(directory: directory)
+        guard let id = try await store.insert(pixels)?.id else { throw HistoryFailure("Missing quit fixture") }
+        let model = PanelModel(pasteboard: board, historyStore: store)
+        model.opened()
+        try await wait("image for Clear All at Quit") { model.canCopyAll && model.result?.fragmentMap != nil }
+        guard let word = model.result?.fragmentMap?.word(at: CGPoint(x: 230, y: 269)) else {
+            throw HistoryFailure("Missing quit selection")
+        }
+        model.commitFragment(word, additive: false)
+        model.editCopyPreview("older text on disk")
+        let file = directory.appending(path: "entry-\(id)/selection.json")
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: file.path)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file.path) }
+        model.clearAllFragments()
+        try expect(model.selectionText.isEmpty && model.historyNotice != nil &&
+                   (try store.selection(for: id)).fragments.map(\.text).joined() == "older text on disk",
+                   "A failed Clear All save leaves the editor empty and the older draft on disk")
+        var blocked = false
+        do { try await model.finishEditingForUpdate() } catch { blocked = true }
+        try expect(blocked, "Quit at Ready vetoes an unsaved clear even with no visible selection")
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: file.path)
+        try await model.finishEditingForUpdate()
+        let restored = try HistoryStore(directory: directory).selection(for: id)
+        try expect(restored.fragments.isEmpty && restored.nativeText.isEmpty,
+                   "Retrying Quit saves the cleared draft so the old text cannot return on reopen")
+        await model.finishHistory()
     }
 
     private static func checkUpdateRelaunch(_ pixels: CGImage, directory: URL) async throws {

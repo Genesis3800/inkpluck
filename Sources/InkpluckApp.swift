@@ -39,7 +39,6 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.startHistory(restoringAfterUpdate: updates?.didJustUpdate == true)
         #if DEBUG || INKPLUCK_DIRECT_DOWNLOAD
-        updates?.prepareForRelaunch = model.prepareForUpdateRelaunch
         updates?.finishEditingForRelaunch = model.finishEditingForUpdate
         updates?.resumeAfterFailedRelaunch = model.resumeAfterFailedUpdate
         updates?.start()
@@ -48,18 +47,38 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !finishingHistory else { return .terminateLater }
+        #if DEBUG || INKPLUCK_DIRECT_DOWNLOAD
+        finishingHistory = true
+        if updates?.checkpointForQuit({ [self] saved in
+            if saved {
+                finishQuit(after: model.stopHistoryCapture())
+            } else {
+                finishingHistory = false
+                Self.replyToQuit(false)
+            }
+        }) == true {
+            return .terminateLater
+        }
+        #endif
         guard let writes = model.stopHistoryCapture() else { return .terminateNow }
         finishingHistory = true
-        Task(name: "Finish image history before quitting") { @concurrent in
-            await writes.value
-            // AppKit waits in a nested modal run loop. A main-queue task may be the
-            // caller of terminate(), so deliver the reply directly in that run loop.
-            let loop = CFRunLoopGetMain()
-            CFRunLoopPerformBlock(loop, RunLoop.Mode.modalPanel.rawValue as CFString) {
-                MainActor.assumeIsolated { NSApp.reply(toApplicationShouldTerminate: true) }
-            }
-            CFRunLoopWakeUp(loop)
-        }
+        finishQuit(after: writes)
         return .terminateLater
+    }
+
+    private func finishQuit(after writes: Task<Void, Never>?) {
+        Task(name: "Finish image history before quitting") { @concurrent in
+            await writes?.value
+            Self.replyToQuit(true)
+        }
+    }
+
+    // AppKit may be waiting inside the main-queue action that called terminate().
+    private nonisolated static func replyToQuit(_ allow: Bool) {
+        let loop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(loop, RunLoop.Mode.modalPanel.rawValue as CFString) {
+            MainActor.assumeIsolated { NSApp.reply(toApplicationShouldTerminate: allow) }
+        }
+        CFRunLoopWakeUp(loop)
     }
 }

@@ -10,6 +10,7 @@ enum UpdateTrial {
     private static var schedulingProbe: NSKeyValueObservation?
     private static var skippedFromManualCheck = false
     private static var checkedAgainAfterSkip = false
+    private static var beforeReady: (() throws -> Void)?
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
     static var edited: String { trial.hasPrefix("automatic-") ? "" : "WAY · Key" }
 
@@ -29,6 +30,7 @@ enum UpdateTrial {
     static var trial: String { defaults.string(forKey: "InkpluckTrial") ?? "missing" }
     /// The scenario, without the trial's unique suffix.
     static var mode: String { String(trial[..<(trial.lastIndex(of: "-") ?? trial.endIndex)]) }
+    static var testsOrdinaryQuit: Bool { mode.hasPrefix("quit-") }
     static var historyFolder: URL { directory.appending(path: trial, directoryHint: .isDirectory) }
     static func log(_ text: String) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -63,6 +65,12 @@ enum UpdateTrial {
             } else if version == "18" {
                 guard updates.didJustUpdate else { throw Failure("Missing successful update confirmation") }
                 try await verifyHistory(model)
+                if testsOrdinaryQuit {
+                    try log("An ordinary open after Quit restored the prepared update and the last edit")
+                    try log("PASS")
+                    NSApp.terminate(nil)
+                    return
+                }
                 defaults.set(false, forKey: "SUEnableAutomaticChecks")
                 updates.start()
                 try await wait("manual menu enabled after relaunch") { updates.canCheck }
@@ -82,15 +90,18 @@ enum UpdateTrial {
             try await permission(updates)
             return
         }
-        let scheduled = ["automatic", "withdrawn", "tampered", "skip", "checks-off"].contains(mode)
-        if ["manual", "automatic", "withdrawn", "tampered", "skip"].contains(mode) { try await prepareHistory(model) }
+        let scheduled = ["automatic", "withdrawn", "remind-later", "offer-outage", "offer-invalid", "offer-changed",
+                         "tampered", "skip", "checks-off"].contains(mode) || testsOrdinaryQuit
+        if mode == "manual" || (scheduled && mode != "checks-off") { try await prepareHistory(model) }
         defaults.set(scheduled, forKey: "SUEnableAutomaticChecks")
         defaults.set(true, forKey: "SUHasLaunchedBefore")
         defaults.set(Date.distantPast, forKey: "SULastCheckTime")
         defaults.set("http://127.0.0.1:1/obsolete.xml", forKey: "SUFeedURL")
         switch mode {
         case "manual": try await manual(model, updates)
-        case "automatic", "withdrawn", "tampered", "skip": try await scheduledFind(model, updates)
+        case "automatic", "withdrawn", "remind-later", "offer-outage", "offer-invalid", "offer-changed",
+             "tampered", "skip", "quit-ready", "quit-ready-save-failure", "quit-before-ready":
+            try await scheduledFind(model, updates)
         case "failure", "invalid-feed": try await failure(updates)
         case "disk-image": try await diskImage(updates)
         case "checks-off": try await checksOff(updates)
@@ -147,17 +158,29 @@ enum UpdateTrial {
         try log("Scheduled check showed only the arrow for 0.8.18")
         observeWindows(until: "the found update's window") {
             guard let install = findButton("Install Update"), let skip = findButton("Skip This Version"),
-                  let later = findButton("Remind Me Later"), try offerShown(version: "0.8.18") else { return false }
+                  findButton("Remind Me Later") != nil, try offerShown(version: "0.8.18") else { return false }
             try log("check() brought up Sparkle's window for 0.8.18 with its Markdown notes")
             switch mode {
-            case "withdrawn":
-                later.performClick(nil)
+            case "withdrawn", "offer-outage", "offer-invalid", "offer-changed":
+                try finalizeEdit(model)
+                try log("Clicking Install on the original offer with its original DMG still hosted")
+                expectRefusedOffer(model, updates)
+                install.performClick(nil)
+            case "remind-later":
+                findButton("Remind Me Later")?.performClick(nil)
                 try log("Remind Me Later")
                 perform { try await checkAfterWithdrawal(updates) }
             case "skip":
                 skip.performClick(nil)
                 try log("Skip This Version")
                 perform { try await findNewerAfterSkip(updates, started: started) }
+            case "quit-before-ready":
+                beforeReady = {
+                    guard findButton("Install and Relaunch") == nil else { throw Failure("Ready appeared too early") }
+                    try log("Withheld Ready after Sparkle prepared its helper")
+                    try quitWhileReady(model)
+                }
+                install.performClick(nil)
             case "tampered":
                 try finalizeEdit(model)
                 install.performClick(nil)
@@ -172,6 +195,47 @@ enum UpdateTrial {
         }
         try log("Opening the found update from the arrow")
         updates.check()
+    }
+
+    private static func expectRefusedOffer(_ model: PanelModel, _ updates: InkpluckUpdates) {
+        var receivedFeedback = false
+        observeWindows(until: "the fresh check to reject the original offer") {
+            if findButton("Install and Relaunch") != nil {
+                throw Failure("The obsolete or unverified offer reached Ready to Install")
+            }
+            if mode == "offer-changed", try offerShown(version: "0.8.19"),
+               let skip = findButton("Skip This Version") {
+                receivedFeedback = true
+                try log("A newer offer requires its own approval")
+                skip.performClick(nil)
+                return false
+            }
+            if (mode == "offer-outage" || mode == "offer-invalid"), findButton("Try Again") != nil,
+               let cancel = findButton("Cancel"), windowDescriptions().localizedCaseInsensitiveContains("check for updates") {
+                if mode == "offer-invalid", !windowDescriptions().localizedCaseInsensitiveContains("signed") {
+                    throw Failure("Expected a signed-feed verification error: " + windowDescriptions())
+                }
+                receivedFeedback = true
+                try log("Fresh feed error: " + windowDescriptions())
+                cancel.performClick(nil)
+                return false
+            }
+            if mode == "withdrawn", let close = findButton("OK"), windowDescriptions().localizedCaseInsensitiveContains("up to date") {
+                receivedFeedback = true
+                try log("Offer feedback: " + windowDescriptions())
+                close.performClick(nil)
+                return false
+            }
+            guard receivedFeedback, sessionEnded(updates), updates.availableUpdate == nil else { return false }
+            model.copy(all: false)
+            guard version == "17", model.selectionText == edited, board.string(forType: .string) == edited else {
+                throw Failure("The rejected install lost the open edit")
+            }
+            // The server also verifies the fresh feed request and zero DMG requests.
+            try log("PASS")
+            NSApp.terminate(nil)
+            return true
+        }
     }
 
     private static func checkAfterWithdrawal(_ updates: InkpluckUpdates) async throws {
@@ -351,12 +415,73 @@ enum UpdateTrial {
             guard windowDescriptions().contains("Ready to Install") else {
                 throw Failure("Install and Relaunch outside Ready to Install: " + windowDescriptions())
             }
+            if testsOrdinaryQuit {
+                try quitWhileReady(model)
+                return true
+            }
             try finalizeEdit(model)
             // The app can quit inside the click.
             try log("Install and Relaunch")
             relaunch.performClick(nil)
             return true
         }
+    }
+
+    /// Called only by the trial hook at the entrance to Sparkle's genuine Ready callback.
+    static func deferReadyForQuit() -> Bool {
+        guard let action = beforeReady else { return false }
+        beforeReady = nil
+        do { try action() } catch { fail(error) }
+        return true
+    }
+
+    /// Give Quit a real edit to checkpoint. An older value on disk means that a test cannot pass
+    /// just because normal editor autosave happened before the user requested Quit.
+    private static func quitWhileReady(_ model: PanelModel) throws {
+        guard let id = model.activeHistoryID else { throw Failure("Missing the open history image") }
+        try finalizeEdit(model)
+        let store = HistoryStore(directory: historyFolder)
+        guard try store.saveSelection(SavedSelection(nativeText: "Older saved draft"), for: id) != nil else {
+            throw Failure("Could not stage an older draft in the trial history")
+        }
+        if mode == "quit-ready-save-failure" {
+            let draft = historyFolder.appending(path: "entry-\(id.uuidString)/selection.json")
+            let previous = draft.deletingLastPathComponent().appending(path: "saved-trial-draft")
+            try FileManager.default.moveItem(at: draft, to: previous)
+            try FileManager.default.createDirectory(at: draft, withIntermediateDirectories: false)
+            observeWindows(until: "the save failure to veto Quit") {
+                guard let ok = findButton("OK"), windowDescriptions().contains("Couldn’t save your edit") else { return false }
+                ok.performClick(nil)
+                perform {
+                    let info = Bundle.main.bundleURL.appending(path: "Contents/Info.plist")
+                    let disk = try PropertyListSerialization.propertyList(from: Data(contentsOf: info), format: nil) as? [String: Any]
+                    guard disk?["CFBundleVersion"] as? String == "17", model.selectionText == edited else {
+                        throw Failure("A failed checkpoint installed the update or discarded the edit")
+                    }
+                    model.editCopyPreview("Still editable after Quit")
+                    model.copy(all: false)
+                    guard board.string(forType: .string) == "Still editable after Quit" else {
+                        throw Failure("Could not edit and copy after the quit veto")
+                    }
+                    try log("The save failure kept build 17 running, with its edit still copyable")
+                    try FileManager.default.removeItem(at: draft)
+                    try FileManager.default.moveItem(at: previous, to: draft)
+                    try finalizeEdit(model)
+                    _ = try store.saveSelection(SavedSelection(nativeText: "Older saved draft"), for: id)
+                    try requestOrdinaryQuit(final: true)
+                }
+                return true
+            }
+            try requestOrdinaryQuit(final: false)
+        } else {
+            try requestOrdinaryQuit(final: true)
+        }
+    }
+
+    private static func requestOrdinaryQuit(final: Bool) throws {
+        try log(final ? "Ordinary Quit with prepared installer" : "Attempting Quit with an unsavable edit")
+        // Let the Ready window observer return, then quit from the main queue like the menu action.
+        DispatchQueue.main.async { NSApp.terminate(nil) }
     }
 
     private static func finalizeEdit(_ model: PanelModel) throws {
@@ -366,11 +491,12 @@ enum UpdateTrial {
         try log("Edited the preview to " + String(reflecting: edited))
     }
 
+    private static func descendants(_ view: NSView) -> [NSView] {
+        view.isHidden ? [] : [view] + view.subviews.flatMap(descendants)
+    }
+
     private static var visibleViews: [NSView] {
-        func descendants(_ view: NSView) -> [NSView] {
-            view.isHidden ? [] : [view] + view.subviews.flatMap(descendants)
-        }
-        return NSApp.windows.filter(\.isVisible).compactMap(\.contentView).flatMap(descendants)
+        NSApp.windows.filter(\.isVisible).compactMap(\.contentView).flatMap(descendants)
     }
 
     private static func findButton(_ title: String) -> NSButton? {
@@ -389,15 +515,32 @@ enum UpdateTrial {
     }
 
     private static func expectCurrentVersion(_ updates: InkpluckUpdates) {
+        var confirmation: (message: String, close: NSButton)?
+        let inspect: @MainActor (NSWindow) -> Void = { window in
+            guard confirmation == nil, let content = window.contentView else { return }
+            let views = descendants(content)
+            let texts = views.compactMap { ($0 as? NSTextField)?.stringValue }.filter { !$0.isEmpty }
+            let buttons = views.compactMap { $0 as? NSButton }
+            guard texts.contains(where: { $0.localizedCaseInsensitiveContains("up to date") }),
+                  let close = buttons.first(where: { $0.title == "OK" && $0.isEnabled }),
+                  buttons.contains(where: { $0.title == "Version History" && $0.isEnabled }) else { return }
+            confirmation = (texts.joined(separator: " | "), close)
+        }
+        // A keyboard equivalent can close a real modal between two timer ticks on a live Mac.
+        // Capture the alert's own text and buttons as soon as AppKit presents or draws it.
+        let observers = [NSWindow.didBecomeKeyNotification, NSWindow.didUpdateNotification].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { notification in
+                guard let window = notification.object as? NSWindow else { return }
+                MainActor.assumeIsolated { inspect(window) }
+            }
+        }
         observeWindows(until: "current-version feedback") {
-            guard let close = findButton("OK") else { return false }
-            let labels = visibleViews.compactMap { ($0 as? NSTextField)?.stringValue }
-            guard labels.contains(where: { $0.localizedCaseInsensitiveContains("up to date") }) else { return false }
+            NSApp.windows.filter(\.isVisible).forEach(inspect)
+            guard let confirmation else { return false }
+            observers.forEach(NotificationCenter.default.removeObserver)
             guard updates.availableUpdate == nil else { throw Failure("A stale update is still offered") }
-            // The feed's full release notes link adds this button. The trial never opens it.
-            guard findButton("Version History") != nil else { throw Failure("Missing Version History: " + windowDescriptions()) }
-            try log("Manual feedback: " + labels.filter { !$0.isEmpty }.joined(separator: " | "))
-            close.performClick(nil)
+            try log("Manual feedback: " + confirmation.message)
+            if confirmation.close.window?.isVisible == true { confirmation.close.performClick(nil) }
             try log("PASS")
             // Sparkle may be returning from an AppKit modal loop.
             DispatchQueue.main.async { NSApp.terminate(nil) }
