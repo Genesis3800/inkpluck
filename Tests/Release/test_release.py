@@ -73,8 +73,11 @@ class ReleaseChecks(unittest.TestCase):
             def simulate(*command, **kwargs):
                 if command[:2] == ("hdiutil", "create"):
                     self.assertEqual(command[command.index("-volname") + 1], "Inkpluck")
-                    self.assertEqual(command[command.index("-format") + 1], "ULMO")
+                    self.assertEqual(command[command.index("-format") + 1], "UDRO")
                     command[-1].write_bytes(b"disk image")
+                if command[:2] == ("hdiutil", "convert"):
+                    self.assertEqual(command[command.index("-format") + 1], "ULMO")
+                    command[command.index("-o") + 1].write_bytes(command[3].read_bytes())
 
             with patch.object(release, "run", side_effect=simulate) as run:
                 release.archive_and_package(source, work, dmg, "1.0.0", 19, work / "packages", "test-key", None, True)

@@ -129,8 +129,11 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
             image_root.mkdir()
             run("ditto", app, image_root / APP)
             (image_root / "Applications").symlink_to("/Applications")
-            run("hdiutil", "create", "-quiet", "-volname", "Inkpluck Trial", "-fs", "APFS", "-format", "ULMO",
-                "-srcfolder", image_root, feed / f"Inkpluck-{build}.dmg")
+            # The same two passes as the release, so the trial installs the shipped form of disk image.
+            run("hdiutil", "create", "-quiet", "-volname", "Inkpluck Trial", "-fs", "APFS", "-format", "UDRO",
+                "-srcfolder", image_root, scratch / f"uncompressed-{build}.dmg")
+            run("hdiutil", "convert", "-quiet", scratch / f"uncompressed-{build}.dmg", "-format", "ULMO",
+                "-o", feed / f"Inkpluck-{build}.dmg")
         signer = tools_at(packages)
         # The replacement changes only the advertised version. The trial declines it before downloading.
         for version, name, archive_build in [(18, "appcast.xml", 18), (17, "withdrawn.xml", 17), (19, "replacement.xml", 18)]:
