@@ -26,6 +26,7 @@ enum ReaderPipelineChecks {
         try await checking(checkSavedReading)
         try await checking(checkRowOnCut)
         try await checking(checkWarmUpPage)
+        try await checking(checkWarmUpTurns)
         try await checking(checkCancelledTableRecovery)
         guard failures.isEmpty else { throw CheckFailure("\(failures.count) reader checks failed: " + failures.joined(separator: " | ")) }
     }
@@ -607,9 +608,6 @@ enum ReaderPipelineChecks {
                   (wrong.isEmpty ? "" : ", but " + wrong.joined(separator: "; ")))
     }
 
-    // MARK: Helpers
-
-    /// Lowercased words and numbers, without punctuation.
     // MARK: Preparation
 
     /// The warm-up pages hold what makes macOS compile the reader's other models: text in two sizes that wraps, a table, a QR
@@ -648,6 +646,38 @@ enum ReaderPipelineChecks {
         try check(cancelled && took < .milliseconds(30), "A table recovery cancelled while it waits for its turn doesn't read the image")
     }
 
+    /// The warm-up takes a reading turn for each page. An image opened while it reads its first page is read after that page,
+    /// not after the whole warm-up.
+    private static func checkWarmUpTurns() async throws {
+        let turns = ReadingTurns()
+        let release = AsyncStream<Void>.makeStream()
+        let holder = Task(priority: .utility) { try await turns.run { for await _ in release.stream {} } }
+        try await Task.sleep(for: .milliseconds(50))
+        let events = EventList()
+        let warmUp = Task(priority: .utility) {
+            try await DocumentReaderPreparation.warmUp(turns: turns)
+            events.add("warm-up")
+        }
+        // The warm-up draws its pages, then waits for its first turn.
+        try await Task.sleep(for: .milliseconds(300))
+        release.continuation.finish()
+        try await holder.value
+        // The warm-up can't finish while the opened image holds the turn, unless it needs no turn after its first page.
+        let opened = Task(priority: .userInitiated) {
+            try await turns.run {
+                try await Task.sleep(for: .milliseconds(200))
+                events.add("opened image")
+            }
+        }
+        try await opened.value
+        try await warmUp.value
+        try check(events.all == ["opened image", "warm-up"],
+                  "An image opened during the warm-up is read after the page in progress, not after the whole warm-up")
+    }
+
+    // MARK: Helpers
+
+    /// Lowercased words and numbers, without punctuation.
     private static func words(_ text: String) -> [String] {
         text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     }

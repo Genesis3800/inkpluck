@@ -305,7 +305,7 @@ extension ReaderReadiness.Steps {
     @MainActor static var system: Self {
         let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appending(path: preparedBuildFile)
         return Self(losesText: { try await ReadingTurns.shared.run { try await DocumentReaderPreparation.losesText() } },
-                    warmUp: { try await ReadingTurns.shared.run { try await DocumentReaderPreparation.warmUp() } },
+                    warmUp: { try await DocumentReaderPreparation.warmUp() },
                     discardPreparation: { try DocumentReaderPreparation.discardPreparedModels() },
                     currentBuild: { DocumentReaderPreparation.macOSBuild },
                     rememberedBuild: {
@@ -359,15 +359,16 @@ enum DocumentReaderPreparation {
     /// Reads small pages as the app reads images: two paragraphs that wrap, in two text sizes, a table and a QR code, then a
     /// line in Arabic and one in Devanagari script, and looks for codes in the first page as large images do. The reader picks
     /// a model for each line by the look of its script, and sometimes sends lines of an English screenshot to the Arabic or
-    /// Devanagari one. Each of those took 16 to 20 s to compile inside the first reading that needed it.
+    /// Devanagari one. Each of those took 16 to 20 s to compile inside the first reading that needed it. Each page takes a
+    /// reading turn of its own, so an image opened during a warm-up is read after the page in progress.
     @concurrent
-    static func warmUp() async throws {
+    static func warmUp(turns: ReadingTurns = .shared) async throws {
         let pages = warmUpPages()
         for page in pages {
             try Task.checkCancellation()
-            _ = try await DocumentReader.read(page)
+            _ = try await turns.run { try await DocumentReader.read(page) }
         }
-        if let first = pages.first { _ = try await DocumentReader.codes(in: first) }
+        if let first = pages.first { _ = try await turns.run { try await DocumentReader.codes(in: first) } }
     }
 
     static func warmUpPages() -> [CGImage] {
