@@ -45,6 +45,9 @@ final class ImageHistory {
     @ObservationIgnored private var pauseRequest: UUID?
     // Defer draft saves while a storage change holds the archive lock.
     @ObservationIgnored private var storageChangesInFlight = 0
+    /// What kind of operation showed the notice. The next success of the same kind takes it away.
+    private enum NoticeSource { case capture, draftRestore, draftSave, activate }
+    @ObservationIgnored private var noticeSource: NoticeSource?
     @ObservationIgnored private var deferredDrafts: [UUID: SavedSelection] = [:]
 
     private struct Capture: Sendable {
@@ -182,12 +185,13 @@ final class ImageHistory {
                     if needsRepair {
                         // Another running copy repaired the index while this one was starting.
                         needsRepair = false
-                        notice = nil
+                        show(nil)
                     }
                     publish(index)
                     entriesChanged()
                     await search.refreshStorageUsage()
                 case .inserted(let insertion):
+                    clearNotice(from: .capture)
                     merge(insertion)
                     updateReaderAndSearchEntries()
                     entriesChanged()
@@ -216,7 +220,7 @@ final class ImageHistory {
                     completion.resume()
                 case .repaired(let index, let completion):
                     needsRepair = false
-                    notice = nil
+                    show(nil)
                     publish(index)
                     entriesChanged()
                     monitor?.checkNow()
@@ -226,7 +230,7 @@ final class ImageHistory {
                     reportUnavailable(error, doing: "load image history")
                     entriesChanged()
                 case .failure(let message):
-                    if !needsRepair { notice = message }
+                    if !needsRepair { show(message, from: .capture) }
                     if !isReady { entriesChanged() }
                 }
             }
@@ -269,8 +273,18 @@ final class ImageHistory {
 
     private func reportUnavailable(_ error: any Error, doing task: String) {
         needsRepair = HistoryStore.needsRepair(error)
-        notice = needsRepair ? error.localizedDescription + " New copies aren’t saved. Open Manage History to repair it."
-            : "Couldn’t \(task). \(error.localizedDescription)"
+        show(needsRepair ? error.localizedDescription + " New copies aren’t saved. Open Manage History to repair it."
+            : "Couldn’t \(task). \(error.localizedDescription)")
+    }
+
+    /// A notice without a source stays until a repair or a restart.
+    private func show(_ message: String?, from source: NoticeSource? = nil) {
+        notice = message
+        noticeSource = message == nil ? nil : source
+    }
+
+    private func clearNotice(from source: NoticeSource) {
+        if noticeSource == source { show(nil) }
     }
 
     private func publish(_ snapshot: HistoryStore.Snapshot, after plan: HistoryChangePlan, outcome: HistoryChangeOutcome? = nil) {
@@ -484,9 +498,12 @@ final class ImageHistory {
 
     func draft(for id: UUID) -> SavedSelection {
         if let draft = deferredDrafts[id] { return draft }
-        do { return try store.selection(for: id) }
-        catch {
-            notice = "Couldn’t restore the saved selection. \(error.localizedDescription)"
+        do {
+            let draft = try store.selection(for: id)
+            clearNotice(from: .draftRestore)
+            return draft
+        } catch {
+            show("Couldn’t restore the saved selection. \(error.localizedDescription)", from: .draftRestore)
             return SavedSelection()
         }
     }
@@ -500,7 +517,7 @@ final class ImageHistory {
         do {
             if try !writeDraft(draft, for: id) { onMissingDraft?(id) }
         }
-        catch { notice = "Couldn’t save the selection. \(error.localizedDescription)" }
+        catch { show("Couldn’t save the selection. \(error.localizedDescription)", from: .draftSave) }
     }
 
     /// A saved reading changed an image's size. Writes made off the main thread can arrive out of order.
@@ -512,6 +529,7 @@ final class ImageHistory {
 
     private func writeDraft(_ draft: SavedSelection, for id: UUID, makeActive: Bool = false) throws -> Bool {
         guard let size = try store.saveSelection(draft, for: id, makeActive: makeActive) else { return false }
+        clearNotice(from: .draftSave)
         editedSizes[id] = size
         if sizes[id] != nil { updateSize(size.bytes, for: id) }
         return true
@@ -529,7 +547,9 @@ final class ImageHistory {
 
     func activate(_ id: UUID?) {
         preferredID = id
-        do { try store.setActive(id) }
-        catch { notice = "Couldn’t save the current image. \(error.localizedDescription)" }
+        do {
+            try store.setActive(id)
+            clearNotice(from: .activate)
+        } catch { show("Couldn’t save the current image. \(error.localizedDescription)", from: .activate) }
     }
 }

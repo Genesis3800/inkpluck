@@ -1,3 +1,4 @@
+import Compression
 import CoreGraphics
 import Foundation
 
@@ -7,6 +8,10 @@ struct SavedReading: Codable {
     static let fileName = "reading.lzfse"
     /// Raise this when the format changes. A file from an unknown version is ignored and the image is read again.
     static let currentVersion = 1
+    /// Far above the reading of any 16 MP image. A bigger file is damaged, so it is never read.
+    static let fileSizeLimit: Int64 = 8 * 1024 * 1024
+    /// LZFSE can expand over a thousandfold, so a small damaged file must not fill memory.
+    private static let decompressedLimit = 64 * 1024 * 1024
 
     struct Line: Codable {
         var text: String
@@ -78,12 +83,28 @@ struct SavedReading: Codable {
     }
 
     static func decode(_ data: Data) -> Contents {
-        guard let plain = try? (data as NSData).decompressed(using: .lzfse) as Data,
-              let header = try? PropertyListDecoder().decode(Header.self, from: plain) else { return .unusable }
+        guard let plain = decompress(data), let header = try? PropertyListDecoder().decode(Header.self, from: plain) else {
+            return .unusable
+        }
         if header.version > currentVersion { return .newer }
         guard header.version == currentVersion, let saved = try? PropertyListDecoder().decode(SavedReading.self, from: plain),
               let reading = saved.reading else { return .unusable }
         return .reading(reading)
+    }
+
+    /// The decompressed bytes, or nil if they are damaged or would pass the limit. Pages of the buffer that aren't written are
+    /// never touched, so it costs only what the file really holds.
+    private static func decompress(_ data: Data) -> Data? {
+        guard !data.isEmpty else { return nil }
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: decompressedLimit)
+        defer { buffer.deallocate() }
+        let count = data.withUnsafeBytes { source -> Int in
+            guard let start = source.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return compression_decode_buffer(buffer, decompressedLimit, start, source.count, nil, COMPRESSION_LZFSE)
+        }
+        // A full buffer means the output didn't fit.
+        guard count > 0, count < decompressedLimit else { return nil }
+        return Data(bytes: buffer, count: count)
     }
 
     /// The reading, or nil if any part is inconsistent.

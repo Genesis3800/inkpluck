@@ -37,6 +37,24 @@ enum LinkChecks {
         for payload in ["WIFI:S:Cafe;T:WPA;P:secret;;", "Visit https://example.com", "https://user:secret@example.com", "tel:+15550100", ""] {
             try check(await code(payload) == nil, "A QR code with \(payload.debugDescription) gets no button")
         }
+
+        // Every reading makes its links as ImageLinks, so a damaged saved reading can't bring back another kind of address.
+        let letters = [CGRect(x: 0, y: 0, width: 10, height: 20)]
+        func link(_ address: String) -> ImageLink? { URL(string: address).flatMap { ImageLink(url: $0, letters: letters) } }
+        let others = ["file:///Applications", "smb://host/share", "x-apple.systempreferences:com.apple.Settings", "myapp://open",
+                      "https://user:secret@example.com", "https://user@example.com", "https:///no-host"]
+        try check(others.allSatisfy { link($0) == nil } && link("https://example.com") != nil && link("HTTP://EXAMPLE.COM/A") != nil,
+                  "Only a web address without a name or password can become a link button")
+        var saved = SavedReading(TextReading(size: CGSize(width: 100, height: 40), text: "", lines: [], tables: [],
+                                             links: [try unwrap(link("https://example.com/a"))]))
+        for address in ["smb://host/share", "file:///Applications", "https://user:secret@example.com"] {
+            saved.links.append(SavedReading.Link(url: address, letters: saved.links[0].letters))
+        }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let file = try (encoder.encode(saved) as NSData).compressed(using: .lzfse) as Data
+        guard case .reading(let restored) = SavedReading.decode(file) else { throw CheckFailure("A saved reading with other addresses was unusable.") }
+        try check(restored.links.map(\.url.absoluteString) == ["https://example.com/a"], "A saved reading brings back only its web address links")
     }
 
     // MARK: Links read from the picture

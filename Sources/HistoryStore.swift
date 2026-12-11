@@ -217,11 +217,15 @@ final class HistoryStore: Sendable {
         // removing anything: a capture in another process may have just committed it.
         let known = Set(index.entries.map(\.id))
         cachedThumbnails.withLock { $0 = $0.filter { known.contains($0.key) } }
-        let orphans = try FileManager.default.contentsOfDirectory(atPath: directory.path).compactMap { name -> String? in
-            guard let id = entryID(named: name), !known.contains(id) else { return nil }
-            return name
+        var orphans: [String] = [], leftovers: [String] = []
+        for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) {
+            if let id = entryID(named: name) {
+                if !known.contains(id) { orphans.append(name) }
+            } else if Self.isLeftover(name) {
+                leftovers.append(name)
+            }
         }
-        if !orphans.isEmpty {
+        if !orphans.isEmpty || !leftovers.isEmpty {
             try withIndexLock {
                 let indexed = Set(try readIndex().entries.map { entryDirectory($0.id).lastPathComponent })
                 for name in orphans where !indexed.contains(name) {
@@ -230,6 +234,7 @@ final class HistoryStore: Sendable {
                     try ensureRemovable(orphan)
                     try FileManager.default.removeItem(at: orphan)
                 }
+                removeLeftovers(leftovers)
             }
         }
 
@@ -317,10 +322,10 @@ final class HistoryStore: Sendable {
         guard duplicate.0 else { return nil }
         if let existing = duplicate.1 { return Insertion(entry: existing) }
 
-        let files = FileManager.default
         // Prepare outside the index lock so a quick edit or quit never waits for PNG compression.
-        let staged = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: directory, create: true)
-        defer { try? files.removeItem(at: staged) }
+        let staging = try makeStaging()
+        defer { discard(staging) }
+        let staged = staging.folder
         let stagedImage = staged.appending(path: "image.png")
         try Self.writePNG(pixels, to: stagedImage, pixelsPerPoint: pixelsPerPoint)
         try Task.checkCancellation()
@@ -367,8 +372,9 @@ final class HistoryStore: Sendable {
         }
         if case .blocked(let outcome) = try withIndexLock({ try plan(in: readIndex()) }) { return outcome }
         let files = FileManager.default
-        let staged = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: directory, create: true)
-        defer { try? files.removeItem(at: staged) }
+        let staging = try makeStaging()
+        defer { discard(staging) }
+        let staged = staging.folder
         let stagedImage = staged.appending(path: "image.png")
         let png: Data
         let thumbnail: CGImage
@@ -417,17 +423,26 @@ final class HistoryStore: Sendable {
         let bytes = try fileSize(staged.appending(path: "image.png")) + fileSize(staged.appending(path: "thumbnail.png")) +
             fileSize(staged.appending(path: SavedReading.fileName))
         let destination = entryDirectory(record.id)
+        // The index lock is held, so no sweep can mistake the unlocked folder for a leftover before it is renamed.
+        try? FileManager.default.removeItem(at: staged.appending(path: Self.stagingLock))
         try FileManager.default.moveItem(at: staged, to: destination)
         do {
             let settings = index.settings
             try commit(&index, removing: evicted, settings: settings, clearing: false, addedID: record.id)
         } catch {
-            // The durable intent may already own the new image after an interrupted final
-            // index write. Only discard it when recovery confirms that it was not committed.
-            if let existing = try? readIndex(), !existing.entries.contains(where: { $0.id == record.id }) {
+            // The durable intent may already own the new image after an interrupted final index write, or after
+            // every evicted folder was renamed but one couldn't be emptied. Only report a failure when recovery
+            // confirms that the new image was not committed.
+            guard let existing = try? readIndex() else { throw error }
+            guard existing.entries.contains(where: { $0.id == record.id }) else {
                 try? FileManager.default.removeItem(at: destination)
+                throw error
             }
-            throw error
+            // Recovery kept it only once every evicted image was removed. A later sweep removes the removing- leftover.
+            index = existing
+            cachedThumbnails.withLock { cache in
+                for id in evicted { cache.removeValue(forKey: id) }
+            }
         }
         if let version = try? fileVersion(of: thumbnailURL(record.id)) {
             cachedThumbnails.withLock { $0[record.id] = CachedThumbnail(version: version, image: thumbnail) }
@@ -481,9 +496,13 @@ final class HistoryStore: Sendable {
     func selection(for id: UUID) throws -> SavedSelection {
         try withIndexLock {
             let file = draftURL(id)
-            guard try readIndex().entries.contains(where: { $0.id == id }),
-                  FileManager.default.fileExists(atPath: file.path) else { return SavedSelection() }
-            return try JSONDecoder().decode(SavedSelection.self, from: Data(contentsOf: file))
+            guard try contains(id), FileManager.default.fileExists(atPath: file.path) else { return SavedSelection() }
+            do { return try JSONDecoder().decode(SavedSelection.self, from: Data(contentsOf: file)) }
+            catch let error as DecodingError {
+                // The next edit would replace it. Keep the unreadable original beside it, replacing an earlier one.
+                _ = rename(file.path, entryDirectory(id).appending(path: "selection-damaged.json").path)
+                throw error
+            }
         }
     }
 
@@ -526,7 +545,8 @@ final class HistoryStore: Sendable {
     /// The document reader's saved result for an image, or nil if it has none.
     func savedReading(for id: UUID) throws -> SavedReading.Contents? {
         let file = readingURL(id)
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        guard let info = try fileInfo(atPath: file.path) else { return nil }
+        guard info.st_size <= SavedReading.fileSizeLimit else { return .unusable }
         return SavedReading.decode(try Data(contentsOf: file))
     }
 
@@ -539,7 +559,8 @@ final class HistoryStore: Sendable {
                 return nil
             }
             let file = readingURL(id)
-            if let existing = try? Data(contentsOf: file), case .newer = SavedReading.decode(existing) { return nil }
+            if let size = try? fileSize(file), size <= SavedReading.fileSizeLimit, let existing = try? Data(contentsOf: file),
+               case .newer = SavedReading.decode(existing) { return nil }
             // Like a draft, a new reading changes the entry's size, so invalidate overlapping size reads first.
             var token = UUID().uuid
             let written = withUnsafeBytes(of: &token) { pwrite(fd, $0.baseAddress, $0.count, 0) }
@@ -676,14 +697,24 @@ final class HistoryStore: Sendable {
                                                  clearing: clearing, addedID: addedID)
             try writeIndex(index)
             try transcripts.removing(ids, clear: clearing) {
+                // Once renamed, an image counts as removed, so an interrupted deletion can't keep a half-deleted folder.
+                var renamed: [URL] = []
                 for id in ids {
                     let folder = entryDirectory(id)
-                    if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
+                    guard FileManager.default.fileExists(atPath: folder.path) else { continue }
+                    let removing = directory.appending(path: "removing-\(id.uuidString)", directoryHint: .isDirectory)
+                    if FileManager.default.fileExists(atPath: removing.path) { try FileManager.default.removeItem(at: removing) }
+                    try FileManager.default.moveItem(at: folder, to: removing)
+                    renamed.append(removing)
                 }
+                for folder in renamed { try FileManager.default.removeItem(at: folder) }
             }
             index.pendingRemoval = nil
         } else if clearing {
             try transcripts.removing([], clear: true) {}
+        }
+        if clearing, let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) {
+            removeLeftovers(names.filter(Self.isLeftover))
         }
         index.preferences = settings
         index.entries.removeAll { ids.contains($0.id) }
@@ -703,6 +734,60 @@ final class HistoryStore: Sendable {
             if values.isUserImmutable == true || values.isSystemImmutable == true {
                 throw CocoaError(.fileWriteNoPermission)
             }
+        }
+    }
+
+    /// A folder a new image's files are prepared in, with the lock that marks it as in use.
+    private struct Staging {
+        let folder: URL
+        let lock: Int32
+    }
+
+    private static let stagingLock = ".lock"
+
+    /// Staging and removal folders hold a full-size image. A crash or a kill can leave one behind.
+    private static func isLeftover(_ name: String) -> Bool { name.hasPrefix("staging-") || name.hasPrefix("removing-") }
+
+    /// Prepares new files inside the history folder, on the same volume, so installing them stays a rename and Clear History
+    /// reaches a leftover. It is created and locked under the index lock, so a sweep never sees it unlocked.
+    private func makeStaging() throws -> Staging {
+        try withIndexLock {
+            let folder = directory.appending(path: "staging-\(UUID().uuidString)", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            let lock = open(folder.appending(path: Self.stagingLock).path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+                let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                if lock >= 0 { close(lock) }
+                try? FileManager.default.removeItem(at: folder)
+                throw error
+            }
+            return Staging(folder: folder, lock: lock)
+        }
+    }
+
+    private func discard(_ staging: Staging) {
+        try? FileManager.default.removeItem(at: staging.folder)
+        close(staging.lock)
+    }
+
+    /// Call with the index lock held. A staging folder whose lock another running copy holds is still being prepared.
+    /// Removal is best effort: a leftover that can't be removed now is tried again later.
+    private func removeLeftovers(_ names: [String]) {
+        for name in names {
+            let folder = directory.appending(path: name, directoryHint: .isDirectory)
+            var lock: Int32 = -1
+            if name.hasPrefix("staging-") {
+                lock = open(folder.appending(path: Self.stagingLock).path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+                // Without its lock file, the copy that made it stopped while creating or installing it, under the index lock.
+                guard lock >= 0 || errno == ENOENT else { continue }
+                if lock >= 0, flock(lock, LOCK_EX | LOCK_NB) != 0 {
+                    close(lock)
+                    continue
+                }
+            }
+            try? FileManager.default.removeItem(at: folder)
+            if lock >= 0 { close(lock) }
         }
     }
 
@@ -789,7 +874,11 @@ final class HistoryStore: Sendable {
         var index: Index
         do { index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL)) }
         catch is DecodingError { throw Self.damaged("The history index can’t be read.") }
-        let recovered = index.pendingRemoval != nil
+        // Only an edited or damaged index repeats an ID. Keep its first record; the shared folder stays.
+        var seen = Set<UUID>()
+        let count = index.entries.count
+        index.entries.removeAll { !seen.insert($0.id).inserted }
+        let recovered = index.pendingRemoval != nil || index.entries.count != count
         if let intent = index.pendingRemoval {
             let removed = intent.ids.filter { !FileManager.default.fileExists(atPath: entryDirectory($0).path) }
             index.entries.removeAll { removed.contains($0.id) }

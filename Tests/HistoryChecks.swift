@@ -232,6 +232,11 @@ extension HistoryChecks {
         try await checkClearDuringUpdateRestoration(pixels, directory: directory.appending(path: "clear-during-update"))
         try await checkEditsDuringCleanup(pixels, directory: directory.appending(path: "edit-during-cleanup"))
         try await checkMaximum(pixels, directory: directory.appending(path: "oversized"))
+        try await checkLeftovers(pixels, directory: directory.appending(path: "leftovers"))
+        try await checkInterruptedEviction(pixels, directory: directory.appending(path: "interrupted-eviction"))
+        try await checkDamagedFiles(pixels, directory: directory.appending(path: "damaged-files"))
+        try await checkLockedSearchCache(pixels, directory: directory.appending(path: "locked-search"))
+        try await checkNoticesClear(pixels, directory: directory.appending(path: "notices"))
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.opened()
         try await wait("legacy image") { model.historySettingsReady && model.result?.fragmentMap != nil }
@@ -945,5 +950,213 @@ extension HistoryChecks {
         emptyOCR.copy(all: false)
         try expect(board.string(forType: .string) == "Retained edit", "Retained preview edits copy without any new OCR")
         await emptyOCR.finishHistory()
+    }
+}
+
+extension HistoryChecks {
+    /// What a crash leaves behind: a full-size image in a staging or removal folder.
+    private static func checkLeftovers(_ pixels: CGImage, directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        guard let entry = try await store.insert(pixels) else { throw HistoryFailure("Missing leftover fixture") }
+        let files = FileManager.default
+        func names() throws -> [String] { try files.contentsOfDirectory(atPath: directory.path).filter { !$0.hasPrefix(".") } }
+        try expect(try names().sorted() == ["entry-\(entry.id)", "index.json"], "A capture leaves no staging folder behind")
+        func leftover(_ name: String, lockFile: Bool) throws -> URL {
+            let folder = directory.appending(path: name)
+            try files.createDirectory(at: folder, withIntermediateDirectories: false)
+            try files.copyItem(at: directory.appending(path: "entry-\(entry.id)/image.png"), to: folder.appending(path: "image.png"))
+            if lockFile { try Data().write(to: folder.appending(path: ".lock")) }
+            return folder
+        }
+        let stopped = try [leftover("staging-\(UUID())", lockFile: true), leftover("staging-\(UUID())", lockFile: false),
+                           leftover("removing-\(UUID())", lockFile: false)]
+        let busy = try leftover("staging-\(UUID())", lockFile: true)
+        // Another running copy still preparing its files holds this lock.
+        let lock = open(busy.appending(path: ".lock").path, O_RDWR | O_CLOEXEC)
+        guard lock >= 0, flock(lock, LOCK_EX) == 0 else { throw HistoryFailure("Could not lock the busy staging folder") }
+        let reopened = try await HistoryStore(directory: directory).snapshot()
+        try expect(reopened.entries.map(\.id) == [entry.id] && !stopped.contains { files.fileExists(atPath: $0.path) } &&
+                   files.fileExists(atPath: busy.appending(path: "image.png").path),
+                   "Opening history removes staging and removal leftovers, but not a folder another running copy is still preparing")
+        close(lock)
+        _ = try leftover("removing-\(UUID())", lockFile: false)
+        let stamp = HistoryClipboardVersion(board: "fixture", boot: "fixture", version: 1)
+        let cleared = try store.apply(HistoryChange.clear.plan(for: [entry.id]), clipboard: stamp, requestedAt: .now)
+        try expect(cleared == .applied && (try names()) == ["index.json"], "Clear History also removes staging and removal leftovers")
+    }
+
+    /// Deleting an evicted image stops partway at a folder that can't be emptied, after it was renamed for removal.
+    private static func checkInterruptedEviction(_ pixels: CGImage, directory: URL) async throws {
+        let ids = try await seedArchive(pixels, directory: directory, count: 1, limit: 1)
+        let files = FileManager.default
+        let stuck = directory.appending(path: "entry-\(ids[0])/stuck")
+        try files.createDirectory(at: stuck, withIntermediateDirectories: false)
+        try Data([1]).write(to: stuck.appending(path: "file"))
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: stuck.path)
+        func unstick() {
+            for folder in ["entry-\(ids[0])", "removing-\(ids[0])"] {
+                try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.appending(path: "\(folder)/stuck").path)
+            }
+        }
+        defer { unstick() }
+        let store = HistoryStore(directory: directory)
+        let newer = try await ImageImport.decode(.bytes(variant(pixels, number: 3)))
+        // The image was saved, so no error notice may show, and the sidebar must drop the evicted row.
+        let saved = try? await store.capture(newer, at: Date(), promoteExisting: true, automaticClipboard: nil, submittedAt: .now)
+        unstick()
+        let after = try await store.snapshot()
+        let names = try files.contentsOfDirectory(atPath: directory.path)
+        try expect(saved != nil && saved?.evicted == [ids[0]] && after.entries.count == 1 && after.entries[0].id == saved?.entry.id &&
+                   after.entries[0].thumbnail != nil &&
+                   !names.contains("entry-\(ids[0])") && !names.contains { $0.hasPrefix("removing-") },
+                   "An eviction stopped partway saves the new image without an error and drops the half-deleted one")
+    }
+
+    private static func checkDamagedFiles(_ pixels: CGImage, directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        guard let entry = try await store.insert(pixels) else { throw HistoryFailure("Missing damaged-file fixture") }
+        let files = FileManager.default
+        let folder = directory.appending(path: "entry-\(entry.id)")
+        let garbage = Data("{ not a selection".utf8)
+        try garbage.write(to: folder.appending(path: "selection.json"))
+        var reported = false
+        do { _ = try store.selection(for: entry.id) } catch is DecodingError { reported = true }
+        try store.saveSelection(SavedSelection(nativeText: "new edit"), for: entry.id)
+        try expect(reported && (try? Data(contentsOf: folder.appending(path: "selection-damaged.json"))) == garbage &&
+                   (try store.selection(for: entry.id)).nativeText == "new edit",
+                   "An unreadable saved selection is reported and kept aside before the next edit replaces it")
+
+        let index = directory.appending(path: "index.json")
+        var archive = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String: Any]
+        let records = archive["entries"] as! [[String: Any]]
+        archive["entries"] = records + records
+        try JSONSerialization.data(withJSONObject: archive).write(to: index, options: .atomic)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let history = ImageHistory(store: HistoryStore(directory: directory), pasteboard: board)
+        history.search.prioritizeEditor(true)
+        history.start {}
+        try await wait("history with a repeated record") { history.isReady }
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String: Any]
+        try expect(history.entries.map(\.id) == [entry.id] && (saved["entries"] as? [Any])?.count == 1 &&
+                   files.fileExists(atPath: folder.appending(path: "image.png").path),
+                   "An index that lists an image twice opens with one row, saves the repair and keeps the image")
+        await history.finish()
+
+        // A valid reading in a file over 8 MB: letter boxes of random bytes don't compress.
+        let count = 600_000
+        var boxes = [UInt8](repeating: 0, count: count * 16)
+        arc4random_buf(&boxes, boxes.count)
+        var huge = SavedReading(TextReading.empty(size: CGSize(width: 100, height: 100)))
+        huge.lines = [SavedReading.Line(text: String(repeating: "a", count: count), boxes: Data(boxes), bounds: [0, 0, 10, 10],
+                                        direction: [1, 0], wraps: nil, paragraph: 0, selectable: true, start: 0, dropsHyphen: false)]
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let packed = try (encoder.encode(huge) as NSData).compressed(using: .lzfse) as Data
+        let readingFile = folder.appending(path: SavedReading.fileName)
+        try packed.write(to: readingFile)
+        let small = TextReading(size: CGSize(width: 100, height: 40), text: "kept", lines: [], tables: [], links: [])
+        guard case .unusable? = try store.savedReading(for: entry.id), packed.count > 8 * 1024 * 1024,
+              try store.saveReading(small, for: entry.id) != nil, case .reading(let replaced)? = try store.savedReading(for: entry.id) else {
+            throw HistoryFailure("A saved reading over 8 MB was read")
+        }
+        try expect(replaced == small, "A saved reading over 8 MB is never read, and a new reading replaces it")
+
+        // A small file that expands past 64 MB.
+        var expanding = SavedReading(small)
+        expanding.text = String(repeating: "a", count: 64 * 1024 * 1024 + 1)
+        let bomb = try (encoder.encode(expanding) as NSData).compressed(using: .lzfse) as Data
+        expanding.text = ""
+        guard case .unusable = SavedReading.decode(bomb), bomb.count < 1024 * 1024 else {
+            throw HistoryFailure("A saved reading that expands past 64 MB was read")
+        }
+        guard case .reading(let restored) = SavedReading.decode(try SavedReading.encode(small)) else {
+            throw HistoryFailure("A small saved reading was unusable")
+        }
+        try expect(restored == small, "A saved reading that would expand past 64 MB is unusable, and an ordinary one still reads back")
+    }
+
+    private static func checkLockedSearchCache(_ pixels: CGImage, directory: URL) async throws {
+        let ids = try await seedArchive(pixels, directory: directory, count: 2, limit: 2)
+        let store = HistoryStore(directory: directory)
+        let database = directory.appending(path: "search-v1.sqlite")
+        func lockCache() throws {
+            for id in try store.indexedImageIDs() { _ = try store.saveTranscript("AIRWAY", for: id) }
+            try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: database.path)
+        }
+        try lockCache()
+        let newer = try await ImageImport.decode(.bytes(variant(pixels, number: 4)))
+        let captured = try? await store.insert(newer)
+        let after = try await store.snapshot()
+        try expect(captured != nil && after.entries.map(\.id) == [captured?.id, ids[1]] && !(try store.indexedTranscriptIDs()).contains(ids[0]),
+                   "A search cache that can't be changed doesn't block a capture that evicts the oldest image")
+        try lockCache()
+        let stamp = HistoryClipboardVersion(board: "fixture", boot: "fixture", version: 1)
+        let plan = HistoryChange.clearCustom(1...1).plan(for: after.entries.map(\.id))
+        let deleted = try? store.apply(plan, clipboard: stamp, requestedAt: .now)
+        let remaining = try await store.snapshot()
+        try expect(deleted == .applied && remaining.entries.map(\.id) == [ids[1]] &&
+                   (try store.searchTranscriptIDs("airway")).isEmpty,
+                   "Deleting an image works with a search cache that can't be changed, and its text is gone")
+    }
+
+    /// A history notice goes away when the same kind of operation next succeeds.
+    private static func checkNoticesClear(_ pixels: CGImage, directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        guard let first = try await store.insert(pixels) else { throw HistoryFailure("Missing notice fixture") }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let history = ImageHistory(store: store, pasteboard: board)
+        history.search.prioritizeEditor(true)
+        history.start {}
+        try await wait("history for notices") { history.isReady }
+        let files = FileManager.default
+        let folder = directory.appending(path: "entry-\(first.id)")
+        let index = directory.appending(path: "index.json")
+        func locked(_ url: URL, _ body: () async throws -> Void) async throws {
+            try files.setAttributes([.immutable: true], ofItemAtPath: url.path)
+            defer { try? files.setAttributes([.immutable: false], ofItemAtPath: url.path) }
+            try await body()
+        }
+
+        var notice: String?
+        try await locked(folder) {
+            history.save(SavedSelection(nativeText: "blocked"), for: first.id)
+            notice = history.notice
+        }
+        history.activate(first.id)
+        let afterOtherSuccess = history.notice
+        history.save(SavedSelection(nativeText: "saved"), for: first.id)
+        try expect(notice?.hasPrefix("Couldn’t save the selection.") == true && afterOtherSuccess == notice && history.notice == nil,
+                   "The next saved selection, not another kind of success, clears the notice about one that couldn’t be saved")
+
+        try Data("not a selection".utf8).write(to: folder.appending(path: "selection.json"))
+        _ = history.draft(for: first.id)
+        notice = history.notice
+        let restored = history.draft(for: first.id)
+        try expect(notice?.hasPrefix("Couldn’t restore the saved selection.") == true && history.notice == nil && restored.nativeText.isEmpty,
+                   "Opening the image again clears the notice about a selection that couldn’t be restored")
+
+        try await locked(index) {
+            history.activate(nil)
+            notice = history.notice
+        }
+        history.activate(nil)
+        try expect(notice?.hasPrefix("Couldn’t save the current image.") == true && history.notice == nil,
+                   "Saving the current image again clears the notice about it")
+
+        func copy(_ number: Int) throws {
+            board.clearContents()
+            guard board.setData(try variant(pixels, number: number), forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
+            history.checkClipboard()
+        }
+        try await locked(index) {
+            try copy(5)
+            try await wait("capture failure notice") { history.notice?.hasPrefix("Couldn’t save the image in history.") == true }
+        }
+        try copy(6)
+        try await wait("next capture") { history.entries.count == 2 }
+        try expect(history.notice == nil, "The next saved capture clears the notice about one that couldn’t be saved")
+        await history.finish()
     }
 }

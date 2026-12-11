@@ -9,7 +9,9 @@ struct ImageLink: Equatable, Sendable {
     let letters: [CGRect]
     let bounds: CGRect
 
+    /// Only a web address gets a button. Every reading, fresh, scaled or saved, makes its links here.
     init?(url: URL, letters: [CGRect]) {
+        guard ImageLinks.isWebAddress(url) else { return nil }
         self.url = url
         self.letters = letters.filter { !$0.isEmpty && !$0.isInfinite }
         bounds = self.letters.reduce(.null) { $0.union($1) }
@@ -30,13 +32,17 @@ struct ImageLink: Equatable, Sendable {
 
 /// Finding web addresses. Apple's detector decides what is a link.
 enum ImageLinks {
-    /// Apple decides what is a link. Only web pages get a button, and never an address that carries a name or password.
+    /// Only web pages get a button, and never an address that carries a name or password.
+    static func isWebAddress(_ url: URL) -> Bool {
+        ["http", "https"].contains(url.scheme?.lowercased()) && url.host()?.isEmpty == false &&
+            url.user() == nil && url.password() == nil
+    }
+
+    /// Apple decides what is a link.
     static func webAddresses(in text: String) async -> [(url: URL, range: Range<String.Index>)] {
         var found: [(url: URL, range: Range<String.Index>)] = []
         for await match in text.dataDetectorMatches(.link) {
-            guard case .link(let link) = match.details, let range = match.range,
-                  ["http", "https"].contains(link.url.scheme?.lowercased()), link.url.host()?.isEmpty == false,
-                  link.url.user() == nil, link.url.password() == nil else { continue }
+            guard case .link(let link) = match.details, let range = match.range, isWebAddress(link.url) else { continue }
             found.append((link.url, range))
         }
         return found
