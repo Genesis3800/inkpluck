@@ -236,6 +236,7 @@ extension HistoryChecks {
         try await checkInterruptedEviction(pixels, directory: directory.appending(path: "interrupted-eviction"))
         try await checkDamagedFiles(pixels, directory: directory.appending(path: "damaged-files"))
         try await checkLockedSearchCache(pixels, directory: directory.appending(path: "locked-search"))
+        try await checkNoticesClear(pixels, directory: directory.appending(path: "notices"))
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.opened()
         try await wait("legacy image") { model.historySettingsReady && model.result?.fragmentMap != nil }
@@ -1095,5 +1096,65 @@ extension HistoryChecks {
         try expect(deleted == .applied && remaining.entries.map(\.id) == [ids[1]] &&
                    (try store.searchTranscriptIDs("airway")).isEmpty,
                    "Deleting an image works with a search cache that can't be changed, and its text is gone")
+    }
+
+    /// A history notice goes away when the same kind of operation next succeeds.
+    private static func checkNoticesClear(_ pixels: CGImage, directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        guard let first = try await store.insert(pixels) else { throw HistoryFailure("Missing notice fixture") }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let history = ImageHistory(store: store, pasteboard: board)
+        history.search.prioritizeEditor(true)
+        history.start {}
+        try await wait("history for notices") { history.isReady }
+        let files = FileManager.default
+        let folder = directory.appending(path: "entry-\(first.id)")
+        let index = directory.appending(path: "index.json")
+        func locked(_ url: URL, _ body: () async throws -> Void) async throws {
+            try files.setAttributes([.immutable: true], ofItemAtPath: url.path)
+            defer { try? files.setAttributes([.immutable: false], ofItemAtPath: url.path) }
+            try await body()
+        }
+
+        var notice: String?
+        try await locked(folder) {
+            history.save(SavedSelection(nativeText: "blocked"), for: first.id)
+            notice = history.notice
+        }
+        history.activate(first.id)
+        let afterOtherSuccess = history.notice
+        history.save(SavedSelection(nativeText: "saved"), for: first.id)
+        try expect(notice?.hasPrefix("Couldn’t save the selection.") == true && afterOtherSuccess == notice && history.notice == nil,
+                   "The next saved selection, not another kind of success, clears the notice about one that couldn’t be saved")
+
+        try Data("not a selection".utf8).write(to: folder.appending(path: "selection.json"))
+        _ = history.draft(for: first.id)
+        notice = history.notice
+        let restored = history.draft(for: first.id)
+        try expect(notice?.hasPrefix("Couldn’t restore the saved selection.") == true && history.notice == nil && restored.nativeText.isEmpty,
+                   "Opening the image again clears the notice about a selection that couldn’t be restored")
+
+        try await locked(index) {
+            history.activate(nil)
+            notice = history.notice
+        }
+        history.activate(nil)
+        try expect(notice?.hasPrefix("Couldn’t save the current image.") == true && history.notice == nil,
+                   "Saving the current image again clears the notice about it")
+
+        func copy(_ number: Int) throws {
+            board.clearContents()
+            guard board.setData(try variant(pixels, number: number), forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
+            history.checkClipboard()
+        }
+        try await locked(index) {
+            try copy(5)
+            try await wait("capture failure notice") { history.notice?.hasPrefix("Couldn’t save the image in history.") == true }
+        }
+        try copy(6)
+        try await wait("next capture") { history.entries.count == 2 }
+        try expect(history.notice == nil, "The next saved capture clears the notice about one that couldn’t be saved")
+        await history.finish()
     }
 }
