@@ -11,6 +11,6 @@ Every Inkpluck release, newest first.
 
 ## 1.0.0 · First public release
 
-- Saves the images you copy to a history on your Mac, up to the limit you choose. Nothing leaves your Mac.
-- Select, drag and copy the text right on the image, and edit it before copying.
-- Copy tables as cells, open the links in an image with a click, and search the text of every saved image.
+- Copy an image and extract text out of it, with Apple’s on-board AI.
+- Copy text from tables as Excel compatible cells.
+- Search through stored screenshots using text, with customizable history limits.
