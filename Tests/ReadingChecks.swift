@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Synchronization
 
 /// Reading history images: saved readings, the Live Text backup, timeouts, preparing the document reader, and text that is
@@ -10,9 +11,14 @@ enum ReadingChecks {
         try await checkFailures(directory.appending(path: "failures"))
         try await checkEmptyResults(directory.appending(path: "empty"))
         try await checkPreparation(directory.appending(path: "preparation"))
+        try await checkWarmUp(directory.appending(path: "warm-up"))
         try await checkOpenImageAfterPreparationFailure(directory.appending(path: "failed-preparation"))
         try await checkTextInUse(directory.appending(path: "hands"))
         try await checkSharedReadings(directory.appending(path: "shared"))
+        try await checkFinishedReadingsLeaveMemory(directory.appending(path: "memory"))
+        try await checkSearchWithoutPicture(directory.appending(path: "search-picture"))
+        try await checkSaveOrder(directory.appending(path: "save-order"))
+        try await checkTimers(directory.appending(path: "timers"))
         try await checkRemovalAndQuit(directory.appending(path: "removal"))
         try await checkUpdateRelaunch(directory.appending(path: "update"))
         try await checkSavedReadings(directory.appending(path: "saved"))
@@ -20,6 +26,9 @@ enum ReadingChecks {
         try await checkDraftAfterTemporaryReading(directory.appending(path: "draft-recovery"))
         try await checkSearchReplacement(directory.appending(path: "search"))
         try await checkCapturedImageCatchUp(directory.appending(path: "capture-while-preparing"))
+        try await checkSearchTextAtQuit(directory.appending(path: "search-quit"))
+        try await checkSearchRowRetry(directory.appending(path: "search-retry"))
+        try await checkUnreadAfterPreparation(directory.appending(path: "unread"))
         try await checkCommandDrags(directory.appending(path: "command-drags"))
         try await checkTurns()
     }
@@ -55,6 +64,27 @@ enum ReadingChecks {
         stuck.cancel()
         try check(waited >= .milliseconds(150) && waited < .seconds(5),
                   "A reading that never ends stops holding up the others after its time limit")
+
+        // The editor waits for the opened image's background reading at its own priority, as ImageReadings.hurry does.
+        let raised = ReadingTurns(limit: .seconds(30))
+        let order = EventList()
+        let holder = Task(priority: .utility) {
+            try await raised.run {
+                try await Task.sleep(for: .milliseconds(300))
+                order.add("holder")
+            }
+        }
+        try await Task.sleep(for: .milliseconds(60))
+        let older = Task(priority: .utility) { try await raised.run { order.add("older") } }
+        try await Task.sleep(for: .milliseconds(60))
+        let openedImage = Task(priority: .utility) { try await raised.run { order.add("opened") } }
+        try await Task.sleep(for: .milliseconds(60))
+        let editor = Task(priority: .userInitiated) { try? await openedImage.value }
+        try await holder.value
+        try await older.value
+        await editor.value
+        try check(order.all == ["holder", "opened", "older"],
+                  "A background reading whose image is opened while it waits goes before the other background readings")
     }
 
     // MARK: ⌘-drags over earlier drags
@@ -90,7 +120,7 @@ enum ReadingChecks {
             try await stage.clock.pass(seconds)
             try check(!stage.model.canCopyAll, "Nothing is shown before the document reader finishes at \(seconds) s")
             stage.document.answer(with: stage.reading(0))
-            try await waitUntil("document at \(seconds) s") { stage.model.result?.fragmentMap != nil }
+            try await waitUntil("document at \(seconds) s") { stage.model.result?.fragmentMap != nil && stage.hasSavedReading(0) }
             try check(stage.model.result?.analysis.transcript == stage.text(0) && stage.model.result?.usesBackup == false &&
                       stage.liveText.calls == (seconds > 2 ? 1 : 0),
                       seconds > 2 ? "At 2.5 s the document reader beats Live Text, which started at 2 s and is dropped"
@@ -111,7 +141,7 @@ enum ReadingChecks {
                   "From 3 s Live Text's text stands in, without dragging or buttons, and isn't saved")
         try await slow.clock.pass(7)
         slow.document.answer(with: slow.reading(0))
-        try await waitUntil("document at 10 s") { slow.model.result?.fragmentMap != nil }
+        try await waitUntil("document at 10 s") { slow.model.result?.fragmentMap != nil && slow.hasSavedReading(0) }
         try check(slow.model.result?.analysis.transcript == slow.text(0) && slow.hasSavedReading(0),
                   "At 10 s the document reader's text replaces Live Text's and is saved")
         await slow.finish()
@@ -206,14 +236,14 @@ enum ReadingChecks {
         let blank = try await ReadingStage(root.appending(path: "blank"), images: 1, liveText: .empty)
         try await blank.open(0)
         blank.document.answer(with: .empty(size: blank.size(0)))
-        try await waitUntil("no text") { blank.model.result?.awaitingText == false }
+        try await waitUntil("no text") { blank.model.result?.awaitingText == false && blank.hasSavedReading(0) }
         try check(!blank.model.canCopyAll && blank.model.notice == nil && blank.hasSavedReading(0),
                   "When neither reader finds text, the image has no text and that is saved")
         await blank.finish()
         let unsure = try await ReadingStage(root.appending(path: "unsure"), images: 1, liveText: .failing)
         try await unsure.open(0)
         unsure.document.answer(with: .empty(size: unsure.size(0)))
-        try await waitUntil("no text when Live Text can't tell") { unsure.model.result?.awaitingText == false }
+        try await waitUntil("no text when Live Text can't tell") { unsure.model.result?.awaitingText == false && unsure.hasSavedReading(0) }
         try check(!unsure.model.canCopyAll && unsure.model.notice == nil && unsure.hasSavedReading(0),
                   "When the document reader finds no text and Live Text fails, the image has no text and that is saved")
         await unsure.finish()
@@ -307,6 +337,52 @@ enum ReadingChecks {
         await slowStart.finish()
     }
 
+    private static func checkWarmUp(_ root: URL) async throws {
+        let first = try await ReadingStage(root.appending(path: "first"), images: 1, ready: false, warmingUp: true)
+        try await waitUntil("check") { first.preparation.tests == 1 }
+        first.preparation.answer(losesText: false)
+        try await waitUntil("warm-up") { first.preparation.warmUps == 1 }
+        try await first.open(0, waitForText: true)
+        try check(first.preparation.remembered == nil && first.document.calls == 0 && first.model.result?.usesBackup == true,
+                  "After a passing check the reader reads one warm-up page, while Live Text still stands in")
+        first.preparation.finishWarmUp()
+        try await waitUntil("reading once warmed up") { first.document.waiting == 1 }
+        try check(first.preparation.remembered == ReadingStage.build, "Once the warm-up is done, the reader is ready and the open image is read")
+        await first.finish()
+
+        let failing = try await ReadingStage(root.appending(path: "failing"), images: 1, ready: false, warmingUp: true)
+        try await waitUntil("check") { failing.preparation.tests == 1 }
+        failing.preparation.answer(losesText: false)
+        try await waitUntil("warm-up") { failing.preparation.warmUps == 1 }
+        failing.preparation.finishWarmUp(failing: true)
+        try await waitUntil("ready after a failed warm-up") { failing.preparation.remembered == ReadingStage.build }
+        try await failing.open(0)
+        try await waitUntil("reading after a failed warm-up") { failing.document.waiting == 1 }
+        try check(true, "A warm-up that fails still leaves the reader ready")
+        await failing.finish()
+
+        let hanging = try await ReadingStage(root.appending(path: "hanging"), images: 1, ready: false, warmingUp: true)
+        try await waitUntil("check") { hanging.preparation.tests == 1 }
+        hanging.preparation.answer(losesText: false)
+        try await waitUntil("warm-up and its limit") {
+            hanging.preparation.warmUps == 1 && hanging.clock.sleepers(until: ReaderReadiness.warmUpLimit) == 1
+        }
+        try await hanging.clock.pass(ReaderReadiness.warmUpLimit)
+        try await waitUntil("ready after the warm-up's limit") { hanging.preparation.remembered == ReadingStage.build }
+        try check(true, "A warm-up without a result after its own two-minute limit still leaves the reader ready")
+        await hanging.finish()
+
+        let repaired = try await ReadingStage(root.appending(path: "repaired"), images: 1, ready: false, warmingUp: true)
+        try await waitUntil("first check") { repaired.preparation.tests == 1 }
+        repaired.preparation.answer(losesText: true)
+        try await waitUntil("second check") { repaired.preparation.tests == 2 }
+        try check(repaired.preparation.warmUps == 0, "A check that loses text is not followed by a warm-up")
+        repaired.preparation.answer(losesText: false)
+        try await waitUntil("warm-up after the repair") { repaired.preparation.warmUps == 1 }
+        try check(true, "The check that passes after a repair is followed by a warm-up")
+        await repaired.finish()
+    }
+
     private static func checkOpenImageAfterPreparationFailure(_ root: URL) async throws {
         let backup = try await ReadingStage(root.appending(path: "with-backup"), images: 1, ready: false)
         try await backup.open(0, waitForText: true)
@@ -348,7 +424,7 @@ enum ReadingChecks {
                 stage.model.selectNative("LIVE", ranges: [words.range(of: "LIVE")])
             }
             stage.document.answer(with: stage.reading(0))
-            try await waitUntil("dragging after a late result") { stage.model.result?.fragmentMap != nil }
+            try await waitUntil("dragging after a late result") { stage.model.result?.fragmentMap != nil && stage.hasSavedReading(0) }
             let kept = stage.model.result?.analysis.transcript == ReadingStage.liveWords
             switch use {
             case "copied":
@@ -428,6 +504,95 @@ enum ReadingChecks {
         try await waitUntil("result after reopening the panel") { closing.model.result?.fragmentMap != nil }
         try check(closing.document.calls == 1, "Closing and reopening the panel keeps the reading that started")
         await closing.finish()
+    }
+
+    // MARK: Finished readings, saves and timers
+
+    private static func checkFinishedReadingsLeaveMemory(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 1, autostart: false)
+        let readings = stage.readings()
+        let id = stage.ids[0]
+        let search = Task { try await readings.searchText(for: id) }
+        try await waitUntil("background reading") { stage.document.waiting == 1 }
+        stage.document.answer(with: stage.reading(0))
+        let text = try? await search.value
+        try check(text == stage.text(0) && stage.hasSavedReading(0), "A background reading gives search its text once it is saved")
+        // A different saved reading tells the file apart from a result kept in memory.
+        var file = stage.reading(0)
+        file.text = "FROM THE FILE"
+        _ = try stage.store.saveReading(file, for: id)
+        let pixels = try await stage.store.image(for: id)
+        let updates = UpdateList()
+        readings.watch(id, pixels: pixels) { updates.add($0) }
+        try await waitUntil("saved reading") { !updates.all.isEmpty }
+        try check(updates.all == [.document(file)] && stage.document.calls == 1,
+                  "A saved reading leaves memory, and its image then opens from the file without being read again")
+        readings.stopWatching(id)
+        try FileManager.default.removeItem(at: stage.folder(0).appending(path: SavedReading.fileName))
+        readings.watch(id, pixels: pixels) { updates.add($0) }
+        try await waitUntil("reading again") { stage.document.waiting == 1 }
+        try check(stage.document.calls == 2, "If the saved file is gone, the image is read again")
+        readings.stopWatching(id)
+        await stage.finish()
+    }
+
+    private static func checkSearchWithoutPicture(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 1, autostart: false)
+        let readings = stage.readings()
+        let id = stage.ids[0]
+        readings.watch(id, pixels: try await stage.store.image(for: id)) { _ in }
+        try await waitUntil("reading of the open image") { stage.document.waiting == 1 }
+        // Search can't open a damaged picture, so it can only use the reading that is running.
+        try Data("not a picture".utf8).write(to: stage.folder(0).appending(path: "image.png"))
+        let search = Task { try await readings.searchText(for: id) }
+        try await settle()
+        stage.document.answer(with: stage.reading(0))
+        let text = try? await search.value
+        try check(text == stage.text(0) && stage.document.calls == 1, "Search waits for a reading that is running without opening the picture again")
+        readings.stopWatching(id)
+        await stage.finish()
+    }
+
+    private static func checkSaveOrder(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 1, autostart: false)
+        let readings = stage.readings()
+        let id = stage.ids[0]
+        let updates = UpdateList()
+        readings.watch(id, pixels: try await stage.store.image(for: id)) { updates.add($0) }
+        try await waitUntil("reading") { stage.document.waiting == 1 }
+        // Holding search's lock keeps the reading's save waiting at its search row.
+        let lock = try HeldLock(stage.directory.appending(path: ".search-lock"))
+        defer { lock.release() }
+        stage.document.answer(with: stage.reading(0))
+        try await waitUntil("result before the save", timeout: .seconds(5)) { updates.all == [.document(stage.reading(0))] }
+        try check(!stage.hasSavedReading(0), "The panel gets a reading before it is saved")
+        var recovered = stage.reading(0)
+        recovered.text = "RECOVERED TABLES"
+        let replacing = Task { await readings.replaceSaved(recovered, for: id) }
+        try await settle()
+        lock.release()
+        await replacing.value
+        // Give a first save that didn't wait its turn the time to land.
+        try await settle(0.3)
+        guard case .reading(let saved)? = try stage.store.savedReading(for: id) else { throw CheckFailure("No saved reading.") }
+        try check(saved == recovered, "Replacing a saved reading waits for the image's first save, so that save can't overwrite it")
+        readings.stopWatching(id)
+        await stage.finish()
+    }
+
+    private static func checkTimers(_ root: URL) async throws {
+        let clock = ManualReadingClock()
+        let outcome = await Deadline.run(seconds: 50, clock: clock) { 7 }
+        try await settle()
+        guard case .finished(.success(7)) = outcome else { throw CheckFailure("The work under a time limit didn't finish.") }
+        try check(clock.cancelled(until: 50) == 1, "A time limit stops waiting once its work is done")
+
+        let stage = try await ReadingStage(root, images: 1)
+        try await stage.open(0)
+        stage.document.answer(with: stage.reading(0))
+        try await waitUntil("document") { stage.model.result?.fragmentMap != nil }
+        try check(stage.clock.cancelled(until: ImageReadings.readingLimit) == 1, "A reading's two-minute limit stops waiting once the reading is done")
+        await stage.finish()
     }
 
     // MARK: Deleting, trimming, clearing, quitting and updating during a reading
@@ -672,6 +837,64 @@ enum ReadingChecks {
         await stage.finish()
     }
 
+    private static func checkSearchTextAtQuit(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 2, indexed: false, autostart: false)
+        _ = try stage.store.saveTranscript(ReadingStage.liveWords, for: stage.ids[0])
+        stage.start()
+        try await waitUntil("search reads the other image in the background") { stage.document.waiting == 1 }
+        try await stage.open(0)
+        try await waitUntil("reading of the open image") { stage.document.waiting == 2 }
+        stage.document.answer(with: stage.reading(0), width: stage.width(0))
+        try await waitUntil("saved reading") { stage.hasSavedReading(0) }
+        await stage.model.stopHistoryCapture()?.value
+        try check(try stage.store.searchTranscriptIDs(TranscriptIndex.normalize(stage.text(0))).contains(stage.ids[0]),
+                  "The document reader's search text is saved with its reading, so quitting right after keeps it")
+        await stage.finish()
+    }
+
+    private static func checkSearchRowRetry(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 1)
+        guard let search = stage.model.historySearch else { throw CheckFailure("No search.") }
+        try await waitUntil("search rows loaded") { search.indexedCount == 1 }
+        // A folder in place of search's lock file makes every search write fail.
+        let lock = stage.directory.appending(path: ".search-lock")
+        try? FileManager.default.removeItem(at: lock)
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+        try await stage.open(0)
+        stage.document.answer(with: stage.reading(0))
+        try await waitUntil("failed search write") { search.failedCount == 1 }
+        let start = processorSeconds()
+        try await Task.sleep(for: .milliseconds(500))
+        try check(processorSeconds() - start < 0.25, "A search row that keeps failing to save isn't tried again in a loop")
+        try FileManager.default.removeItem(at: lock)
+        search.query = "ALPHA"
+        try await waitUntil("saved with the next search", timeout: .seconds(10)) { search.matches.contains(stage.ids[0]) }
+        try check(true, "The document reader's text that couldn't be saved in search is saved with the next search")
+        await stage.finish()
+    }
+
+    private static func checkUnreadAfterPreparation(_ root: URL) async throws {
+        // Both images got Live Text's text in a launch that quit before the reader was ready.
+        let stage = try await ReadingStage(root.appending(path: "prepared"), images: 2, ready: false)
+        try await waitUntil("check") { stage.preparation.tests == 1 }
+        stage.preparation.answer(losesText: false)
+        for count in 1...2 {
+            try await waitUntil("background reading \(count)") { stage.document.calls == count && stage.document.waiting == 1 }
+            for index in 0..<2 { stage.document.answer(with: stage.reading(index), width: stage.width(index)) }
+        }
+        try await waitUntil("saved readings") { stage.hasSavedReading(0) && stage.hasSavedReading(1) }
+        let found = try (0..<2).map { try stage.store.searchTranscriptIDs(TranscriptIndex.normalize(stage.text($0))) }
+        try check(found[0].contains(stage.ids[0]) && found[1].contains(stage.ids[1]),
+                  "After a preparation, images with a search row but no saved reading are read once in the background")
+        await stage.finish()
+
+        let trusted = try await ReadingStage(root.appending(path: "trusted"), images: 1)
+        try await waitUntil("history") { trusted.model.historySettingsReady }
+        try await settle(0.3)
+        try check(trusted.document.calls == 0, "When the reader was ready at launch, such an image waits until it is opened")
+        await trusted.finish()
+    }
+
     // MARK: Helpers
 
     static func settle(_ seconds: Double = 0.15) async throws {
@@ -687,21 +910,29 @@ final class ManualReadingClock: ReadingClock {
         let continuation: CheckedContinuation<Void, any Error>
     }
 
-    private let state = Mutex<(now: Double, sleepers: [Sleeper])>((0, []))
+    private let state = Mutex<(now: Double, sleepers: [Sleeper], cancelled: [Double])>((0, [], []))
 
     var now: Double { state.withLock { $0.now } }
 
     /// How many sleepers wake at `time`, so a check can wait until a timer has started before moving time on.
     func sleepers(until time: Double) -> Int { state.withLock { $0.sleepers.filter { abs($0.until - time) < 0.000_001 }.count } }
 
+    /// How many sleepers due at `time` were cancelled. They still wake when time passes, as before.
+    func cancelled(until time: Double) -> Int { state.withLock { $0.cancelled.filter { abs($0 - time) < 0.000_001 }.count } }
+
     func sleep(seconds: Double) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            let ready = state.withLock { state -> Bool in
-                guard seconds > 0 else { return true }
-                state.sleepers.append(Sleeper(until: state.now + seconds, continuation: continuation))
-                return false
+        let until = state.withLock { $0.now + seconds }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                let ready = state.withLock { state -> Bool in
+                    guard seconds > 0 else { return true }
+                    state.sleepers.append(Sleeper(until: until, continuation: continuation))
+                    return false
+                }
+                if ready { continuation.resume() }
             }
-            if ready { continuation.resume() }
+        } onCancel: {
+            state.withLock { $0.cancelled.append(until) }
         }
     }
 
@@ -783,25 +1014,39 @@ final class PreparationStandIn {
     var remembered: String?
     private let held = HeldReader<Bool>()
     private let discarded = CallCounter()
+    /// A warm-up that waits for the check, or none: the default step that does nothing.
+    private let warming: HeldReader<Bool>?
     var tests: Int { held.calls }
     var discards: Int { discarded.calls }
+    var warmUps: Int { warming?.calls ?? 0 }
 
-    init(remembered: String?) { self.remembered = remembered }
+    init(remembered: String?, warmingUp: Bool = false) {
+        self.remembered = remembered
+        warming = warmingUp ? HeldReader() : nil
+    }
 
     var steps: ReaderReadiness.Steps {
-        let held = held, discarded = discarded
+        let held = held, discarded = discarded, warming = warming
         let blank = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
                               bitmapInfo: CGImageAlphaInfo.none.rawValue)?.makeImage()
-        return ReaderReadiness.Steps(losesText: {
+        var steps = ReaderReadiness.Steps(losesText: {
             guard let blank else { return false }
             return try await held.read(blank)
         }, discardPreparation: { discarded.add() }, currentBuild: { ReadingStage.build },
            rememberedBuild: { [weak self] in self?.remembered }, remember: { [weak self] in self?.remembered = $0 })
+        if let warming, let blank { steps.warmUp = { _ = try await warming.read(blank) } }
+        return steps
     }
 
     func answer(losesText: Bool) { held.answer(with: losesText) }
     func answer(failure: Bool) { held.answer(failure: failure) }
-    func releaseAll() { held.releaseAll() }
+    func finishWarmUp(failing: Bool = false) {
+        if failing { warming?.answer(failure: true) } else { warming?.answer(with: true) }
+    }
+    func releaseAll() {
+        held.releaseAll()
+        warming?.releaseAll()
+    }
 }
 
 /// One history folder, a panel model and stand-in readers.
@@ -825,11 +1070,11 @@ final class ReadingStage {
     private var panelOpened = false
 
     init(_ directory: URL, images: Int, liveText: LiveText = .working, ready: Bool = true, remembered: String? = nil,
-         indexed: Bool = true, autostart: Bool = true) async throws {
+         indexed: Bool = true, autostart: Bool = true, warmingUp: Bool = false) async throws {
         self.directory = directory
         store = HistoryStore(directory: directory)
         liveMode = liveText
-        preparation = PreparationStandIn(remembered: ready ? Self.build : remembered)
+        preparation = PreparationStandIn(remembered: ready ? Self.build : remembered, warmingUp: warmingUp)
         for number in 0..<images {
             guard let entry = try await store.insert(try await ImageImport.decode(.bytes(Self.picture(number: number))),
                                                      at: Date(timeIntervalSinceReferenceDate: Double(1_000 + number))) else {
@@ -844,6 +1089,11 @@ final class ReadingStage {
 
     func start(restoringAfterUpdate: Bool = false) {
         guard model == nil else { return }
+        model = PanelModel(pasteboard: board, historyStore: store, readers: readers, preparation: preparation.steps)
+        model.startHistory(restoringAfterUpdate: restoringAfterUpdate)
+    }
+
+    private var readers: TextReaders {
         let counter = liveText
         var live: (@Sendable (CGImage) async throws -> String)?
         switch liveMode {
@@ -854,9 +1104,14 @@ final class ReadingStage {
         case .hanging: live = { _ in counter.add(); try await Task.sleep(for: .seconds(86_400)); return "" }
         }
         let document = document
-        let readers = TextReaders(document: { try await document.read($0) }, liveText: live, clock: clock)
-        model = PanelModel(pasteboard: board, historyStore: store, readers: readers, preparation: preparation.steps)
-        model.startHistory(restoringAfterUpdate: restoringAfterUpdate)
+        return TextReaders(document: { try await document.read($0) }, liveText: live, clock: clock)
+    }
+
+    /// The readings of this history on their own, without a panel, for a stage made with `autostart: false`.
+    func readings() -> ImageReadings {
+        let readings = ImageReadings(store: store, readers: readers, readiness: ReaderReadiness(steps: preparation.steps, clock: clock))
+        readings.keep(Set(ids))
+        return readings
     }
 
     func open(_ index: Int, waitForText: Bool = false) async throws {
@@ -913,6 +1168,38 @@ final class ReadingStage {
         guard let png = bitmap.representation(using: .png, properties: [:]) else { throw CheckFailure("Could not encode a picture.") }
         return png
     }
+}
+
+/// A history or search lock held by a check, as another running copy would hold it.
+final class HeldLock {
+    private var descriptor: Int32
+
+    init(_ file: URL) throws {
+        descriptor = open(file.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard descriptor >= 0, flock(descriptor, LOCK_EX) == 0 else { throw CheckFailure("Could not hold \(file.lastPathComponent).") }
+    }
+
+    func release() {
+        guard descriptor >= 0 else { return }
+        flock(descriptor, LOCK_UN)
+        close(descriptor)
+        descriptor = -1
+    }
+}
+
+/// What the readings told one watcher, in order.
+@MainActor
+final class UpdateList {
+    private(set) var all: [ImageReadings.Update] = []
+    func add(_ update: ImageReadings.Update) { all.append(update) }
+}
+
+/// CPU time this process has used, in seconds.
+func processorSeconds() -> Double {
+    var usage = rusage()
+    getrusage(RUSAGE_SELF, &usage)
+    func seconds(_ time: timeval) -> Double { Double(time.tv_sec) + Double(time.tv_usec) / 1_000_000 }
+    return seconds(usage.ru_utime) + seconds(usage.ru_stime)
 }
 
 final class CallCounter: Sendable {
