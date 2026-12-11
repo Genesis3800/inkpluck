@@ -10,6 +10,7 @@ enum RingChecks {
         try await checkClicksAndPanel(directory.appending(path: "clicks"))
         try await checkBackToPreparing(directory.appending(path: "back"))
         try await checkWorkWhileRunning(directory.appending(path: "work"))
+        try await checkTranscriptWhileLoading(directory.appending(path: "transcript"))
         try await checkButtonsStayPut(directory.appending(path: "buttons"))
         try await checkLooks(directory.appending(path: "looks"))
     }
@@ -240,6 +241,52 @@ enum RingChecks {
         stage.model.copy(all: true)
         try check(stage.board.string(forType: .string) == ReadingStage.liveWords && stage.model.isPreparingImage,
                   "Copy All works while the ring runs, as soon as there is text")
+        await stage.finish()
+    }
+
+    private static func checkTranscriptWhileLoading(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 3)
+        let model = stage.model!
+        let ranges = [NSRange(location: 0, length: 5)]
+        try stage.store.saveSelection(SavedSelection(nativeText: "ALPHA", nativeRanges: ranges, mode: .transcript),
+                                      for: stage.ids[0])
+        try stage.store.saveSelection(SavedSelection(nativeText: "IMAGE", nativeRanges: ranges, mode: .transcript,
+                                                     preservesImageText: true, nativePreview: "My edit"),
+                                      for: stage.ids[1])
+        try Data("invalid".utf8).write(to: stage.folder(2).appending(path: "image.png"))
+
+        try await stage.open(0)
+        model.clearAllFragments()
+        model.undoClearFragments()
+        let restored = try stage.store.selection(for: stage.ids[0])
+        try check(restored.nativeText == "ALPHA" && restored.nativeRanges == ranges,
+                  "Undo before recognition preserves the ranges for the next reading")
+        model.clearAllFragments()
+        let cleared = try stage.store.selection(for: stage.ids[0])
+        try check(cleared.nativeRanges.isEmpty && cleared.nativeText.isEmpty, "Clear All removes pending ranges from the saved draft")
+        try await waitUntil("first reading started") { stage.document.waiting == 1 }
+        stage.document.answer(with: stage.reading(0))
+        try await waitUntil("first transcript") { model.canCopyAll }
+        try check(model.showsTranscript && model.nativeRanges.isEmpty && !model.hasSelection,
+                  "A late reading keeps the cleared transcript free of highlights")
+        model.undoClearFragments()
+        try check(model.nativeRanges == ranges && model.selectionText == "ALPHA", "Undo after recognition restores the highlight")
+
+        model.selectHistory(stage.ids[2])
+        try check(model.showsTranscript && model.result?.analysis.transcript == stage.text(0),
+                  "Choosing another image keeps the displayed transcript throughout decoding")
+        try await waitUntil("broken image rejected") { model.notice != nil }
+        try check(model.showsTranscript && model.nativeRanges == ranges && model.activeHistoryID == stage.ids[0],
+                  "A failed decode keeps the displayed transcript and its selection")
+
+        try await stage.open(1)
+        try check(model.showsTranscript && model.result?.awaitingText == true, "A saved transcript opens while its reading is pending")
+        model.changeMode(.verify)
+        try check(model.selectionText == "My edit", "Showing the image early retains the saved image selection and its edited preview")
+        try await waitUntil("second reading started") { stage.document.waiting == 1 }
+        stage.document.answer(with: stage.reading(1))
+        try await waitUntil("saved image highlight") { !model.fragments.isEmpty }
+        try check(model.selectionText == "My edit", "The image highlight recovers with the same edited preview")
         await stage.finish()
     }
 

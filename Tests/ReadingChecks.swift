@@ -10,13 +10,16 @@ enum ReadingChecks {
         try await checkFailures(directory.appending(path: "failures"))
         try await checkEmptyResults(directory.appending(path: "empty"))
         try await checkPreparation(directory.appending(path: "preparation"))
+        try await checkOpenImageAfterPreparationFailure(directory.appending(path: "failed-preparation"))
         try await checkTextInUse(directory.appending(path: "hands"))
         try await checkSharedReadings(directory.appending(path: "shared"))
         try await checkRemovalAndQuit(directory.appending(path: "removal"))
         try await checkUpdateRelaunch(directory.appending(path: "update"))
         try await checkSavedReadings(directory.appending(path: "saved"))
         try await checkOldSelections(directory.appending(path: "old"))
+        try await checkDraftAfterTemporaryReading(directory.appending(path: "draft-recovery"))
         try await checkSearchReplacement(directory.appending(path: "search"))
+        try await checkCapturedImageCatchUp(directory.appending(path: "capture-while-preparing"))
         try await checkCommandDrags(directory.appending(path: "command-drags"))
         try await checkTurns()
     }
@@ -304,6 +307,31 @@ enum ReadingChecks {
         await slowStart.finish()
     }
 
+    private static func checkOpenImageAfterPreparationFailure(_ root: URL) async throws {
+        let backup = try await ReadingStage(root.appending(path: "with-backup"), images: 1, ready: false)
+        try await backup.open(0, waitForText: true)
+        try await waitUntil("cold preparation started") { backup.preparation.tests == 1 }
+        backup.preparation.answer(failure: true)
+        try await waitUntil("ring ends after preparation fails") { !backup.model.isPreparingImage }
+        try check(backup.model.canCopyAll && backup.model.result?.analysis.transcript == ReadingStage.liveWords &&
+                  backup.model.notice == nil, "When preparation fails, the open image keeps its Live Text result")
+        await backup.finish()
+
+        let failed = try await ReadingStage(root.appending(path: "without-backup"), images: 1, liveText: .failing, ready: false)
+        try await failed.open(0)
+        try await waitUntil("both readers started") { failed.liveText.calls == 1 && failed.preparation.tests == 1 }
+        failed.preparation.answer(failure: true)
+        try await waitUntil("both failures reach the panel") { failed.model.result?.readFailed == true && !failed.model.isPreparingImage }
+        failed.model.selectHistory(failed.ids[0])
+        try await waitUntil("clicking the same image retries preparation") { failed.preparation.tests == 2 }
+        failed.preparation.answer(losesText: false)
+        try await waitUntil("retried document reader") { failed.document.waiting == 1 }
+        failed.document.answer(with: failed.reading(0))
+        try await waitUntil("retried image is ready") { failed.model.result?.fragmentMap != nil }
+        try check(failed.model.canCopyAll && failed.model.notice == nil, "Retrying the open image recovers from a failed preparation and backup")
+        await failed.finish()
+    }
+
     // MARK: Text in use when the document reader's result arrives
 
     private static func checkTextInUse(_ root: URL) async throws {
@@ -567,6 +595,45 @@ enum ReadingChecks {
         await transcript.finish()
     }
 
+    private static func checkDraftAfterTemporaryReading(_ root: URL) async throws {
+        let ranges = [NSRange(location: 0, length: 5)]
+        let draft = SavedSelection(nativeText: "ALPHA", nativeRanges: ranges, mode: .transcript, nativePreview: "Edited")
+        let backup = try await ReadingStage(root.appending(path: "backup"), images: 1)
+        try backup.store.saveSelection(draft, for: backup.ids[0])
+        try await backup.open(0)
+        backup.model.clearAllFragments()
+        try await backup.clock.pass(3)
+        try await waitUntil("fallback transcript") { backup.model.result?.usesBackup == true }
+        backup.model.undoClearFragments()
+        try check(backup.model.nativeRanges.isEmpty && backup.model.selectionText == "Edited" &&
+                  (try backup.store.selection(for: backup.ids[0])).nativeRanges == ranges,
+                  "Undo during a different fallback transcript keeps the original ranges on disk and highlights no unrelated words")
+        backup.document.answer(with: backup.reading(0))
+        try await waitUntil("document ready behind the fallback transcript") { backup.model.result?.document != nil }
+        backup.model.dismissed()
+        try check(backup.model.result?.analysis.transcript == backup.text(0) && backup.model.nativeRanges == ranges &&
+                  backup.model.selectionText == "Edited", "Switching to the document transcript restores the saved highlight and preview")
+        await backup.finish()
+
+        let failed = try await ReadingStage(root.appending(path: "failed"), images: 1, liveText: .failing)
+        try failed.store.saveSelection(draft, for: failed.ids[0])
+        try await failed.open(0)
+        try await waitUntil("reading before failure") { failed.document.waiting == 1 }
+        failed.document.answer(failure: true)
+        try await waitUntil("both readers failed with a saved draft") { failed.model.result?.readFailed == true }
+        failed.model.clearAllFragments()
+        failed.model.undoClearFragments()
+        try failed.model.prepareForUpdateRelaunch()
+        let saved = try failed.store.selection(for: failed.ids[0])
+        try check(saved.nativeRanges == ranges && saved.nativePreview == "Edited",
+                  "Clear, Undo and an update checkpoint preserve the saved highlight after both readers fail")
+        failed.model.selectHistory(failed.ids[0])
+        try await waitUntil("retry after checkpoint") { failed.document.waiting == 1 }
+        failed.document.answer(with: failed.reading(0))
+        try await waitUntil("highlight after retry") { failed.model.nativeRanges == ranges }
+        await failed.finish()
+    }
+
     // MARK: Search
 
     private static func checkSearchReplacement(_ root: URL) async throws {
@@ -581,6 +648,27 @@ enum ReadingChecks {
         stage.model.historySearch?.query = "ALPHA"
         try await waitUntil("found by the document reader's words") { stage.model.historySearch?.matches.contains(stage.ids[0]) == true }
         try check(stage.hasSavedReading(0), "The document reader's text replaces Live Text's in search, and an open search follows")
+        await stage.finish()
+    }
+
+    private static func checkCapturedImageCatchUp(_ root: URL) async throws {
+        let stage = try await ReadingStage(root, images: 0, ready: false)
+        try await waitUntil("empty history and cold reader") { stage.model.historySettingsReady && stage.preparation.tests == 1 }
+        stage.board.clearContents()
+        guard stage.board.setData(try ReadingStage.picture(number: 0), forType: .png) else { throw CheckFailure("Private pasteboard unavailable.") }
+        try await waitUntil("new image indexed with Live Text") { stage.model.historySearch?.indexedCount == 1 }
+        guard let id = stage.model.historyEntries.first?.id else { throw CheckFailure("Missing captured image.") }
+        stage.model.historySearch?.query = "LIVE"
+        try await waitUntil("Live Text matches the new image") { stage.model.historySearch?.matches.contains(id) == true }
+        stage.preparation.answer(losesText: false)
+        try await waitUntil("document reader catches up on the unopened capture") { stage.document.waiting == 1 }
+        stage.document.answer(with: stage.reading(0))
+        try await waitUntil("the new reading replaces the old search hit") { stage.model.historySearch?.matches.isEmpty == true }
+        stage.model.historySearch?.query = "ALPHA"
+        try await waitUntil("the document reader's words match") { stage.model.historySearch?.matches.contains(id) == true }
+        guard case .reading(let saved)? = try stage.store.savedReading(for: id) else { throw CheckFailure("Missing reading for the captured image.") }
+        try check(saved.text == stage.text(0) && stage.model.activeHistoryID == nil,
+                  "A screenshot captured during preparation gets a saved document reading without opening the panel")
         await stage.finish()
     }
 

@@ -189,7 +189,7 @@ final class ImageHistory {
                     await search.refreshStorageUsage()
                 case .inserted(let insertion):
                     merge(insertion)
-                    search.updateEntries(entries.map(\.id))
+                    updateReaderAndSearchEntries()
                     entriesChanged()
                     await search.refreshStorageUsage()
                 case .copyFinished(let outcome, let completion):
@@ -285,8 +285,7 @@ final class ImageHistory {
 
     private func publish(_ snapshot: HistoryStore.Snapshot) {
         entries = snapshot.entries
-        search.updateEntries(entries.map(\.id))
-        readings.keep(Set(entries.map(\.id)))
+        updateReaderAndSearchEntries()
         preferredID = snapshot.activeID
         limit = snapshot.settings.limit
         monitor?.historyLimit = limit
@@ -306,6 +305,12 @@ final class ImageHistory {
     private func updateSize(_ size: Int64, for id: UUID) {
         let previous = sizes.updateValue(size, forKey: id) ?? 0
         usedBytes += size - previous
+    }
+
+    private func updateReaderAndSearchEntries() {
+        let ids = entries.map(\.id)
+        readings.keep(Set(ids))
+        search.updateEntries(ids)
     }
 
     private func merge(_ insertion: HistoryStore.Insertion) {
@@ -334,7 +339,6 @@ final class ImageHistory {
     private func removeEntries(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
         entries.removeAll { ids.contains($0.id) }
-        readings.keep(Set(entries.map(\.id)))
         for id in ids {
             usedBytes -= sizes.removeValue(forKey: id) ?? 0
             editedSizes.removeValue(forKey: id)

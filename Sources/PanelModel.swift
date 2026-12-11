@@ -430,6 +430,7 @@ final class PanelModel {
         // Image fragments keep their edits while the transcript is open.
         if mode == .verify {
             if savedImageRanges == nil {
+                savedDraft = nil
                 selection = ""
                 nativeRanges = []
                 nativePreview = nil
@@ -487,6 +488,7 @@ final class PanelModel {
     }
 
     private func clearSelection() {
+        savedDraft = nil
         savedImageRanges = nil
         selection = ""
         nativeRanges = []
@@ -507,20 +509,16 @@ final class PanelModel {
         clearNotice()
         if mode == .verify { fragments = clearedSelection.fragments }
         restoreNativeText(clearedSelection, transcript: result.analysis.transcript)
+        if result.document == nil || result.usesBackup { savedDraft = clearedSelection }
         self.clearedSelection = nil
         restoreImageRangesIfPossible()
         saveDraft()
     }
 
     private var currentDraft: SavedSelection {
-        // Until the image's text arrives, a saved transcript selection can't be checked. Keep its ranges as they are, or the
-        // next save would erase them.
-        if let savedDraft, result?.awaitingText != false {
-            return SavedSelection(fragments: fragments, nativeText: selection, nativeRanges: savedDraft.nativeRanges, mode: mode,
-                                  preservesImageText: savedDraft.preservesImageText, nativePreview: nativePreview,
-                                  tableSelection: tableSelection)
-        }
-        return SavedSelection(fragments: fragments, nativeText: selection, nativeRanges: savedImageRanges ?? nativeRanges,
+        // A backup or failed reading can leave a saved selection without a visible highlight. Keep its original
+        // ranges until the document text arrives or the user changes the selection.
+        return SavedSelection(fragments: fragments, nativeText: selection, nativeRanges: savedImageRanges ?? savedDraft?.nativeRanges ?? nativeRanges,
                               mode: mode, preservesImageText: savedImageRanges == nil ? nil : true, nativePreview: nativePreview,
                               tableSelection: tableSelection)
     }
@@ -564,6 +562,7 @@ final class PanelModel {
         beginTextInteraction()
         clearNotice()
         clearedSelection = nil
+        savedDraft = nil
         savedImageRanges = nil
         selection = ""
         nativeRanges = []
@@ -752,10 +751,7 @@ final class PanelModel {
         mode = draft.mode
         fragments = draft.fragments
         tableSelection = draft.tableSelection
-        selection = draft.nativeText
-        nativePreview = selection.isEmpty ? nil : draft.nativePreview
-        nativeRanges = []
-        savedImageRanges = nil
+        restoreNativeText(draft, transcript: "")
         savedDraft = draft
         activeHistoryID = id
         missingDraftID = nil
@@ -843,7 +839,8 @@ final class PanelModel {
 
     /// The panel shows the transcript, also while its text is still on its way.
     var showsTranscript: Bool {
-        mode == .transcript && result != nil && (canCopyAll || result?.awaitingText == true)
+        guard mode == .transcript, let result else { return false }
+        return result.awaitingText || !result.analysis.transcript.isEmpty
     }
 
     /// Every load starts a new ring from empty, with its own times.
@@ -897,12 +894,15 @@ final class PanelModel {
         guard let reading = documentTextAfterLeaving, var current = result else { return }
         documentTextAfterLeaving = nil
         backupInUse = false
+        let draft = currentDraft
         current.analysis = Recognition(transcript: reading.text)
         current.usesBackup = false
         result = current
         // Check the transcript selection against the new text, as loading does. The saved draft keeps its ranges until the
         // user changes it, so build 28, which reads Live Text's text, still finds them.
-        nativeRanges = SavedSelection(nativeText: selection, nativeRanges: nativeRanges).trustedRanges(in: reading.text)
+        nativeRanges = draft.trustedRanges(in: reading.text)
+        savedDraft = nil
+        if restoreImageRangesIfPossible() { saveDraft() }
     }
 
     private func stopFollowingReading(keepingTableRecovery: Bool = false) {
@@ -963,6 +963,7 @@ final class PanelModel {
             return fragment
         }
         if let nativePreview { fragments.replacePreview(with: nativePreview) }
+        savedDraft = nil
         nativePreview = nil
         selection = ""
         nativeRanges = []

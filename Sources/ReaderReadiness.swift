@@ -165,7 +165,7 @@ final class ReaderReadiness {
 
     /// Whether images can be read with the document reader. Until then, Live Text stands in at once.
     private(set) var isReady: Bool
-    /// Called when the reader becomes ready, or stops being ready.
+    /// Called when readiness changes or a preparation finishes, including a failed first preparation.
     @ObservationIgnored var onChange: (() -> Void)?
 
     private let steps: Steps
@@ -254,9 +254,8 @@ final class ReaderReadiness {
 
     private func finish(ready: Bool) {
         preparing = nil
-        let changed = isReady != ready
         isReady = ready
-        if changed || ready { onChange?() }
+        onChange?()
     }
 }
 
