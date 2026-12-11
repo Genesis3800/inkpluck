@@ -47,8 +47,13 @@ enum ReadingChecks {
                   "Readings take turns, and one someone is waiting for goes before a background reading that hasn't started")
 
         let short = ReadingTurns(limit: .milliseconds(250))
-        let stuck = Task(priority: .utility) { try await short.run { try await Task.sleep(for: .seconds(30)) } }
-        try await Task.sleep(for: .milliseconds(30))
+        let stuck = Task(priority: .utility) {
+            try await short.run {
+                events.add("stuck starts")
+                try await Task.sleep(for: .seconds(30))
+            }
+        }
+        try await waitUntil("stuck reading holds the turn") { events.all.contains("stuck starts") }
         let start = ContinuousClock.now
         try await short.run { events.add("after a stuck reading") }
         let waited = ContinuousClock.now - start

@@ -340,23 +340,30 @@ enum RingChecks {
         try await stage.open(0)
         try await waitUntil("VoiceOver label") { window.hasElement(labelled: "Preparing image") }
         try check(true, "VoiceOver calls the ring “Preparing image”")
-        // Rings that started now and 3.5 s ago, drawn at once rather than waiting for the second to spin, beside one that has
-        // faded out. Reduce Motion is set either way, rather than by changing the Mac's settings.
+        // Rings that started now, 3.5 s and 12.5 s ago, drawn at once rather than waiting for them to spin, beside one that has
+        // faded out. Reduce Motion is set either way, rather than by changing the Mac's settings. The rings 3.5 s and 12.5 s in
+        // are drawn side by side, so at the same moment: 9 s is five whole pulses of a still ring, which then look the same,
+        // while spinning rings end up a tenth of a turn apart.
         let now = Date().timeIntervalSinceReferenceDate
         var faded = LoadProgress(started: now - 10, estimate: 1)
         faded.finished = now - 9
-        var none: [NSBitmapImageRep] = [], filling: [NSBitmapImageRep] = [], spinning: [NSBitmapImageRep] = [], still: [NSBitmapImageRep] = []
+        let late = [LoadProgress(started: now - 3.5, estimate: 1), LoadProgress(started: now - 12.5, estimate: 1)]
+        var none: [NSBitmapImageRep] = [], filling: [NSBitmapImageRep] = []
+        var spinning: [[NSBitmapImageRep]] = [], still: [[NSBitmapImageRep]] = []
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            none.append(try await ringDrawing(faded, appearance: appearance))
-            filling.append(try await ringDrawing(LoadProgress(started: now, estimate: 1), appearance: appearance))
-            spinning.append(try await ringDrawing(LoadProgress(started: now - 3.5, estimate: 1), appearance: appearance))
-            still.append(try await ringDrawing(LoadProgress(started: now - 3.5, estimate: 1), appearance: appearance, reducesMotion: true))
+            none.append(try await ringDrawings([faded], appearance: appearance)[0])
+            filling.append(try await ringDrawings([LoadProgress(started: now, estimate: 1)], appearance: appearance)[0])
+            spinning.append(try await ringDrawings(late, appearance: appearance))
+            still.append(try await ringDrawings(late, appearance: appearance, reducesMotion: true))
         }
-        let drawn = (0..<2).allSatisfy { differ(filling[$0], none[$0]) && differ(spinning[$0], none[$0]) && differ(spinning[$0], filling[$0]) }
-        try check(drawn && differ(none[0], none[1]) && differ(filling[0], filling[1]) && differ(spinning[0], spinning[1]) &&
+        let drawn = (0..<2).allSatisfy {
+            differ(filling[$0], none[$0]) && differ(spinning[$0][0], none[$0]) && differ(spinning[$0][0], filling[$0])
+        }
+        try check(drawn && differ(none[0], none[1]) && differ(filling[0], filling[1]) && differ(spinning[0][0], spinning[1][0]) &&
                   stage.model.isPreparingImage, "The ring is drawn while it fills and while it spins, in light and dark")
-        try check((0..<2).allSatisfy { differ(still[$0], none[$0]) && differ(still[$0], spinning[$0]) },
-                  "With Reduce Motion a ring that has run for 3.5 seconds is drawn without spinning")
+        try check((0..<2).allSatisfy {
+            differ(still[$0][0], none[$0]) && !differ(still[$0][0], still[$0][1]) && differ(spinning[$0][0], spinning[$0][1])
+        }, "With Reduce Motion the ring is drawn without spinning: it looks the same 3.5 and 12.5 seconds in, where a spinning ring has turned")
         stage.document.answer(with: stage.reading(0))
         try await waitUntil("ring gone") { stage.model.loadProgress == nil }
         try await ReadingChecks.settle(0.2)
@@ -364,11 +371,11 @@ enum RingChecks {
         await stage.finish()
     }
 
-    /// The ring alone on the panel's background, drawn at once.
-    private static func ringDrawing(_ load: LoadProgress, appearance: NSAppearance.Name,
-                                    reducesMotion: Bool = false) async throws -> NSBitmapImageRep {
-        let host = NSHostingView(rootView: ProgressRing(load: load).environment(\.ringReducesMotion, reducesMotion)
-            .padding(8).background(PanelPalette.window))
+    /// Rings alone on the panel's background, drawn at once and side by side in one view, so all at the same moment.
+    private static func ringDrawings(_ loads: [LoadProgress], appearance: NSAppearance.Name,
+                                     reducesMotion: Bool = false) async throws -> [NSBitmapImageRep] {
+        let rings = HStack(spacing: 0) { ForEach(loads, id: \.id) { ProgressRing(load: $0).padding(8) } }
+        let host = NSHostingView(rootView: rings.environment(\.ringReducesMotion, reducesMotion).background(PanelPalette.window))
         let panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: host.fittingSize),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.appearance = NSAppearance(named: appearance)
@@ -379,7 +386,14 @@ enum RingChecks {
         host.layoutSubtreeIfNeeded()
         guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw CheckFailure("Could not render the ring.") }
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        return bitmap
+        guard let whole = bitmap.cgImage else { throw CheckFailure("Could not render the rings.") }
+        let width = whole.width / loads.count
+        return try (0..<loads.count).map { index in
+            guard let ring = whole.cropping(to: CGRect(x: index * width, y: 0, width: width, height: whole.height)) else {
+                throw CheckFailure("Could not cut out a ring.")
+            }
+            return NSBitmapImageRep(cgImage: ring)
+        }
     }
 
     /// Whether two drawings of the same size differ clearly in more than a few pixels.
