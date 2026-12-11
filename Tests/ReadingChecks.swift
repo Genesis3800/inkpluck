@@ -893,6 +893,24 @@ enum ReadingChecks {
         try await settle(0.3)
         try check(trusted.document.calls == 0, "When the reader was ready at launch, such an image waits until it is opened")
         await trusted.finish()
+
+        // An earlier build saved the reading but lost the document reader's search text, so the row kept Live Text's.
+        let mismatched = try await ReadingStage(root.appending(path: "mismatched"), images: 1, ready: false, indexed: false, autostart: false)
+        _ = try mismatched.store.saveReading(mismatched.reading(0), for: mismatched.ids[0])
+        _ = try mismatched.store.saveTranscript(ReadingStage.liveWords, for: mismatched.ids[0])
+        mismatched.start()
+        guard let search = mismatched.model.historySearch else { throw CheckFailure("No search.") }
+        try await waitUntil("search rows loaded") { search.indexedCount == 1 }
+        search.query = "LIVE"
+        try await waitUntil("found by Live Text's words") { search.matches.contains(mismatched.ids[0]) }
+        try await waitUntil("check") { mismatched.preparation.tests == 1 }
+        mismatched.preparation.answer(losesText: false)
+        try await waitUntil("an open search follows the repaired row") { search.matches.isEmpty }
+        search.query = "ALPHA"
+        try await waitUntil("found by the saved reading's words") { search.matches.contains(mismatched.ids[0]) }
+        try check(mismatched.document.calls == 0,
+                  "After a preparation, a search row that holds other text than the image's saved reading gets the reading's text")
+        await mismatched.finish()
     }
 
     // MARK: Helpers

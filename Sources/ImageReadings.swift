@@ -563,31 +563,47 @@ final class ImageReadings {
 
     /// An image that got Live Text's text because the reader wasn't ready has a search row but no saved reading. If the app
     /// quit before the reader was ready, nothing else remembers it. After each preparation, every such image is read once in
-    /// the background. An image whose reading failed looks the same, which is why this waits for a preparation.
+    /// the background. An image whose reading failed looks the same, which is why this waits for a preparation. A search row
+    /// that kept Live Text's text next to a saved reading, as earlier builds could leave it, gets the reading's text.
     private func findUnreadImages() {
         guard let ids = retained else {
             unreadSearchPending = true
             return
         }
         let store = store
-        Task { [weak self] in
-            let unread = await Self.unread(among: ids, in: store)
+        // Images being read or saved now get their row with the new reading.
+        let busy = Set(jobs.keys).union(saves.keys).union(awaitingReader)
+        Task(priority: .utility) { [weak self] in
+            let found = await Self.unread(among: ids, repairingRowsExcept: busy, in: store)
             guard let self else { return }
-            for id in unread where retained?.contains(id) == true && jobs[id] == nil && !savedIDs.contains(id) {
+            for id in found.unread where retained?.contains(id) == true && jobs[id] == nil && !savedIDs.contains(id) {
                 if !awaitingReader.contains(id) { awaitingReader.append(id) }
+            }
+            for (id, text) in found.repaired where retained?.contains(id) == true {
+                onDocumentText?(id, DocumentText(text: text, searchRowSaved: true))
             }
             catchUp()
         }
     }
 
-    @concurrent private static func unread(among ids: Set<UUID>, in store: HistoryStore) async -> [UUID] {
-        guard let indexed = try? store.indexedTranscriptIDs() else { return [] }
-        return ids.intersection(indexed).filter { id in
+    @concurrent private static func unread(among ids: Set<UUID>, repairingRowsExcept busy: Set<UUID>,
+                                           in store: HistoryStore) async -> (unread: [UUID], repaired: [(UUID, String)]) {
+        guard let indexed = try? store.indexedTranscriptIDs() else { return ([], []) }
+        var unread: [UUID] = [], repaired: [(UUID, String)] = []
+        for id in ids.intersection(indexed) {
             switch try? store.savedReading(for: id) {
-            case .reading?, .newer?: false
-            case .unusable?, nil: true
+            case .reading(let reading)?:
+                guard !busy.contains(id) else { continue }
+                // A row that already holds this text is left as it is.
+                switch try? store.saveNormalizedTranscript(TranscriptIndex.normalize(reading.text), for: id, replacing: true) {
+                case .replaced?, .inserted?: repaired.append((id, reading.text))
+                case .existing?, .removed?, nil: break
+                }
+            case .newer?: break
+            case .unusable?, nil: unread.append(id)
             }
         }
+        return (unread, repaired)
     }
 
     /// Reads the images that only have Live Text's text, starting with the open one.
