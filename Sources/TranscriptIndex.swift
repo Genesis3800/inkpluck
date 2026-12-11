@@ -73,8 +73,9 @@ struct TranscriptIndex: Sendable {
         if clear {
             try discardDatabase()
         } else {
+            // A cache that can't be changed must not block removing images. Discarding it still removes their text.
             do { try Database(url).remove(ids) }
-            catch let error as Database.Failure where error.isCorrupt { try discardDatabase() }
+            catch { try discardDatabase() }
         }
     }
 

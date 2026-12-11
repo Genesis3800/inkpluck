@@ -235,6 +235,7 @@ extension HistoryChecks {
         try await checkLeftovers(pixels, directory: directory.appending(path: "leftovers"))
         try await checkInterruptedEviction(pixels, directory: directory.appending(path: "interrupted-eviction"))
         try await checkDamagedFiles(pixels, directory: directory.appending(path: "damaged-files"))
+        try await checkLockedSearchCache(pixels, directory: directory.appending(path: "locked-search"))
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.opened()
         try await wait("legacy image") { model.historySettingsReady && model.result?.fragmentMap != nil }
@@ -1070,5 +1071,29 @@ extension HistoryChecks {
             throw HistoryFailure("A small saved reading was unusable")
         }
         try expect(restored == small, "A saved reading that would expand past 64 MB is unusable, and an ordinary one still reads back")
+    }
+
+    private static func checkLockedSearchCache(_ pixels: CGImage, directory: URL) async throws {
+        let ids = try await seedArchive(pixels, directory: directory, count: 2, limit: 2)
+        let store = HistoryStore(directory: directory)
+        let database = directory.appending(path: "search-v1.sqlite")
+        func lockCache() throws {
+            for id in try store.indexedImageIDs() { _ = try store.saveTranscript("AIRWAY", for: id) }
+            try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: database.path)
+        }
+        try lockCache()
+        let newer = try await ImageImport.decode(.bytes(variant(pixels, number: 4)))
+        let captured = try? await store.insert(newer)
+        let after = try await store.snapshot()
+        try expect(captured != nil && after.entries.map(\.id) == [captured?.id, ids[1]] && !(try store.indexedTranscriptIDs()).contains(ids[0]),
+                   "A search cache that can't be changed doesn't block a capture that evicts the oldest image")
+        try lockCache()
+        let stamp = HistoryClipboardVersion(board: "fixture", boot: "fixture", version: 1)
+        let plan = HistoryChange.clearCustom(1...1).plan(for: after.entries.map(\.id))
+        let deleted = try? store.apply(plan, clipboard: stamp, requestedAt: .now)
+        let remaining = try await store.snapshot()
+        try expect(deleted == .applied && remaining.entries.map(\.id) == [ids[1]] &&
+                   (try store.searchTranscriptIDs("airway")).isEmpty,
+                   "Deleting an image works with a search cache that can't be changed, and its text is gone")
     }
 }
