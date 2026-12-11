@@ -21,6 +21,9 @@ REMOTE = f"https://github.com/{REPO}.git"
 API = f"repos/{REPO}"
 DOWNLOADS = f"https://github.com/{REPO}/releases"
 FEED = DOWNLOADS + "/latest/download/appcast.xml"
+# The website's Download button links to releases/latest/download/Inkpluck.dmg, so every release also carries its installer
+# under this fixed name. It is a second, identical copy: the update feed and build numbers use Inkpluck-<build>.dmg.
+DIRECT = "Inkpluck.dmg"
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 
@@ -324,8 +327,19 @@ def upload_asset(endpoint, file, name):
         "-H", f"Content-Type: {content_type}", "--silent")
 
 
+def asset_files(files):
+    """Each release asset's name and file: the files themselves, and the installer again under the website's fixed name."""
+    require(sum(file.suffix == ".dmg" for file in files) <= 1, "Expected one installer.")
+    assets = {file.name: file for file in files}
+    for file in files:
+        if file.suffix == ".dmg":
+            assets[DIRECT] = file
+    return assets
+
+
 def stage_draft(existing, tag, sha, files):
-    expected = {file.name: "sha256:" + digest(file) for file in files}
+    assets = asset_files(files)
+    expected = {name: "sha256:" + digest(file) for name, file in assets.items()}
     verify_target(tag, sha)
     if existing is None:
         draft = api("releases", "-X", "POST", "-f", f"tag_name={tag}", "-f", f"target_commitish={sha}",
@@ -343,10 +357,10 @@ def stage_draft(existing, tag, sha, files):
             draft = api(endpoint, "-X", "PATCH", "-f", f"tag_name={tag}", "-f", f"target_commitish={sha}")
     check_draft(draft, release_id, tag, sha)
     names = verified_assets(draft, expected)
-    for file in files:
-        if file.name in names:
+    for name, file in assets.items():
+        if name in names:
             continue
-        upload_asset(endpoint, file, file.name)
+        upload_asset(endpoint, file, name)
         draft = api(endpoint)
         check_draft(draft, release_id, tag, sha)
         names = verified_assets(draft, expected)
@@ -359,12 +373,15 @@ def replace_draft(existing, tag, sha, files):
     """Put newer files in a populated draft. The old ones stay until the new ones are verified."""
     release_id = existing["id"]
     endpoint = f"releases/{release_id}"
-    expected = {file.name: "sha256:" + digest(file) for file in files}
+    expected = {name: "sha256:" + digest(file) for name, file in asset_files(files).items()}
     installer = next(file for file in files if file.suffix == ".dmg")
     build = int(installer.stem.removeprefix("Inkpluck-"))
     previous = {asset["name"]: asset for asset in existing["assets"]}
     previous_feeds = {asset["digest"] for name, asset in previous.items()
                       if name in ("appcast.xml", "appcast-old.xml") and asset.get("digest")}
+    # The website's copy may still be the old installer's until it is swapped below. Anything else is someone else's.
+    installers = {expected[installer.name]} | {asset["digest"] for name, asset in previous.items()
+                                               if re.fullmatch(r"Inkpluck-([0-9]+)\.dmg", name) and asset.get("digest")}
 
     def assets():
         draft = api(endpoint)
@@ -379,6 +396,8 @@ def replace_draft(existing, tag, sha, files):
                     original = previous.get(name)
                     require(original and (original["id"], original["digest"]) == (asset["id"], asset["digest"]),
                             f"Another writer changed draft installer {name}.")
+            elif name == DIRECT:
+                require(asset.get("digest") in installers, f"Unexpected asset {name}; existing assets were preserved.")
             elif name == "appcast-new.xml":
                 require(asset["digest"] == expected.get("appcast.xml"), "Another replacement has a staged update feed.")
             else:
@@ -418,6 +437,14 @@ def replace_draft(existing, tag, sha, files):
             rename(current[file.name], backup)
             rename(current[name], file.name)
     current = assets()
+    if current.get(DIRECT, {}).get("digest") != expected[DIRECT]:
+        # Names are unique in a release, so the old copy goes first. A draft is private: the website's link keeps serving
+        # the published release meanwhile.
+        if DIRECT in current:
+            delete(current[DIRECT])
+        upload_asset(endpoint, installer, DIRECT)
+        current = assets()
+        require(current.get(DIRECT, {}).get("digest") == expected[DIRECT], f"GitHub stored {DIRECT} incorrectly.")
     require(all(current.get(name, {}).get("digest") == value for name, value in expected.items()), "GitHub asset verification failed.")
     # GitHub may substitute its internal untagged-* name when a draft edit omits tag_name.
     draft = api(endpoint, "-X", "PATCH", "-f", f"tag_name={tag}", "-f", f"target_commitish={sha}")

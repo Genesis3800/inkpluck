@@ -235,17 +235,77 @@ class ReleaseChecks(unittest.TestCase):
             feed.write_bytes(b"feed")
             installer = dict(name=dmg.name, digest="sha256:" + release.digest(dmg), state="uploaded")
             appcast = dict(name=feed.name, digest="sha256:" + release.digest(feed), state="uploaded")
-            partial = dict(record(), assets=[installer])
-            complete = dict(partial, assets=[installer, appcast], html_url="draft-url")
-            with patch.object(release, "verify_target"), patch.object(release, "run") as run, \
-                    patch.object(release, "api", side_effect=[partial, complete]) as api:
-                self.assertEqual(release.stage_draft(partial, "v0.8.1", "old", [dmg, feed]), "draft-url")
-            self.assertEqual([entry.args for entry in api.call_args_list], [("releases/42",), ("releases/42",)])
-            run.assert_called_once_with(
-                "gh", "api", "--hostname", "github.com",
-                "https://uploads.github.com/repos/Genesis3800/inkpluck/releases/42/assets?name=appcast.xml",
-                "-X", "POST", "--input", feed, "-H", "Content-Type: application/xml", "--silent",
-            )
+            copy = dict(installer, name="Inkpluck.dmg")
+            for missing, present, name, file, kind in [
+                (appcast, [installer, copy], "appcast.xml", feed, "application/xml"),
+                (copy, [installer, appcast], "Inkpluck.dmg", dmg, "application/octet-stream"),
+            ]:
+                partial = dict(record(), assets=present)
+                complete = dict(partial, assets=present + [missing], html_url="draft-url")
+                with self.subTest(missing=name), patch.object(release, "verify_target"), patch.object(release, "run") as run, \
+                        patch.object(release, "api", side_effect=[partial, complete]) as api:
+                    self.assertEqual(release.stage_draft(partial, "v0.8.1", "old", [dmg, feed]), "draft-url")
+                self.assertEqual([entry.args for entry in api.call_args_list], [("releases/42",), ("releases/42",)])
+                run.assert_called_once_with(
+                    "gh", "api", "--hostname", "github.com",
+                    f"https://uploads.github.com/repos/Genesis3800/inkpluck/releases/42/assets?name={name}",
+                    "-X", "POST", "--input", file, "-H", f"Content-Type: {kind}", "--silent",
+                )
+
+    def test_stage_draft_refuses_a_different_website_copy_before_any_upload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dmg, feed = [Path(directory) / name for name in ("Inkpluck-17.dmg", "appcast.xml")]
+            dmg.write_bytes(b"installer")
+            feed.write_bytes(b"feed")
+            installer = dict(name=dmg.name, digest="sha256:" + release.digest(dmg), state="uploaded")
+            draft = dict(record(), assets=[installer, dict(name="Inkpluck.dmg", digest="sha256:other", state="uploaded")])
+            with patch.object(release, "verify_target"), patch.object(release, "api", return_value=draft), \
+                    patch.object(release, "run") as run, self.assertRaisesRegex(release.ReleaseError, "Inkpluck.dmg"):
+                release.stage_draft(draft, "v0.8.1", "old", [dmg, feed])
+            run.assert_not_called()
+
+    def test_asset_files_add_the_website_copy_of_the_installer_only(self):
+        dmg, feed = Path("Inkpluck-17.dmg"), Path("appcast.xml")
+        self.assertEqual(release.asset_files([dmg, feed]), {"Inkpluck-17.dmg": dmg, "appcast.xml": feed, "Inkpluck.dmg": dmg})
+        self.assertEqual(release.asset_files([feed]), {"appcast.xml": feed})
+        self.assertEqual(release.asset_files([]), {})
+        with self.assertRaisesRegex(release.ReleaseError, "one installer"):
+            release.asset_files([dmg, Path("Inkpluck-18.dmg")])
+
+    def test_new_draft_survives_an_interruption_at_every_github_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dmg, feed = [Path(directory) / name for name in ("Inkpluck-17.dmg", "appcast.xml")]
+            dmg.write_bytes(b"installer")
+            feed.write_bytes(b"feed")
+            final = {dmg.name: "sha256:" + release.digest(dmg), feed.name: "sha256:" + release.digest(feed),
+                     "Inkpluck.dmg": "sha256:" + release.digest(dmg)}
+            stop_after = 0
+            while True:
+                github = Draft({}, stop_after)
+                github.target = "new"
+                with self.subTest(stop_after=stop_after), patch.object(release, "verify_target"), \
+                        patch.object(release, "api", side_effect=github.api), patch.object(release, "run", side_effect=github.run):
+                    try:
+                        release.stage_draft(github.release(), "v1.0.0", "new", [dmg, feed])
+                        interrupted = False
+                    except InterruptedError:
+                        interrupted = True
+                        # The website's copy never arrives before its installer.
+                        self.assertTrue("Inkpluck.dmg" not in github.assets or dmg.name in github.assets)
+                        github.remaining = None
+                        release.stage_draft(github.release(), "v1.0.0", "new", [dmg, feed])
+                self.assertEqual(github.assets, final)
+                if not interrupted:
+                    break
+                stop_after += 1
+            self.assertEqual(stop_after, 3)
+
+    def test_build_numbers_ignore_the_website_copy(self):
+        published = dict(record("v1.0.0", draft=False), assets=[{"name": "Inkpluck-33.dmg"}, {"name": "Inkpluck.dmg"}])
+        self.assertEqual(release.release_plan("1.0.1", [published], 33), (None, 34))
+        draft = dict(record("v1.0.1"), assets=[{"name": "Inkpluck-34.dmg"}, {"name": "Inkpluck.dmg"}])
+        self.assertEqual(release.release_plan("1.0.1", [published, draft], 33), (draft, 34))
+        self.assertEqual(release.release_plan("1.0.1", [published, draft], 35, replace=True), (draft, 35))
 
     def test_refuses_wrong_id_or_tag_before_upload(self):
         existing = record()
@@ -262,6 +322,9 @@ class ReleaseChecks(unittest.TestCase):
         draft["assets"] = [dict(name="appcast.xml", state="starter", size=0, digest=None)]
         with self.assertRaisesRegex(release.ReleaseError, "Remove that empty asset"):
             release.verified_assets(draft, {"appcast.xml": "sha256:expected"})
+        draft["assets"] = [dict(name="Inkpluck.dmg", state="starter", size=0, digest=None)]
+        with self.assertRaisesRegex(release.ReleaseError, "empty upload for Inkpluck.dmg"):
+            release.verified_assets(draft, {"Inkpluck-17.dmg": "sha256:expected", "Inkpluck.dmg": "sha256:expected"})
 
     def test_refuses_to_retarget_public_or_populated_release(self):
         for existing in [record(draft=False), record(build=17)]:
@@ -283,28 +346,33 @@ class ReleaseChecks(unittest.TestCase):
             dmg, feed = [Path(directory) / name for name in ("Inkpluck-26.dmg", "appcast.xml")]
             dmg.write_bytes(b"new installer")
             feed.write_bytes(b"new feed")
-            stop_after = 0
-            while True:
-                github = Draft({"Inkpluck-25.dmg": "sha256:old-installer", "appcast.xml": "sha256:old-feed"}, stop_after)
-                with patch.object(release, "verify_target"), patch.object(release, "api", side_effect=github.api), \
-                        patch.object(release, "run", side_effect=github.run):
-                    try:
-                        release.replace_draft(github.release(), "v1.0.0", "new", [dmg, feed])
-                        interrupted = False
-                    except InterruptedError:
-                        interrupted = True
-                        # At least one complete old or new pair must still be in the draft.
-                        kept = set(github.assets.values())
-                        self.assertTrue({"sha256:old-installer", "sha256:old-feed"} <= kept or
-                                        {"sha256:" + release.digest(file) for file in (dmg, feed)} <= kept)
-                        github.remaining = None
-                        release.replace_draft(github.release(), "v1.0.0", "new", [dmg, feed])
-                self.assertEqual(github.assets, {file.name: "sha256:" + release.digest(file) for file in (dmg, feed)})
-                self.assertEqual(github.target, "new")
-                if not interrupted:
-                    break
-                stop_after += 1
-            self.assertGreaterEqual(stop_after, 7)
+            new = {file.name: "sha256:" + release.digest(file) for file in (dmg, feed)}
+            for start, writes in (({}, 8), ({"Inkpluck.dmg": "sha256:old-installer"}, 9)):
+                stop_after = 0
+                while True:
+                    github = Draft({"Inkpluck-25.dmg": "sha256:old-installer", "appcast.xml": "sha256:old-feed", **start},
+                                   stop_after)
+                    with self.subTest(start=start, stop_after=stop_after), patch.object(release, "verify_target"), \
+                            patch.object(release, "api", side_effect=github.api), patch.object(release, "run", side_effect=github.run):
+                        try:
+                            release.replace_draft(github.release(), "v1.0.0", "new", [dmg, feed])
+                            interrupted = False
+                        except InterruptedError:
+                            interrupted = True
+                            # At least one complete old or new pair must still be in the draft.
+                            kept = set(github.assets.values())
+                            self.assertTrue({"sha256:old-installer", "sha256:old-feed"} <= kept or set(new.values()) <= kept)
+                            # The website's copy is missing or a copy of an installer that is still in the draft.
+                            installers = {value for name, value in github.assets.items() if name.startswith("Inkpluck-")}
+                            self.assertTrue("Inkpluck.dmg" not in github.assets or github.assets["Inkpluck.dmg"] in installers)
+                            github.remaining = None
+                            release.replace_draft(github.release(), "v1.0.0", "new", [dmg, feed])
+                    self.assertEqual(github.assets, dict(new, **{"Inkpluck.dmg": new[dmg.name]}))
+                    self.assertEqual(github.target, "new")
+                    if not interrupted:
+                        break
+                    stop_after += 1
+                self.assertEqual(stop_after, writes)
 
     def test_replacement_refuses_public_releases_and_reused_build_numbers(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -346,12 +414,14 @@ class ReleaseChecks(unittest.TestCase):
             dmg, feed = [Path(directory) / name for name in ("Inkpluck-26.dmg", "appcast.xml")]
             dmg.write_bytes(b"new installer")
             feed.write_bytes(b"new feed")
-            for change in ("appcast-new.xml", "appcast.xml", "target"):
+            for change in ("appcast-new.xml", "appcast.xml", "Inkpluck.dmg", "Inkpluck.dmg at the start", "target"):
                 github = Draft({"Inkpluck-25.dmg": "sha256:old-installer", "appcast.xml": "sha256:old-feed"})
+                if change == "Inkpluck.dmg at the start":
+                    github.assets["Inkpluck.dmg"] = "sha256:someone-else"
                 before = github.release()
                 if change == "target":
                     github.target = "someone-else"
-                else:
+                elif change != "Inkpluck.dmg at the start":
                     github.assets[change] = "sha256:someone-else"
                 with self.subTest(change=change), patch.object(release, "verify_target"), \
                         patch.object(release, "api", side_effect=github.api), patch.object(release, "run") as run, \
