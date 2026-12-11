@@ -985,7 +985,7 @@ extension HistoryChecks {
         try expect(cleared == .applied && (try names()) == ["index.json"], "Clear History also removes staging and removal leftovers")
     }
 
-    /// Deleting an evicted image stops partway, as after a crash, at a folder that can't be emptied.
+    /// Deleting an evicted image stops partway at a folder that can't be emptied, after it was renamed for removal.
     private static func checkInterruptedEviction(_ pixels: CGImage, directory: URL) async throws {
         let ids = try await seedArchive(pixels, directory: directory, count: 1, limit: 1)
         let files = FileManager.default
@@ -1001,13 +1001,15 @@ extension HistoryChecks {
         defer { unstick() }
         let store = HistoryStore(directory: directory)
         let newer = try await ImageImport.decode(.bytes(variant(pixels, number: 3)))
-        let failed = (try? await store.insert(newer)) == nil
+        // The image was saved, so no error notice may show, and the sidebar must drop the evicted row.
+        let saved = try? await store.capture(newer, at: Date(), promoteExisting: true, automaticClipboard: nil, submittedAt: .now)
         unstick()
         let after = try await store.snapshot()
         let names = try files.contentsOfDirectory(atPath: directory.path)
-        try expect(failed && after.entries.count == 1 && after.entries[0].id != ids[0] && after.entries[0].thumbnail != nil &&
+        try expect(saved != nil && saved?.evicted == [ids[0]] && after.entries.count == 1 && after.entries[0].id == saved?.entry.id &&
+                   after.entries[0].thumbnail != nil &&
                    !names.contains("entry-\(ids[0])") && !names.contains { $0.hasPrefix("removing-") },
-                   "An eviction stopped partway keeps the new image and drops the half-deleted one")
+                   "An eviction stopped partway saves the new image without an error and drops the half-deleted one")
     }
 
     private static func checkDamagedFiles(_ pixels: CGImage, directory: URL) async throws {

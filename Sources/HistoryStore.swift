@@ -430,12 +430,19 @@ final class HistoryStore: Sendable {
             let settings = index.settings
             try commit(&index, removing: evicted, settings: settings, clearing: false, addedID: record.id)
         } catch {
-            // The durable intent may already own the new image after an interrupted final
-            // index write. Only discard it when recovery confirms that it was not committed.
-            if let existing = try? readIndex(), !existing.entries.contains(where: { $0.id == record.id }) {
+            // The durable intent may already own the new image after an interrupted final index write, or after
+            // every evicted folder was renamed but one couldn't be emptied. Only report a failure when recovery
+            // confirms that the new image was not committed.
+            guard let existing = try? readIndex() else { throw error }
+            guard existing.entries.contains(where: { $0.id == record.id }) else {
                 try? FileManager.default.removeItem(at: destination)
+                throw error
             }
-            throw error
+            // Recovery kept it only once every evicted image was removed. A later sweep removes the removing- leftover.
+            index = existing
+            cachedThumbnails.withLock { cache in
+                for id in evicted { cache.removeValue(forKey: id) }
+            }
         }
         if let version = try? fileVersion(of: thumbnailURL(record.id)) {
             cachedThumbnails.withLock { $0[record.id] = CachedThumbnail(version: version, image: thumbnail) }
