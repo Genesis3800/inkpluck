@@ -454,12 +454,71 @@ struct FragmentCopyChecks {
             throw CheckFailure("Missing stand-in line ranges.")
         }
         let model = stage.model!
+        guard let be = map.span(in: 6..<8) else { throw CheckFailure("Missing BE in BETA.") }
+        model.commitFragment(alpha, additive: false)
+        model.commitFragment(be, additive: true)
+        model.commitFragment(line, additive: true)
+        try check(model.removeNewestSelection() && model.selectionText == "ALPHABE",
+                  "Deleting a bridge removes its unboxed space along with its visible letters")
+        try check(model.restoreRemovedSelection() && model.selectionText == "ALPHA BETA",
+                  "Undo restores both the space and letters of the bridge")
+        let savedPreview = model.previewSnapshot
+        model.editCopyPreview("XBETA", replacing: NSRange(location: 0, length: 6))
+        model.restorePreview(savedPreview)
+        try check(model.removeNewestSelection() && model.selectionText == "ALPHABE" && model.restoreRemovedSelection(),
+                  "Undo of a preview edit restores which drag owns the unboxed space")
+        model.editCopyPreview("Alpha•BETA", replacing: NSRange(location: 0, length: 6))
+        try check(model.removeNewestSelection() && model.selectionText == "AlphaBE",
+                  "Deleting an edited bridge retains the edited word and removes the edited separator")
+        try check(model.restoreRemovedSelection() && model.selectionText == "Alpha•BETA",
+                  "Undo restores the user's edit to the joined separator")
+
         model.commitFragment(beta, additive: false)
         model.commitFragment(alpha, additive: true)
         model.commitFragment(line, additive: true)
         model.commitFragment(line, additive: true)
         try check(model.fragments.count == 2 && model.selectionText == "ALPHA BETA",
                   "Joining words keeps their unboxed space exactly once without an extra highlight")
+        try check(model.removeNewestSelection() && model.selectionText == "BETAALPHA",
+                  "Deleting a whitespace-only drag restores both words in the original gesture order")
+        try check(model.restoreRemovedSelection() && model.selectionText == "ALPHA BETA",
+                  "Undo restores the whitespace-only drag and its joined order")
+
+        guard let t = map.span(in: 8..<9) else { throw CheckFailure("Missing T.") }
+        model.commitFragment(t, additive: false)
+        model.commitFragment(be, additive: true)
+        model.commitFragment(alpha, additive: true)
+        let alphaID = model.fragments[2].id
+        model.commitFragment(line, additive: true)
+        model.removeFragment(alphaID)
+        try check(model.removeNewestSelection() && model.selectionText == "TBE",
+                  "Deleting a bridge with visible letters restores order after its whitespace-bearing highlight was removed")
+        try check(model.restoreRemovedSelection() && model.selectionText == "BETA" &&
+                  model.restoreRemovedSelection() && model.selectionText == "ALPHA BETA",
+                  "Undo restores the surviving bridge and then its independently removed highlight")
+
+        guard let spacedB = map.span(in: 5..<7) else { throw CheckFailure("Missing space and B.") }
+        model.commitFragment(alpha, additive: false)
+        model.commitFragment(beta, additive: true)
+        model.commitFragment(line, additive: true)
+        try check(model.removeNewestSelection(), "Delete removes the space between two words in reading order")
+        model.commitFragment(spacedB, additive: true)
+        try check(!model.restoreRemovedSelection() && model.selectionText == "ALPHA BETA",
+                  "Undo can't duplicate a removed separator that a new drag reclaimed from the opposite word")
+
+        // B, D, C, A: both members of the lower line lie between the upper line's words.
+        guard let lowerLine = map.span(in: 11..<21) else { throw CheckFailure("Missing lower line.") }
+        model.commitFragment(beta, additive: false)
+        model.commitFragment(secondBeta, additive: true)
+        model.commitFragment(secondAlpha, additive: true)
+        model.commitFragment(alpha, additive: true)
+        let interleaved = model.fragments.map(\.id)
+        model.commitFragment(line, additive: true)
+        try check(model.removeNewestSelection() && model.fragments.map(\.id) == interleaved,
+                  "Deleting the upper bridge restores its words on either side of the lower ones")
+        model.commitFragment(lowerLine, additive: true)
+        try check(model.restoreRemovedSelection() && model.fragments.map(\.id) == [interleaved[3], interleaved[0], interleaved[2], interleaved[1]],
+                  "Undo rejoins the upper line without reversing a new, independently joined lower line")
 
         model.commitFragment(secondAlpha, additive: false)
         model.editCopyPreview("Edited")
@@ -480,6 +539,12 @@ struct FragmentCopyChecks {
         reopened.model.commitFragment(bridge, additive: true)
         try check(reopened.model.fragments.map(\.id) == expectedIDs && reopened.model.selectionText == "ALPHA BETA\nEditedBETA",
                   "The joined newline and its neighbouring edits survive relaunch and a repeated connecting drag")
+        try check(reopened.model.removeNewestSelection() && reopened.model.fragments.map(\.id) == ids &&
+                  reopened.model.selectionText == "EditedBETAALPHA BETA",
+                  "Deleting a saved cross-line bridge restores original order and preserves earlier edits")
+        try check(reopened.model.restoreRemovedSelection() && reopened.model.fragments.map(\.id) == expectedIDs &&
+                  reopened.model.selectionText == "ALPHA BETA\nEditedBETA",
+                  "Undo after relaunch restores the newline and preserves both the joined order and earlier edits")
         await reopened.finish()
     }
 }

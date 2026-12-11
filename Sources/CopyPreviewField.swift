@@ -33,12 +33,14 @@ private struct PreviewSource: Equatable {
     let image: ObjectIdentifier?
     let mode: ResultViewMode
     let fragmentIDs: [UUID]
+    let joinedDrags: [Int]
     let ranges: [NSRange]
 
     @MainActor init(_ model: PanelModel) {
         image = model.result.map { ObjectIdentifier($0.image) }
         mode = model.mode
         fragmentIDs = model.fragments.map(\.id)
+        joinedDrags = model.previewJoinDrags
         ranges = model.nativeRanges
     }
 }
@@ -122,7 +124,9 @@ private final class PreviewTextView: NSTextView {
         // caret stays. Undo stays only if the pieces are the same, since each undo step restores their boundaries.
         let keepsCaret = self.source.map { $0.image == source.image && $0.mode == source.mode } == true &&
             string.utf8.elementsEqual(text.utf8)
-        if !keepsCaret || self.source?.fragmentIDs != source.fragmentIDs { textUndo.removeAllActions() }
+        if !keepsCaret || self.source?.fragmentIDs != source.fragmentIDs || self.source?.joinedDrags != source.joinedDrags {
+            textUndo.removeAllActions()
+        }
         self.source = source
         synchronizedText = text
         editRange = nil
@@ -164,7 +168,7 @@ private final class PreviewTextView: NSTextView {
     }
 
     private func recordUndo(_ model: PanelModel, selection: NSRange) {
-        let parts = model.previewParts
+        let snapshot = model.previewSnapshot
         // AppKit supplies one committed edit per didChangeText, even in an accessory window
         // without the event grouping of a document-based Edit menu.
         let beginsGroup = !textUndo.isUndoing && !textUndo.isRedoing
@@ -173,7 +177,7 @@ private final class PreviewTextView: NSTextView {
         textUndo.registerUndo(withTarget: self) { view in
             guard view.hasCurrentSource() else { return }
             view.recordUndo(model, selection: view.selectedRange())
-            model.restorePreviewParts(parts)
+            model.restorePreview(snapshot)
             view.synchronizedText = model.selectionText
             view.string = view.synchronizedText
             view.setSelectedRange(selection)

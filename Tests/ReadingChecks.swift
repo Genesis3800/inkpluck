@@ -8,6 +8,8 @@ import Synchronization
 enum ReadingChecks {
     static func run(directory: URL) async throws {
         try await checkDocumentTimes(directory.appending(path: "times"))
+        try await checkRetryOrder(directory.appending(path: "retry-first"), retryFirst: true)
+        try await checkRetryOrder(directory.appending(path: "retry-last"), retryFirst: false)
         try await checkFailures(directory.appending(path: "failures"))
         try await checkEmptyResults(directory.appending(path: "empty"))
         try await checkPreparation(directory.appending(path: "preparation"))
@@ -170,7 +172,62 @@ enum ReadingChecks {
         never.document.answer(with: never.reading(0), index: 0)
         try await waitUntil("late result") { never.model.result?.fragmentMap != nil && never.hasSavedReading(0) }
         try check(never.model.result?.analysis.transcript == never.text(0), "A reading that finishes after its time limit is still used")
+        never.document.answer(failure: true)
+        try await settle()
+        try check(try never.store.searchTranscriptIDs(TranscriptIndex.normalize(never.text(0))).contains(never.ids[0]) &&
+                  never.model.result?.analysis.transcript == never.text(0),
+                  "A failed retry keeps an earlier late success in the editor and search")
         await never.finish()
+    }
+
+    private static func checkRetryOrder(_ root: URL, retryFirst: Bool) async throws {
+        let stage = try await ReadingStage(root, images: 2)
+        try await stage.open(0)
+        try await stage.clock.pass(3)
+        try await waitUntil("backup for timed-out image") { stage.model.canCopyAll }
+        try await stage.clock.pass(117)
+        try await settle()
+        try await stage.open(1)
+        stage.document.answer(with: stage.reading(1), width: stage.width(1))
+        try await waitUntil("second image ready") { stage.model.result?.fragmentMap != nil }
+        try await stage.open(0)
+        try await waitUntil("overlapping retry") { stage.document.waiting == 2 }
+
+        let id = stage.ids[0]
+        let old = stage.reading(0)
+        var fresh = old
+        fresh.text = "FRESH TEXT"
+        fresh.lines[0].text = fresh.text
+        @MainActor func cached() throws -> TextReading? {
+            guard case .reading(let value)? = try stage.store.savedReading(for: id) else { return nil }
+            return value
+        }
+        if retryFirst {
+            stage.document.answer(with: fresh, index: 1)
+            try await waitUntil("successful retry on disk") { (try? cached()) == fresh }
+            stage.document.answer(with: old)
+            try await settle()
+            try check(try cached() == fresh && stage.model.result?.analysis.transcript == fresh.text,
+                      "A timed-out reading finishing last keeps the successful retry in the editor and on disk")
+        } else {
+            stage.document.answer(with: old)
+            try await waitUntil("late first success on disk") { (try? cached()) == old }
+            guard let span = stage.model.result?.fragmentMap?.span(in: 0..<5) else { throw CheckFailure("No provisional text to select.") }
+            stage.model.commitFragment(span, additive: false)
+            stage.model.editCopyPreview("Keep my edit")
+            stage.document.answer(with: fresh)
+            try await waitUntil("retry replaces earlier success") { (try? cached()) == fresh }
+            try check(stage.model.selectionText == "Keep my edit",
+                      "A retry finishing after earlier usable text preserves the open selection's edit")
+        }
+        try check(try stage.store.searchTranscriptIDs(TranscriptIndex.normalize(fresh.text)).contains(id) &&
+                  !stage.store.searchTranscriptIDs(TranscriptIndex.normalize(old.text)).contains(id),
+                  "Search indexes only the successful retry after the earlier reading finishes")
+        try await stage.open(1, waitForText: true)
+        try await stage.open(0, waitForText: true)
+        try check(stage.model.result?.analysis.transcript == fresh.text && stage.document.calls == 3,
+                  "Reopening the screenshot uses the successful retry without reading it again")
+        await stage.finish()
     }
 
     // MARK: Failures
@@ -560,7 +617,7 @@ enum ReadingChecks {
     }
 
     private static func checkSaveOrder(_ root: URL) async throws {
-        let stage = try await ReadingStage(root, images: 1, autostart: false)
+        let stage = try await ReadingStage(root, images: 2, autostart: false)
         let readings = stage.readings()
         let id = stage.ids[0]
         let updates = UpdateList()
@@ -572,17 +629,37 @@ enum ReadingChecks {
         stage.document.answer(with: stage.reading(0))
         try await waitUntil("result before the save", timeout: .seconds(5)) { updates.all == [.document(stage.reading(0))] }
         try check(!stage.hasSavedReading(0), "The panel gets a reading before it is saved")
+        let box = CGRect(x: 10, y: 10, width: 50, height: 20)
+        let table = DocumentTable(id: "legacy", rows: [["Cell"]], bounds: box, rowBounds: [box], columnBounds: [box])
         var recovered = stage.reading(0)
-        recovered.text = "RECOVERED TABLES"
-        let replacing = Task { await readings.replaceSaved(recovered, for: id) }
+        recovered.tables = [table]
+        let replacing = Task { await readings.saveRecoveredTables([table], replacing: [], for: id) }
         try await settle()
         lock.release()
-        await replacing.value
+        try check(await replacing.value, "Table recovery still belongs to the reading that requested it")
         // Give a first save that didn't wait its turn the time to land.
         try await settle(0.3)
         guard case .reading(let saved)? = try stage.store.savedReading(for: id) else { throw CheckFailure("No saved reading.") }
         try check(saved == recovered, "Replacing a saved reading waits for the image's first save, so that save can't overwrite it")
         readings.stopWatching(id)
+
+        // The table lookup started against an earlier layout, then a fresh reading arrived before the lookup finished.
+        let retryID = stage.ids[1]
+        readings.watch(retryID, pixels: try await stage.store.image(for: retryID)) { _ in }
+        try await waitUntil("fresh reading running") { stage.document.waiting == 1 }
+        stage.document.answer(with: stage.reading(1))
+        try await waitUntil("fresh layout saved") { stage.hasSavedReading(1) }
+        let stillCurrent = await readings.saveRecoveredTables([], replacing: [table], for: retryID)
+        guard case .reading(let kept)? = try stage.store.savedReading(for: retryID) else { throw CheckFailure("Missing fresh layout.") }
+        try check(!stillCurrent && kept == stage.reading(1),
+                  "Delayed table recovery from an earlier layout cannot replace a newer saved reading")
+        var merged = stage.reading(1)
+        merged.tables = [table]
+        let restored = await readings.saveRecoveredTables([table], replacing: [], for: retryID)
+        guard case .reading(let patched)? = try stage.store.savedReading(for: retryID) else { throw CheckFailure("Missing merged layout.") }
+        try check(try restored && patched == merged && stage.store.searchTranscriptIDs(TranscriptIndex.normalize(merged.text)).contains(retryID),
+                  "A compatible legacy table keeps its identity while the newer OCR text, letter positions and search survive")
+        readings.stopWatching(retryID)
         await stage.finish()
     }
 

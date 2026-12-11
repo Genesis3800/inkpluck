@@ -57,8 +57,9 @@ final class PanelModel {
     private(set) var notice: String?
     private(set) var fragments: [SelectedFragment] = []
     private(set) var tableSelection: TableSelection?
+    @ObservationIgnored private var joins: [FragmentJoin] = []
     private var clearedSelection: SavedSelection?
-    private var previewBeforeJoining: [String]?
+    private var previewBeforeJoining: PreviewSnapshot?
     private(set) var selection = ""
     private var nativePreview: String?
     private(set) var nativeRanges: [NSRange] = []
@@ -108,8 +109,12 @@ final class PanelModel {
     /// A selection that Delete or Remove took away, which ⌘Z puts back.
     private enum Removal {
         /// The pieces, each with the piece it comes before in the copy order (none at the end).
-        case fragments([(before: UUID?, fragment: SelectedFragment)])
+        case fragments([(before: UUID?, fragment: SelectedFragment)], join: RemovedJoin? = nil)
         case rows(Set<Int>, drags: [Int: Int])
+    }
+    private struct RemovedJoin {
+        let join: FragmentJoin
+        let spaces: [String]
     }
     /// The open image's removals, newest last.
     @ObservationIgnored private var removals: [Removal] = []
@@ -504,7 +509,7 @@ final class PanelModel {
         selection = ""
         nativeRanges = []
         nativePreview = nil
-        if mode == .verify { fragments.removeAll() }
+        if mode == .verify { fragments.removeAll(); joins.removeAll() }
         saveDraft()
     }
 
@@ -518,7 +523,10 @@ final class PanelModel {
     func undoClearFragments() {
         guard case .idle = phase, let clearedSelection, clearedSelection.mode == mode, let result else { return }
         clearNotice()
-        if mode == .verify { fragments = clearedSelection.fragments }
+        if mode == .verify {
+            fragments = clearedSelection.fragments
+            joins = clearedSelection.joins ?? []
+        }
         restoreNativeText(clearedSelection, transcript: result.analysis.transcript)
         if result.document == nil || result.usesBackup { savedDraft = clearedSelection }
         self.clearedSelection = nil
@@ -529,7 +537,14 @@ final class PanelModel {
     private var currentDraft: SavedSelection {
         // A backup or failed reading can leave a saved selection without a visible highlight. Keep its original
         // ranges until the document text arrives or the user changes the selection.
-        return SavedSelection(fragments: fragments, nativeText: selection, nativeRanges: savedImageRanges ?? savedDraft?.nativeRanges ?? nativeRanges,
+        let visible = joins.isEmpty ? [] : Set(fragments.map(\.id))
+        let visibleDrags = joins.isEmpty ? [] : Set(fragments.compactMap(\.drag))
+        let savedJoins = joins.compactMap { join -> FragmentJoin? in
+            var saved = join
+            saved.spaces.removeAll { !visible.contains($0.owner) }
+            return saved.spaces.isEmpty && !visibleDrags.contains(join.drag) ? nil : saved
+        }
+        return SavedSelection(fragments: fragments, joins: savedJoins.isEmpty ? nil : savedJoins, nativeText: selection, nativeRanges: savedImageRanges ?? savedDraft?.nativeRanges ?? nativeRanges,
                               mode: mode, preservesImageText: savedImageRanges == nil ? nil : true, nativePreview: nativePreview,
                               tableSelection: tableSelection)
     }
@@ -561,10 +576,12 @@ final class PanelModel {
         let drag = nextDrag
         let updated: [SelectedFragment]
         var group: [UUID] = []
+        var join: FragmentJoin?
         if additive {
             guard let combined = adding(span, in: map, drag: drag) else { return }
             updated = combined.fragments
             group = combined.group
+            join = combined.join
         } else {
             updated = [SelectedFragment(span, drag: drag)]
         }
@@ -580,10 +597,12 @@ final class PanelModel {
         nativePreview = nil
         if additive {
             // A removed selection that shares letters with this drag can't come back beside it.
-            placeRemovals(from: fragments, to: updated, group: group) { map.ranges(of: $0.span).contains { $0.overlaps(span.range) } }
+            placeRemovals(from: fragments, to: updated, group: group, selecting: span.range) { map.ranges(of: $0.span).contains { $0.overlaps(span.range) } }
         } else {
             removals.removeAll()
+            joins.removeAll()
         }
+        if let join { joins.append(join) }
         fragments = updated
         saveDraft()
     }
@@ -591,7 +610,7 @@ final class PanelModel {
     /// Keep each edited fragment intact. When a drag joins earlier fragments, place the
     /// joined group at its first gesture position; all other gestures keep their order.
     /// Also returns the joined group in its new order, empty when the drag joined nothing and went to the end.
-    private func adding(_ span: FragmentSpan, in map: FragmentMap, drag: Int) -> (fragments: [SelectedFragment], group: [UUID])? {
+    private func adding(_ span: FragmentSpan, in map: FragmentMap, drag: Int) -> (fragments: [SelectedFragment], group: [UUID], join: FragmentJoin?)? {
         var touched = IndexSet()
         var group: [(extent: Range<Int>, fragment: SelectedFragment)] = []
         var occupied: [(range: Range<Int>, owner: Int)] = []
@@ -604,9 +623,9 @@ final class PanelModel {
             occupied.append(contentsOf: overlaps.map { (range: $0, owner: group.count) })
             group.append((first.lowerBound..<last.upperBound, fragment))
         }
-        guard let anchor = touched.first else { return (fragments + [SelectedFragment(span, drag: drag)], []) }
+        guard let anchor = touched.first else { return (fragments + [SelectedFragment(span, drag: drag)], [], nil) }
 
-        var extendedWhitespace = false
+        var spacesAdded: [FragmentJoin.Space] = []
         func addGap(_ range: Range<Int>, beside owner: Int, leading: Bool) {
             if let gap = map.span(in: range) {
                 group.append((range, SelectedFragment(gap, drag: drag)))
@@ -621,7 +640,8 @@ final class PanelModel {
                 group[owner].fragment.span = FragmentSpan(range: extended, text: prefix + old.text + suffix,
                                                          boxes: old.boxes, firstLine: old.firstLine)
                 group[owner].fragment.text = prefix + group[owner].fragment.text + suffix
-                extendedWhitespace = true
+                spacesAdded.append(.init(owner: group[owner].fragment.id, leading: leading, source: spaces,
+                                         previewLength: spaces.utf16.count, originalRange: old.range, joinedRange: extended))
             }
         }
 
@@ -640,32 +660,51 @@ final class PanelModel {
         var combined = fragments
         combined.remove(atOffsets: touched)
         combined.insert(contentsOf: ordered, at: anchor)
-        if !extendedWhitespace && combined.elementsEqual(fragments, by: { $0.id == $1.id }) {
+        if spacesAdded.isEmpty && combined.elementsEqual(fragments, by: { $0.id == $1.id }) {
             // The joined pieces were already together, but a removed piece among them would have moved out.
             placeRemovals(from: fragments, to: fragments, group: ordered.map(\.id)) { _ in false }
             return nil
         }
-        return (combined, ordered.map(\.id))
+        var join: FragmentJoin?
+        if !spacesAdded.isEmpty {
+            let oldOrder = fragments.map(\.id)
+            let existing = Set(oldOrder)
+            let joinedOrder = combined.map(\.id).filter(existing.contains)
+            let moved = oldOrder.indices.filter { oldOrder[$0] != joinedOrder[$0] }
+            let previousOrder = moved.first.flatMap { first in moved.last.map { Array(oldOrder[first...$0]) } }
+            join = FragmentJoin(drag: drag, spaces: spacesAdded, previousOrder: previousOrder,
+                                members: previousOrder == nil ? nil : ordered.map(\.id).filter(existing.contains))
+        }
+        return (combined, ordered.map(\.id), join)
     }
 
     /// A removed piece goes back where it would be had it stayed. Put every removal back in a copy of the order, newest
     /// first as ⌘Z would, drop those the drag forgets, move the pieces the drag joins there as `adding` moved them, and
     /// let each removed piece remember the next piece that will be there when ⌘Z restores it.
     private func placeRemovals(from old: [SelectedFragment], to updated: [SelectedFragment], group: [UUID],
-                               forgetting forgets: (SelectedFragment) -> Bool) {
+                               selecting range: Range<Int>? = nil, forgetting forgets: (SelectedFragment) -> Bool) {
+        guard !removals.isEmpty else { return }
         var order = old.map(\.id)
-        for case .fragments(let pieces) in removals.reversed() {
+        for case .fragments(let pieces, _) in removals.reversed() {
             for piece in pieces {
                 order.insert(piece.fragment.id, at: piece.before.flatMap { order.firstIndex(of: $0) } ?? order.endIndex)
             }
         }
         removals.removeAll { removal in
-            guard case .fragments(let pieces) = removal else { return true }
+            guard case .fragments(let pieces, let join) = removal else { return true }
+            if let join, let range {
+                // A new drag can claim the same separator from the opposite word.
+                if join.join.spaces.contains(where: { $0.range.overlaps(range) }) { return true }
+                if old.contains(where: { fragment in
+                    (join.join.spaces.contains { $0.owner == fragment.id } || join.join.members?.contains(fragment.id) == true)
+                        && forgets(fragment)
+                }) { return true }
+            }
             return pieces.contains { forgets($0.fragment) }
         }
         let oldIDs = Set(old.map(\.id))
         var kept: Set<UUID> = []
-        for case .fragments(let pieces) in removals { kept.formUnion(pieces.map(\.fragment.id)) }
+        for case .fragments(let pieces, _) in removals { kept.formUnion(pieces.map(\.fragment.id)) }
         order.removeAll { !oldIDs.contains($0) && !kept.contains($0) }
         let joined = Set(group).intersection(oldIDs)
         if let anchor = order.firstIndex(where: joined.contains) {
@@ -676,11 +715,11 @@ final class PanelModel {
         }
         var there = Set(updated.map(\.id))
         for index in removals.indices.reversed() {
-            guard case .fragments(let pieces) = removals[index] else { continue }
+            guard case .fragments(let pieces, let join) = removals[index] else { continue }
             removals[index] = .fragments(pieces.map { piece in
                 let position = order.firstIndex(of: piece.fragment.id) ?? order.endIndex
                 return (before: order[min(position + 1, order.endIndex)...].first { there.contains($0) }, fragment: piece.fragment)
-            })
+            }, join: join)
             there.formUnion(pieces.map(\.fragment.id))
         }
     }
@@ -691,7 +730,7 @@ final class PanelModel {
         beginTextInteraction()
         clearNotice()
         if mode == .verify && !fragments.isEmpty {
-            fragments.replacePreview(with: text, replacing: range)
+            replaceFragmentPreview(with: text, replacing: range, indices: fragments.indices)
         } else {
             nativePreview = selection.utf8.elementsEqual(text.utf8) ? nil : text
         }
@@ -701,6 +740,27 @@ final class PanelModel {
     // The editor's undo manager needs the contributions as well as the joined string.
     var previewParts: [String] {
         mode == .verify && !fragments.isEmpty ? fragments.map(\.text) : [selectionText]
+    }
+
+    struct PreviewSnapshot {
+        let parts: [String]
+        fileprivate let joins: [FragmentJoin]
+    }
+
+    var previewSnapshot: PreviewSnapshot { PreviewSnapshot(parts: previewParts, joins: joins) }
+    var previewJoinDrags: [Int] { joins.map(\.drag) }
+
+    func restorePreview(_ snapshot: PreviewSnapshot) {
+        guard case .idle = phase, hasSelection else { return }
+        if mode == .verify && !fragments.isEmpty {
+            guard snapshot.parts.count == fragments.count, snapshot.joins.map(\.drag) == previewJoinDrags else { return }
+            for index in fragments.indices { fragments[index].text = snapshot.parts[index] }
+            joins = snapshot.joins
+            clearNotice()
+            saveDraft()
+        } else if let text = snapshot.parts.first {
+            editCopyPreview(text)
+        }
     }
 
     var canUndoJoinedLines: Bool { previewBeforeJoining != nil && canEditCopyPreview }
@@ -727,26 +787,74 @@ final class PanelModel {
 
     func joinWrappedLines() {
         guard let parts = joinedPreviewParts else { return }
-        let previous = previewParts
+        let previous = previewSnapshot
         restorePreviewParts(parts)
         previewBeforeJoining = previous
     }
 
     func undoJoinedLines() {
         guard canUndoJoinedLines, let previous = previewBeforeJoining else { return }
-        restorePreviewParts(previous)
+        restorePreview(previous)
     }
 
-    func restorePreviewParts(_ parts: [String]) {
+    private func restorePreviewParts(_ parts: [String]) {
         guard case .idle = phase, hasSelection else { return }
         if mode == .verify && !fragments.isEmpty {
             guard parts.count == fragments.count else { return }
-            for index in fragments.indices { fragments[index].text = parts[index] }
+            for index in fragments.indices where !parts[index].utf8.elementsEqual(fragments[index].text.utf8) {
+                replaceFragmentPreview(with: parts[index], indices: index..<(index + 1))
+            }
             clearNotice()
             saveDraft()
         } else if let text = parts.first {
             editCopyPreview(text)
         }
+    }
+
+    /// Project both highlight and separator boundaries through the same edit. If someone edits
+    /// the separator itself, Delete takes that edit with its drag and Undo puts it back.
+    private func replaceFragmentPreview(with text: String, replacing range: NSRange? = nil, indices: Range<Int>) {
+        if joins.isEmpty {
+            var parts = indices.map { fragments[$0].text }
+            parts.replacePreview(with: text, replacing: range)
+            for (index, part) in zip(indices, parts) { fragments[index].text = part }
+            return
+        }
+        typealias Edge = (join: Int, space: Int)
+        var edges: [UUID: [Edge]] = [:]
+        for j in joins.indices {
+            for s in joins[j].spaces.indices { edges[joins[j].spaces[s].owner, default: []].append((j, s)) }
+        }
+        var parts: [String] = []
+        var slots: [Range<Int>] = []
+        var edgeParts: [(Edge, Int)] = []
+        for index in indices {
+            let fragment = fragments[index]
+            let original = fragment.text as NSString
+            let attached = edges[fragment.id] ?? []
+            let leading = attached.filter { joins[$0.join].spaces[$0.space].leading }.reversed()
+            let trailing = attached.filter { !joins[$0.join].spaces[$0.space].leading }
+            let start = parts.count
+            var offset = 0
+            func append(_ edge: Edge) {
+                let length = min(max(0, joins[edge.join].spaces[edge.space].previewLength), original.length - offset)
+                edgeParts.append((edge, parts.count))
+                parts.append(original.substring(with: NSRange(location: offset, length: length)))
+                offset += length
+            }
+            for edge in leading { append(edge) }
+            var end = original.length
+            for edge in trailing {
+                end -= min(max(0, joins[edge.join].spaces[edge.space].previewLength), end - offset)
+            }
+            parts.append(original.substring(with: NSRange(location: offset, length: end - offset)))
+            offset = end
+            for edge in trailing { append(edge) }
+            slots.append(start..<parts.count)
+        }
+        parts.replacePreview(with: text, replacing: range)
+        for (index, slot) in zip(indices, slots) { fragments[index].text = parts[slot].joined() }
+        for (edge, part) in edgeParts { joins[edge.join].spaces[edge.space].previewLength = parts[part].utf16.count }
     }
 
     func removeFragment(_ id: UUID) {
@@ -767,8 +875,20 @@ final class PanelModel {
             return removeRows(rows)
         }
         let ids: Set<UUID>
-        if let newest = fragments.compactMap(\.drag).max() {
+        let visible = joins.isEmpty ? [] : Set(fragments.map(\.id))
+        let pieceDrag = fragments.compactMap(\.drag).max()
+        let latestJoin = joins.last { $0.drag == pieceDrag || $0.spaces.contains { visible.contains($0.owner) } }
+        if let newest = [pieceDrag, latestJoin?.drag].compactMap({ $0 }).max() {
             ids = Set(fragments.filter { $0.drag == newest }.map(\.id))
+            if let latestJoin, latestJoin.drag == newest {
+                var restoredSpaces: [String] = []
+                for space in latestJoin.spaces.reversed() {
+                    restoredSpaces.append(removeJoinedSpace(space))
+                }
+                joins.removeAll { $0.drag == newest }
+                let removed = RemovedJoin(join: latestJoin, spaces: restoredSpaces.reversed())
+                return removeFragments(ids, join: removed)
+            }
         } else {
             ids = Set(fragments.suffix(1).map(\.id))
         }
@@ -776,15 +896,55 @@ final class PanelModel {
     }
 
     @discardableResult
-    private func removeFragments(_ ids: Set<UUID>) -> Bool {
+    private func removeFragments(_ ids: Set<UUID>, join: RemovedJoin? = nil) -> Bool {
         let removed = fragments.indices.filter { ids.contains(fragments[$0].id) }.map { index in
             (before: fragments[(index + 1)...].first { !ids.contains($0.id) }?.id, fragment: fragments[index])
         }
-        guard !removed.isEmpty else { return false }
-        removals.append(.fragments(removed))
+        guard !removed.isEmpty || join != nil else { return false }
+        removals.append(.fragments(removed, join: join))
         fragments.removeAll { ids.contains($0.id) }
+        if let join { undoJoinOrder(join.join) }
         saveDraft()
         return true
+    }
+
+    /// Put the joined members back in their old slots. Intervening highlights may have been
+    /// joined separately since then: preserve those highlights' current relative order.
+    private func undoJoinOrder(_ join: FragmentJoin) {
+        guard let previous = join.previousOrder, let members = join.members else { return }
+        let affected = Set(previous), joined = Set(members)
+        let slots = fragments.indices.filter { affected.contains(fragments[$0].id) }
+        let current = slots.map { fragments[$0] }
+        let byID = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var other = current.filter { !joined.contains($0.id) }.makeIterator()
+        let ordered = previous.compactMap { id -> SelectedFragment? in
+            guard let fragment = byID[id] else { return nil }
+            return joined.contains(id) ? fragment : other.next()
+        }
+        guard ordered.count == slots.count else { return }
+        for (slot, fragment) in zip(slots, ordered) { fragments[slot] = fragment }
+    }
+
+    /// Repeat only this gesture's move. A later gesture can have rearranged the other highlights.
+    private func redoJoinOrder(_ join: FragmentJoin) {
+        guard let members = join.members else { return }
+        let joined = Set(members)
+        guard let anchor = fragments.firstIndex(where: { joined.contains($0.id) }) else { return }
+        let byID = Dictionary(fragments.filter { joined.contains($0.id) }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        fragments.removeAll { joined.contains($0.id) }
+        fragments.insert(contentsOf: members.compactMap { byID[$0] }, at: anchor)
+    }
+
+    private func removeJoinedSpace(_ space: FragmentJoin.Space) -> String {
+        guard let index = fragments.firstIndex(where: { $0.id == space.owner }) else { return "" }
+        let old = fragments[index].span
+        let source = space.leading ? old.text.dropFirst(space.source.count) : old.text.dropLast(space.source.count)
+        fragments[index].span = FragmentSpan(range: space.originalRange, text: String(source), boxes: old.boxes, firstLine: old.firstLine)
+        let text = fragments[index].text as NSString
+        let length = min(max(0, space.previewLength), text.length)
+        let divider = space.leading ? length : text.length - length
+        fragments[index].text = space.leading ? text.substring(from: divider) : text.substring(to: divider)
+        return space.leading ? text.substring(to: divider) : text.substring(from: divider)
     }
 
     /// ⌘Z puts back the last removed selection with its edits, its place in the copy order and its drag number.
@@ -792,9 +952,22 @@ final class PanelModel {
     func restoreRemovedSelection() -> Bool {
         guard case .idle = phase, mode == .verify, let removal = removals.last else { return false }
         switch removal {
-        case .fragments(let pieces):
+        case .fragments(let pieces, let removedJoin):
             // Undoing Clear All or Join Wrapped Lines comes first: they are newer than any removal.
             guard !isSelectingCells, !(canUndoClearFragments && !hasSelection), !canUndoJoinedLines else { return false }
+            if let removedJoin {
+                redoJoinOrder(removedJoin.join)
+                for (space, text) in zip(removedJoin.join.spaces, removedJoin.spaces) {
+                    guard let index = fragments.firstIndex(where: { $0.id == space.owner }) else { continue }
+                    let old = fragments[index].span
+                    fragments[index].span = FragmentSpan(range: space.joinedRange,
+                        text: space.leading ? space.source + old.text : old.text + space.source,
+                        boxes: old.boxes, firstLine: old.firstLine)
+                    fragments[index].text = space.leading ? text + fragments[index].text : fragments[index].text + text
+                }
+                joins.append(removedJoin.join)
+                joins.sort { $0.drag < $1.drag }
+            }
             for piece in pieces {
                 fragments.insert(piece.fragment, at: piece.before.flatMap { id in fragments.firstIndex { $0.id == id } } ?? fragments.endIndex)
             }
@@ -811,10 +984,12 @@ final class PanelModel {
 
     /// One more than any drag number on this image, including those of removed selections that ⌘Z can bring back.
     private var nextDrag: Int {
-        var numbers = fragments.compactMap(\.drag) + (tableSelection?.rowDrags.map { Array($0.values) } ?? [])
+        var numbers = joins.map(\.drag) + fragments.compactMap(\.drag) + (tableSelection?.rowDrags.map { Array($0.values) } ?? [])
         for removal in removals {
             switch removal {
-            case .fragments(let pieces): numbers += pieces.compactMap(\.fragment.drag)
+            case .fragments(let pieces, let join):
+                numbers += pieces.compactMap(\.fragment.drag)
+                if let join { numbers.append(join.join.drag) }
             case .rows(_, let drags): numbers += drags.values
             }
         }
@@ -935,6 +1110,7 @@ final class PanelModel {
         if notice == Self.unreadable { clearNotice() }
         mode = draft.mode
         fragments = draft.fragments
+        joins = draft.joins ?? []
         tableSelection = draft.tableSelection
         restoreNativeText(draft, transcript: "")
         savedDraft = draft
@@ -1127,7 +1303,8 @@ final class PanelModel {
                 if let place, shared(place) > 0 { updated.tables[place] = table }
                 else { updated.tables.append(table) }
             }
-            await history.readings.replaceSaved(updated, for: id)
+            let stillCurrent = await history.readings.saveRecoveredTables(updated.tables, replacing: reading.tables, for: id)
+            if !stillCurrent { tableRecoveryTried.remove(id) }
             guard !Task.isCancelled, activeHistoryID == id else { return }
             result?.document = DocumentLayout(updated)
             tableRecovery = nil
@@ -1146,7 +1323,7 @@ final class PanelModel {
             if let selected = Range(range, in: transcript) { fragment.text = String(transcript[selected]) }
             return fragment
         }
-        if let nativePreview { fragments.replacePreview(with: nativePreview) }
+        if let nativePreview { replaceFragmentPreview(with: nativePreview, indices: fragments.indices) }
         removals.removeAll()
         savedDraft = nil
         nativePreview = nil
@@ -1367,14 +1544,14 @@ extension PanelModel {
     }
 }
 
-private extension Array where Element == SelectedFragment {
+private extension Array where Element == String {
     /// Project the old fragment boundaries through a single edit in AppKit's UTF-16 coordinates.
     mutating func replacePreview(with text: String, replacing editedRange: NSRange? = nil) {
         guard count > 1 else {
-            if !isEmpty { self[0].text = text }
+            if !isEmpty { self[0] = text }
             return
         }
-        let old = lazy.map(\.text).joined() as NSString
+        let old = joined() as NSString
         let new = text as NSString
         let range = editedRange.flatMap { Self.accepts($0, from: old, to: new) ? $0 : nil }
             ?? Self.changedRange(from: old, to: new)
@@ -1382,7 +1559,7 @@ private extension Array where Element == SelectedFragment {
         var oldEnd = 0
         var start = 0
         for index in indices {
-            oldEnd += self[index].text.utf16.count
+            oldEnd += self[index].utf16.count
             var end: Int
             if index == endIndex - 1 {
                 end = new.length
@@ -1395,7 +1572,7 @@ private extension Array where Element == SelectedFragment {
             }
             // Cutting through a surrogate pair would silently substitute U+FFFD.
             if end > 0 && end < new.length && (0xDC00...0xDFFF).contains(new.character(at: end)) { end -= 1 }
-            self[index].text = new.substring(with: NSRange(location: start, length: end - start))
+            self[index] = new.substring(with: NSRange(location: start, length: end - start))
             start = end
         }
     }

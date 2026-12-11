@@ -60,8 +60,16 @@ final class ImageReadings {
     /// A preparation finished before the history was known. Its images are looked at once they are.
     private var unreadSearchPending = false
 
+    /// Shared only by attempts at the same reading. A slow attempt retains the number even after
+    /// the successful retry has been saved and its full result has left memory.
+    private final class AttemptOrder {
+        var latestSuccess = 0
+    }
+
     private final class Job {
         let id: UUID
+        let attempt: Int
+        let order: AttemptOrder
         /// Only the size is kept. The picture belongs to the reading task, so it is freed once the reading ends.
         let width: Int, height: Int
         let started: Double
@@ -79,8 +87,10 @@ final class ImageReadings {
         /// Background readers waiting once for a result or a timeout.
         var waiters: [CheckedContinuation<Outcome, Never>] = []
 
-        init(id: UUID, pixels: CGImage, started: Double, priority: TaskPriority) {
+        init(id: UUID, pixels: CGImage, started: Double, priority: TaskPriority, retrying previous: Job?) {
             self.id = id
+            attempt = (previous?.attempt ?? 0) + 1
+            order = previous?.order ?? AttemptOrder()
             width = pixels.width
             height = pixels.height
             self.started = started
@@ -151,13 +161,17 @@ final class ImageReadings {
         return nil
     }
 
-    /// Replaces an image's saved reading, for example to keep a table under the identity its saved cells refer to. A save of
-    /// the image that is still being written goes first, so it can't overwrite this one.
-    func replaceSaved(_ reading: TextReading, for id: UUID) async {
+    /// A save already in flight goes first. The recovery can change only the matching table layout.
+    func saveRecoveredTables(_ tables: [DocumentTable], replacing original: [DocumentTable], for id: UUID) async -> Bool {
         let store = store
+        var saved = false
         await queueSave(for: id) { [weak self] in
-            if let size = await Self.save(reading, for: id, in: store, withSearchRow: false).size { self?.onSaved?(id, size) }
+            if let size = try? await store.saveRecoveredTables(tables, replacing: original, for: id) {
+                saved = true
+                self?.onSaved?(id, size)
+            }
         }.value
+        return saved
     }
 
     // MARK: The editor
@@ -417,7 +431,7 @@ final class ImageReadings {
         if let existing = reusableJob(id) { return existing }
         // The caller found no usable saved reading, or knows it is stale.
         savedIDs.remove(id)
-        let job = Job(id: id, pixels: pixels, started: readers.clock.now, priority: priority)
+        let job = Job(id: id, pixels: pixels, started: readers.clock.now, priority: priority, retrying: jobs[id])
         jobs[id] = job
         let read = readers.document, liveText = readers.liveText, store = store, clock = readers.clock
         job.task = Task(priority: priority) { [weak self] in
@@ -464,7 +478,9 @@ final class ImageReadings {
             firstReadingDone = true
             readiness.noteFirstUse(seconds: readers.clock.now - job.started)
         }
-        if case .document = outcome {
+        let superseded = job.attempt < job.order.latestSuccess
+        if case .document = outcome, !superseded {
+            job.order.latestSuccess = job.attempt
             // While a new preparation is being checked, its readings may be bad. Read them again if it was.
             if readiness.isPreparing { readBeforeConfirmation.append(job.id) }
             awaitingReader.removeAll { $0 == job.id }
@@ -474,10 +490,16 @@ final class ImageReadings {
         let listeners = job.listeners, waiters = job.waiters
         job.listeners = [:]
         job.waiters = []
+        // Timed-out waiters have already resumed. Also finish any remaining waiter on a superseded
+        // attempt without returning stale text to the indexer.
+        if superseded {
+            for waiter in waiters { waiter.resume(returning: .failed(liveText: nil)) }
+            return
+        }
         // The panel hears about the result before it is saved, which takes a few milliseconds more.
         for listener in listeners.values { listener(outcome) }
         for waiter in waiters { waiter.resume(returning: outcome) }
-        // A reading that timed out may finish while a newer one of the same image runs. Its result is used all the same.
+        // A late success is useful while a retry is pending or has failed.
         if case .document = outcome, let watch = watches[job.id], !watch.finished, jobs[job.id] !== job {
             deliver(outcome, to: watch)
         }

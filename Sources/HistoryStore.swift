@@ -34,6 +34,27 @@ struct SelectedFragment: Codable, Identifiable, Sendable {
     }
 }
 
+/// Separators added to existing highlights by one connecting drag. Older builds see their
+/// complete text and geometry in the fragments and simply ignore this optional metadata.
+struct FragmentJoin: Codable, Sendable {
+    struct Space: Codable, Sendable {
+        let owner: UUID
+        let leading: Bool
+        let source: String
+        var previewLength: Int // UTF-16, updated when Copy Preview is edited
+        let originalRange: Range<Int>
+        let joinedRange: Range<Int>
+
+        var range: Range<Int> { leading ? joinedRange.prefix(source.count) : joinedRange.suffix(source.count) }
+    }
+    let drag: Int
+    var spaces: [Space]
+    /// Original copy order, only when the join rearranged existing fragments.
+    var previousOrder: [UUID]?
+    /// Participating old highlights in their joined order. Intervening selections can move independently.
+    var members: [UUID]?
+}
+
 /// Stored UTF-16 ranges must still fit the text produced by the current recognizer.
 func validSelectionRanges(_ ranges: [NSRange], in text: String) -> [NSRange] {
     let length = text.utf16.count
@@ -45,6 +66,7 @@ func validSelectionRanges(_ ranges: [NSRange], in text: String) -> [NSRange] {
 
 struct SavedSelection: Codable, Sendable {
     var fragments: [SelectedFragment] = []
+    var joins: [FragmentJoin]?
     var nativeText = ""
     var nativeRanges: [NSRange] = []
     var mode: ResultViewMode = .verify
@@ -575,13 +597,28 @@ final class HistoryStore: Sendable {
     /// Saves a document reading in the image's folder while the image is in history. A result that arrives after the image
     /// was deleted or trimmed is dropped, and a file from a newer build is kept.
     func saveReading(_ reading: TextReading, for id: UUID) throws -> DraftSize? {
-        let data = try SavedReading.encode(reading)
-        return try withIndexLock { fd in
+        try writeReading(SavedReading.encode(reading), for: id)
+    }
+
+    /// Legacy table detection can finish after another OCR attempt. Take only its tables, and
+    /// only if the saved table layout still matches. Text, links and letter positions come from disk.
+    @concurrent
+    func saveRecoveredTables(_ tables: [DocumentTable], replacing original: [DocumentTable], for id: UUID) async throws -> DraftSize? {
+        guard let version = try fileVersion(of: readingURL(id)),
+              case .reading(var latest)? = try savedReading(for: id), latest.tables == original else { return nil }
+        latest.tables = tables
+        return try writeReading(SavedReading.encode(latest), for: id, replacing: version)
+    }
+
+    private func writeReading(_ data: Data, for id: UUID, replacing version: FileVersion? = nil) throws -> DraftSize? {
+        try withIndexLock { fd in
             guard try contains(id), FileManager.default.fileExists(atPath: imageURL(id).path) else {
                 return nil
             }
             let file = readingURL(id)
-            if let size = try? fileSize(file), size <= SavedReading.fileSizeLimit, let existing = try? Data(contentsOf: file),
+            if let version {
+                guard try fileVersion(of: file) == version else { return nil }
+            } else if let size = try? fileSize(file), size <= SavedReading.fileSizeLimit, let existing = try? Data(contentsOf: file),
                case .newer = SavedReading.decode(existing) { return nil }
             // Like a draft, a new reading changes the entry's size, so invalidate overlapping size reads first.
             try invalidateSizeReads(fd)
