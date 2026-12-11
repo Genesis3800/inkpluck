@@ -192,6 +192,8 @@ final class HistoryStore: Sendable {
         let preview: CGImage?
         let imageBytes: Int64
         let draftPath: String
+        /// The saved reading arrives after capture, so it is measured again with the draft.
+        let readingPath: String
     }
     private let membership = Mutex<(version: FileVersion, ids: Set<UUID>)?>(nil)
     // The sidebar owns the bitmap. Remember its file version so refreshing Storage can reuse it.
@@ -241,13 +243,14 @@ final class HistoryStore: Sendable {
                 if let image = images[record.id] { return image }
                 let preview = try? storedThumbnail(for: record.id, lockForRepair: true)
                 let bytes = try fileSize(entryDirectory(record.id).appending(path: "image.png")) + fileSize(thumbnailURL(record.id))
-                let image = ScannedImage(preview: preview, imageBytes: bytes, draftPath: draftURL(record.id).path)
+                let image = ScannedImage(preview: preview, imageBytes: bytes, draftPath: draftURL(record.id).path,
+                                         readingPath: readingURL(record.id).path)
                 images[record.id] = image
                 return image
             }
             func readDraftSizes() throws -> [HistoryEntry] {
                 try zip(index.entries, loaded).map { record, image in
-                    let bytes = try image.imageBytes + fileSize(atPath: image.draftPath)
+                    let bytes = try image.imageBytes + fileSize(atPath: image.draftPath) + fileSize(atPath: image.readingPath)
                     return HistoryEntry(id: record.id, date: record.date, thumbnail: image.preview, byteCount: bytes)
                 }
             }
@@ -291,14 +294,17 @@ final class HistoryStore: Sendable {
 
     @concurrent
     func insert(_ pixels: CGImage, at date: Date = Date(), promoteExisting: Bool = true,
-                automaticClipboard: HistoryClipboardVersion? = nil, submittedAt: HistoryMoment = .now) async throws -> HistoryEntry? {
+                automaticClipboard: HistoryClipboardVersion? = nil, submittedAt: HistoryMoment = .now,
+                pixelsPerPoint: Double = 1) async throws -> HistoryEntry? {
         try await capture(pixels, at: date, promoteExisting: promoteExisting, automaticClipboard: automaticClipboard,
-                          submittedAt: submittedAt)?.entry
+                          submittedAt: submittedAt, pixelsPerPoint: pixelsPerPoint)?.entry
     }
 
+    /// `pixelsPerPoint` is saved in the picture as its resolution, so the zoom can show it at the size it had on screen.
     @concurrent
     func capture(_ pixels: CGImage, at date: Date, promoteExisting: Bool,
-                 automaticClipboard: HistoryClipboardVersion?, submittedAt: HistoryMoment) async throws -> Insertion? {
+                 automaticClipboard: HistoryClipboardVersion?, submittedAt: HistoryMoment,
+                 pixelsPerPoint: Double = 1) async throws -> Insertion? {
         try Task.checkCancellation()
         let fingerprint = try Self.fingerprint(pixels)
         let promotionDate = promoteExisting ? date : nil
@@ -316,7 +322,7 @@ final class HistoryStore: Sendable {
         let staged = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: directory, create: true)
         defer { try? files.removeItem(at: staged) }
         let stagedImage = staged.appending(path: "image.png")
-        try Self.writePNG(pixels, to: stagedImage)
+        try Self.writePNG(pixels, to: stagedImage, pixelsPerPoint: pixelsPerPoint)
         try Task.checkCancellation()
         let thumbnail = try Self.thumbnail(of: stagedImage)
         try Self.writePNG(thumbnail, to: staged.appending(path: "thumbnail.png"))
@@ -372,6 +378,12 @@ final class HistoryStore: Sendable {
             if clonefile(source.path, stagedImage.path, 0) != 0 {
                 try files.copyItem(at: source, to: stagedImage)
             }
+            // The copy shows the same pixels, so it shares their saved reading.
+            let reading = readingURL(id)
+            if files.fileExists(atPath: reading.path) {
+                let stagedReading = staged.appending(path: SavedReading.fileName)
+                if clonefile(reading.path, stagedReading.path, 0) != 0 { try? files.copyItem(at: reading, to: stagedReading) }
+            }
             png = try Data(contentsOf: stagedImage, options: .mappedIfSafe)
             // Verify that the source image is readable before evicting an entry. A retained
             // thumbnail alone cannot establish that the original screenshot is still usable.
@@ -402,7 +414,8 @@ final class HistoryStore: Sendable {
     /// Both capture paths install only prepared files and share the same quota and recovery transaction.
     private func install(_ staged: URL, record: Record, thumbnail: CGImage, in index: inout Index,
                          evicting evicted: Set<UUID>) throws -> Insertion {
-        let bytes = try fileSize(staged.appending(path: "image.png")) + fileSize(staged.appending(path: "thumbnail.png"))
+        let bytes = try fileSize(staged.appending(path: "image.png")) + fileSize(staged.appending(path: "thumbnail.png")) +
+            fileSize(staged.appending(path: SavedReading.fileName))
         let destination = entryDirectory(record.id)
         try FileManager.default.moveItem(at: staged, to: destination)
         do {
@@ -423,6 +436,16 @@ final class HistoryStore: Sendable {
         return Insertion(entry: entry, evicted: evicted)
     }
 
+    /// How many pixels of the saved picture make one point at the size it had on screen. Pictures saved by earlier builds
+    /// have no resolution and count as Retina screenshots. Reads only the picture's header.
+    @concurrent
+    func pixelsPerPoint(for id: UUID) async -> Double {
+        guard let source = CGImageSourceCreateWithURL(entryDirectory(id).appending(path: "image.png") as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return 2 }
+        guard let resolution = properties[kCGImagePropertyDPIWidth] as? Double, resolution.isFinite, resolution > 0 else { return 2 }
+        return resolution / 72
+    }
+
     @concurrent
     func image(for id: UUID) async throws -> CGImage {
         try Task.checkCancellation()
@@ -441,11 +464,11 @@ final class HistoryStore: Sendable {
         try saveNormalizedTranscript(TranscriptIndex.normalize(original), for: id) != .removed
     }
 
-    func saveNormalizedTranscript(_ normalized: String, for id: UUID) throws -> TranscriptIndex.WriteResult {
+    func saveNormalizedTranscript(_ normalized: String, for id: UUID, replacing: Bool = false) throws -> TranscriptIndex.WriteResult {
         guard try withIndexLock({ try contains(id) }) else { return .removed }
         // Release the editor's history lock before SQLite I/O. Verify membership again via the
         // immutable entry directory under the search lock, shared with trim/Clear History.
-        return try transcripts.save(normalized, id: id) {
+        return try transcripts.save(normalized, id: id, replacing: replacing) {
             FileManager.default.fileExists(atPath: entryDirectory(id).path)
         }
     }
@@ -484,6 +507,46 @@ final class HistoryStore: Sendable {
                     try writeIndex(index)
                 }
             }
+            return DraftSize(bytes: try byteCount(for: id), savedAt: .now)
+        }
+    }
+
+    /// Roughly how long getting an image ready takes, which sets the progress ring's pace: short with a saved reading, and
+    /// longer for bigger pictures. It reads only the picture's header.
+    func readingEstimate(for id: UUID) -> Double {
+        let folder = entryDirectory(id)
+        if FileManager.default.fileExists(atPath: readingURL(id).path) { return 0.1 }
+        guard let source = CGImageSourceCreateWithURL(folder.appending(path: "image.png") as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Double,
+              let height = properties[kCGImagePropertyPixelHeight] as? Double else { return 0.5 }
+        return min(3, 0.2 + width * height / 1_000_000 * 0.08)
+    }
+
+    /// The document reader's saved result for an image, or nil if it has none.
+    func savedReading(for id: UUID) throws -> SavedReading.Contents? {
+        let file = readingURL(id)
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        return SavedReading.decode(try Data(contentsOf: file))
+    }
+
+    /// Saves a document reading in the image's folder while the image is in history. A result that arrives after the image
+    /// was deleted or trimmed is dropped, and a file from a newer build is kept.
+    func saveReading(_ reading: TextReading, for id: UUID) throws -> DraftSize? {
+        let data = try SavedReading.encode(reading)
+        return try withIndexLock { fd in
+            guard try contains(id), FileManager.default.fileExists(atPath: entryDirectory(id).appending(path: "image.png").path) else {
+                return nil
+            }
+            let file = readingURL(id)
+            if let existing = try? Data(contentsOf: file), case .newer = SavedReading.decode(existing) { return nil }
+            // Like a draft, a new reading changes the entry's size, so invalidate overlapping size reads first.
+            var token = UUID().uuid
+            let written = withUnsafeBytes(of: &token) { pwrite(fd, $0.baseAddress, $0.count, 0) }
+            guard written == MemoryLayout<uuid_t>.size else {
+                throw POSIXError(written < 0 ? POSIXErrorCode(rawValue: errno) ?? .EIO : .EIO)
+            }
+            try data.write(to: file, options: .atomic)
             return DraftSize(bytes: try byteCount(for: id), savedAt: .now)
         }
     }
@@ -665,7 +728,8 @@ final class HistoryStore: Sendable {
     }
 
     private func byteCount(for id: UUID) throws -> Int64 {
-        try fileSize(entryDirectory(id).appending(path: "image.png")) + fileSize(thumbnailURL(id)) + fileSize(draftURL(id))
+        try fileSize(entryDirectory(id).appending(path: "image.png")) + fileSize(thumbnailURL(id)) + fileSize(draftURL(id)) +
+            fileSize(readingURL(id))
     }
 
     private func entryDirectory(_ id: UUID) -> URL {
@@ -713,6 +777,7 @@ final class HistoryStore: Sendable {
 
     private func thumbnailURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "thumbnail.png") }
     private func draftURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "selection.json") }
+    private func readingURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: SavedReading.fileName) }
 
     private func readIndex() throws -> Index {
         guard try fileInfo(atPath: indexURL.path) != nil else {
@@ -834,11 +899,13 @@ final class HistoryStore: Sendable {
         return try body(descriptor)
     }
 
-    private static func writePNG(_ image: CGImage, to url: URL) throws {
+    private static func writePNG(_ image: CGImage, to url: URL, pixelsPerPoint: Double? = nil) throws {
         guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
-        CGImageDestinationAddImage(destination, image, nil)
+        // Earlier builds saved no resolution. Writing one, also 72 for an ordinary picture, tells new images from old ones.
+        let resolution = pixelsPerPoint.map { [kCGImagePropertyDPIWidth: 72 * $0, kCGImagePropertyDPIHeight: 72 * $0] as CFDictionary }
+        CGImageDestinationAddImage(destination, image, resolution)
         guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
     }
 

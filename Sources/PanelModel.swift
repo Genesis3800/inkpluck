@@ -28,8 +28,8 @@ struct StorageConfirmation: Identifiable {
 final class PanelModel {
     enum Phase {
         case idle
+        /// A newly chosen picture is being decoded. The panel still shows the previous image.
         case reading
-        case recognizing(NSImage)
     }
 
     struct Result {
@@ -40,10 +40,19 @@ final class PanelModel {
 
         let image: NSImage
         let pixels: CGImage
-        let analysis: Recognition
+        /// Pixels per point at the size the picture had on screen, which the zoom calls 100%.
+        var pixelsPerPoint: CGFloat = 1
+        /// What Copy All copies: the document reader's text, or Live Text's while it stands in.
+        var analysis: Recognition
         var geometry: Geometry
-        var links = ImageLinks()
+        var links: [ImageLink] = []
         var document: DocumentLayout?
+        /// Live Text's text stands in until the document reader's result arrives.
+        var usesBackup = false
+        /// No text has arrived yet.
+        var awaitingText = false
+        /// Both readers failed.
+        var readFailed = false
 
         var preparingFragments: Bool {
             if case .pending = geometry { return true }
@@ -56,15 +65,8 @@ final class PanelModel {
         }
     }
 
-    /// The transcript is all Inkpluck uses from VisionKit's analysis.
+    /// The text that Copy All copies and the transcript shows.
     struct Recognition: Sendable { let transcript: String }
-
-    /// What Vision found in a screenshot the user has already opened.
-    private struct Located {
-        let map: FragmentMap?
-        let links: ImageLinks
-        var document: DocumentLayout?
-    }
 
     private(set) var phase: Phase = .idle
     private(set) var result: Result?
@@ -85,7 +87,6 @@ final class PanelModel {
 
     private let history: ImageHistory?
     private let pasteboard: NSPasteboard
-    private let recognizeDocument: @Sendable (CGImage, Bool) async throws -> DocumentLayout
     private let openAddress: (URL) -> Bool
     @ObservationIgnored private var panelVisible = false
     @ObservationIgnored private var restoringAfterUpdate = false
@@ -99,23 +100,31 @@ final class PanelModel {
     @ObservationIgnored private var settingsSession = UUID()
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var loadingHistoryID: UUID?
-    @ObservationIgnored private var geometryTask: Task<Void, Never>?
-    @ObservationIgnored private var documentTask: Task<Void, Never>?
-    // A new image's characters are located while its transcript is being read.
-    @ObservationIgnored private var reading: (pixels: CGImage, task: Task<FragmentMap.Reading, any Error>)?
-    // Going back to a recent screenshot does not repeat recognition. The latest is last.
-    @ObservationIgnored private var located: [(id: UUID, found: Located)] = []
-    private static let locatedLimit = 20
+    /// The image whose reading the panel follows.
+    @ObservationIgnored private var watchedID: UUID?
+    /// The open image's saved selection, kept until its text arrives so its transcript ranges can be checked against it.
+    @ObservationIgnored private var savedDraft: SavedSelection?
+    /// Live Text's text was selected, edited or copied. The document reader's text then waits until the image is left.
+    @ObservationIgnored private var backupInUse = false
+    @ObservationIgnored private var documentTextAfterLeaving: TextReading?
+    /// Both readers failed for this image. Clicking it again tries once more.
+    @ObservationIgnored private var failedHistoryID: UUID?
+    @ObservationIgnored private var tableRecovery: Task<Void, Never>?
+    @ObservationIgnored private var tableRecoveryTried: Set<UUID> = []
+    /// The ring beside the zoom buttons: one load, from choosing an image until dragging, links and tables are ready.
+    private(set) var loadProgress: LoadProgress?
+    @ObservationIgnored private var loadProgressImage: UUID?
+    @ObservationIgnored private var loadProgressEnd: Task<Void, Never>?
+    /// The ring of the image on display while another image loads. It comes back if that load doesn't happen.
+    @ObservationIgnored private var displayedProgress: (image: UUID, progress: LoadProgress)?
     @ObservationIgnored private var savedImageRanges: [NSRange]?
     @ObservationIgnored private var confirmation: Task<Void, Never>?
 
-    init(pasteboard: NSPasteboard = .general, historyStore: HistoryStore? = nil,
-         recognizeDocument: @escaping @Sendable (CGImage, Bool) async throws -> DocumentLayout = DocumentLayout.recognize(in:locatingTextLinks:),
-         openAddress: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
+    init(pasteboard: NSPasteboard = .general, historyStore: HistoryStore? = nil, readers: TextReaders = .system,
+         preparation: ReaderReadiness.Steps = .system, openAddress: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         self.pasteboard = pasteboard
-        self.recognizeDocument = recognizeDocument
         self.openAddress = openAddress
-        self.history = historyStore.map { ImageHistory(store: $0, pasteboard: pasteboard) }
+        self.history = historyStore.map { ImageHistory(store: $0, pasteboard: pasteboard, readers: readers, preparation: preparation) }
         self.history?.onHistoryCleared = { [weak self] removed, clearAll in
             self?.discardRemovedImages(removed, clearAll: clearAll)
         }
@@ -253,8 +262,6 @@ final class PanelModel {
         isChangingHistory = true
         defer { isChangingHistory = false }
         clearNotice()
-        let transcript = history.search.original(for: id)
-        let geometry = located.last { $0.id == id }?.found
         do {
             switch try await history.copyImage(id, allowingSourceRemoval: allowingSourceRemoval) {
             case .requiresConfirmation:
@@ -262,9 +269,7 @@ final class PanelModel {
             case .missing:
                 notice = "This image is no longer in history."
             case .copied(let newID, let clipboard):
-                // The copies share OCR results. Each editor still loads its own saved draft.
-                if let transcript { history.search.offerOriginal(transcript, for: newID) }
-                if let geometry { remember(geometry, for: newID) }
+                // The copy shares the saved reading. Each editor still loads its own saved draft.
                 history.search.query = ""
                 selectHistory(newID)
                 switch clipboard {
@@ -351,16 +356,21 @@ final class PanelModel {
     }
 
     private func discardRemovedImages(_ removed: Set<UUID>, clearAll: Bool) {
-        located.removeAll { clearAll || removed.contains($0.id) }
+        if let stashed = displayedProgress?.image, clearAll || removed.contains(stashed) { displayedProgress = nil }
         if clearAll || loadingHistoryID.map(removed.contains) == true {
             invalidateWork()
             finishUpdateRestoration()
         }
+        // A removed image's ring goes at once.
+        if let shown = loadProgressImage, clearAll || removed.contains(shown) {
+            loadProgressEnd?.cancel()
+            loadProgress = nil
+            loadProgressImage = nil
+        }
         guard clearAll || activeHistoryID.map(removed.contains) == true else { return }
-        geometryTask?.cancel()
-        geometryTask = nil
-        documentTask?.cancel()
-        documentTask = nil
+        stopFollowingReading()
+        savedDraft = nil
+        documentTextAfterLeaving = nil
         tableSelection = nil
         activeHistoryID = nil
         result = nil
@@ -405,7 +415,9 @@ final class PanelModel {
 
     private func show(_ id: UUID) {
         guard !finishingUpdate, let history, history.entries.contains(where: { $0.id == id }) else { return }
-        if activeHistoryID == id, result != nil {
+        // The image that is open or loading carries on. Only after a failed reading does a click try again.
+        if id == loadingHistoryID { return }
+        if activeHistoryID == id, result != nil, failedHistoryID != id {
             invalidateWork()
             return
         }
@@ -418,6 +430,7 @@ final class PanelModel {
         // Image fragments keep their edits while the transcript is open.
         if mode == .verify {
             if savedImageRanges == nil {
+                savedDraft = nil
                 selection = ""
                 nativeRanges = []
                 nativePreview = nil
@@ -464,6 +477,8 @@ final class PanelModel {
 
     func selectNative(_ text: String, ranges: [NSRange]) {
         guard mode == .transcript, selection != text || nativeRanges != ranges else { return }
+        noteBackupInUse()
+        savedDraft = nil
         savedImageRanges = nil
         clearedSelection = nil
         nativePreview = nil
@@ -473,6 +488,7 @@ final class PanelModel {
     }
 
     private func clearSelection() {
+        savedDraft = nil
         savedImageRanges = nil
         selection = ""
         nativeRanges = []
@@ -493,15 +509,18 @@ final class PanelModel {
         clearNotice()
         if mode == .verify { fragments = clearedSelection.fragments }
         restoreNativeText(clearedSelection, transcript: result.analysis.transcript)
+        if result.document == nil || result.usesBackup { savedDraft = clearedSelection }
         self.clearedSelection = nil
         restoreImageRangesIfPossible()
         saveDraft()
     }
 
     private var currentDraft: SavedSelection {
-        SavedSelection(fragments: fragments, nativeText: selection, nativeRanges: savedImageRanges ?? nativeRanges,
-                       mode: mode, preservesImageText: savedImageRanges == nil ? nil : true, nativePreview: nativePreview,
-                       tableSelection: tableSelection)
+        // A backup or failed reading can leave a saved selection without a visible highlight. Keep its original
+        // ranges until the document text arrives or the user changes the selection.
+        return SavedSelection(fragments: fragments, nativeText: selection, nativeRanges: savedImageRanges ?? savedDraft?.nativeRanges ?? nativeRanges,
+                              mode: mode, preservesImageText: savedImageRanges == nil ? nil : true, nativePreview: nativePreview,
+                              tableSelection: tableSelection)
     }
 
     private func saveDraft() {
@@ -513,7 +532,8 @@ final class PanelModel {
 
     func beginTextInteraction() {
         // A restored table is still being located. The user's new text work takes priority.
-        guard case .idle = phase, mode == .verify, result?.document == nil, tableSelection?.isActive == true else { return }
+        guard case .idle = phase, mode == .verify, result?.document == nil || tableRecovery != nil,
+              tableSelection?.isActive == true else { return }
         tableSelection?.isActive = false
         saveDraft()
     }
@@ -528,8 +548,9 @@ final class PanelModel {
         var next = span.range.lowerBound
         var ranges: [Range<Int>] = []
         if additive {
-            // Keep edits to previously selected characters when a later drag overlaps them.
-            let occupied = fragments.map(\.span.range).sorted { $0.lowerBound < $1.lowerBound }
+            // Keep edits to previously selected characters when a later drag overlaps them. Saved drags may come from an
+            // earlier reading whose character ranges don't fit this one, so find them by their place on the image.
+            let occupied = fragments.flatMap { map.ranges(of: $0.span) }.sorted { $0.lowerBound < $1.lowerBound }
             for range in occupied where range.overlaps(span.range) {
                 if next < range.lowerBound { ranges.append(next..<range.lowerBound) }
                 next = max(next, range.upperBound)
@@ -541,6 +562,7 @@ final class PanelModel {
         beginTextInteraction()
         clearNotice()
         clearedSelection = nil
+        savedDraft = nil
         savedImageRanges = nil
         selection = ""
         nativeRanges = []
@@ -551,6 +573,7 @@ final class PanelModel {
 
     func editCopyPreview(_ text: String, replacing range: NSRange? = nil) {
         guard case .idle = phase, hasSelection, !selectionText.utf8.elementsEqual(text.utf8) else { return }
+        noteBackupInUse()
         beginTextInteraction()
         clearNotice()
         if mode == .verify && !fragments.isEmpty {
@@ -618,11 +641,14 @@ final class PanelModel {
     }
 
     func reportUnmappedAddition() {
+        // While the ring runs the letters aren't located yet, so there is nothing to report.
+        guard !isPreparingImage else { return }
         clearNotice()
         notice = "Couldn’t locate letters there. Your earlier selections are still available."
     }
 
     func reportUnlocatedText() {
+        guard !isPreparingImage else { return }
         clearNotice()
         notice = "Part of that text couldn’t be located. Use Show Transcript."
     }
@@ -630,7 +656,6 @@ final class PanelModel {
     func opened() {
         let appearing = !panelVisible
         panelVisible = true
-        prepareFragmentsIfNeeded()
         guard let history else { return }
         startHistory()
         history.checkClipboard()
@@ -647,28 +672,25 @@ final class PanelModel {
         if let newest = history?.entries.first { newestSeen = newest.date }
         // A forgotten search would hide the next screenshot.
         historySearch?.query = ""
-        guard !restoringAfterUpdate else { return }
-        invalidateWork()
-        geometryTask?.cancel()
-        geometryTask = nil
-        documentTask?.cancel()
-        documentTask = nil
+        // Loading and reading carry on while the panel is closed.
         clearNotice()
+        applyDocumentTextAfterLeaving()
+        // Closing the panel ends the wait. A document result that arrives while it is closed replaces Live Text's text.
+        backupInUse = false
     }
 
     private func invalidateWork() {
         work?.cancel()
         work = nil
-        cancelReading()
+        if let cancelled = loadingHistoryID {
+            // The panel stays on the image it shows.
+            endProgress(ofCancelledLoad: cancelled)
+            if case .reading = phase { phase = .idle }
+        }
         loadingHistoryID = nil
-        phase = .idle
         historySearch?.prioritizeEditor(false)
     }
 
-    private func cancelReading() {
-        reading?.task.cancel()
-        reading = nil
-    }
 
     private func clearNotice() {
         confirmation?.cancel()
@@ -676,74 +698,277 @@ final class PanelModel {
         notice = nil
     }
 
+    private static let unreadable = "Couldn’t read the text in this image."
+
     private func loadImage(_ id: UUID, from history: ImageHistory) {
         invalidateWork()
         clearNotice()
-        guard ImageAnalyzer.isSupported else {
-            notice = "Live Text is unavailable on this Mac."
-            finishUpdateRestoration()
-            return
-        }
         phase = .reading
         loadingHistoryID = id
+        startProgress(for: id, estimate: history.readingEstimate(for: id))
         historySearch?.prioritizeEditor(true)
-        work = Task(name: "Import and recognize image") { [weak self] in
+        work = Task(name: "Open image") { [weak self] in
             guard !Task.isCancelled, let self else { return }
             defer {
                 // A replacement import owns the panel as soon as this task is cancelled.
                 if !Task.isCancelled {
-                    phase = .idle
                     work = nil
                     loadingHistoryID = nil
                     historySearch?.prioritizeEditor(false)
+                    // Collecting can resume once the picture and its saved work are back, without waiting for a reader.
                     finishUpdateRestoration()
                 }
             }
             do {
                 let pixels = try await history.image(for: id)
+                let pixelsPerPoint = await history.pixelsPerPoint(for: id)
+                let saved = await history.readings.saved(id)
                 try Task.checkCancellation()
-                let image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
-                let analysis: Recognition
-                // Background indexing has usually read a copied screenshot before the panel opens.
-                if let known = historySearch?.original(for: id) {
-                    analysis = Recognition(transcript: known)
-                } else {
-                    phase = .recognizing(image)
-                    reading = (pixels, Task(name: "Locate selectable characters") { try await FragmentMap.read(pixels) })
-                    analysis = try await Self.recognize(pixels)
-                    try Task.checkCancellation()
-                }
-                historySearch?.offerOriginal(analysis.transcript, for: id)
-                geometryTask?.cancel()
-                geometryTask = nil
-                documentTask?.cancel()
-                documentTask = nil
-                let draft = history.draft(for: id)
-                clearedSelection = nil
-                previewBeforeJoining = nil
-                mode = draft.mode
-                fragments = draft.fragments
-                tableSelection = draft.tableSelection
-                restoreNativeText(draft, transcript: analysis.transcript)
-                activeHistoryID = id
-                missingDraftID = nil
-                history.activate(id)
-                let earlier = located.last { $0.id == id }?.found
-                let geometry: Result.Geometry = if analysis.transcript.isEmpty { .ready(nil) }
-                    else if let earlier { .ready(earlier.map) } else { .pending }
-                result = Result(image: image, pixels: pixels, analysis: analysis, geometry: geometry,
-                                links: earlier?.links ?? ImageLinks(), document: earlier?.document)
-                if restoreImageRangesIfPossible() { saveDraft() }
-                prepareFragmentsIfNeeded()
-                cancelReading() // Nothing claims it when the image has no text.
+                switchTo(id, pixels: pixels, pixelsPerPoint: pixelsPerPoint, saved: saved, from: history)
             } catch {
-                // A cancelled import has already released its reading, and a newer one may now own it.
                 guard !Task.isCancelled else { return }
-                cancelReading()
-                notice = (error as? LocalizedError)?.errorDescription
-                    ?? "Couldn’t read the text in this image."
+                // The picture can't be opened. The panel stays on the previous image.
+                if case .reading = phase { phase = .idle }
+                endProgress(ofCancelledLoad: id)
+                notice = (error as? LocalizedError)?.errorDescription ?? Self.unreadable
             }
         }
+    }
+
+    /// Switches the panel to a decoded image and its saved work in one step. Its text comes from the saved reading at once,
+    /// or later from the document reader or, while that isn't ready, Live Text.
+    private func switchTo(_ id: UUID, pixels: CGImage, pixelsPerPoint: Double, saved: TextReading?, from history: ImageHistory) {
+        stopFollowingReading()
+        // The previous image's reading carries on in the background, without a ring.
+        displayedProgress = nil
+        let image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
+        let draft = history.draft(for: id)
+        clearedSelection = nil
+        previewBeforeJoining = nil
+        backupInUse = false
+        documentTextAfterLeaving = nil
+        failedHistoryID = nil
+        mode = draft.mode
+        fragments = draft.fragments
+        tableSelection = draft.tableSelection
+        restoreNativeText(draft, transcript: "")
+        savedDraft = draft
+        activeHistoryID = id
+        missingDraftID = nil
+        history.activate(id)
+        result = Result(image: image, pixels: pixels, pixelsPerPoint: CGFloat(pixelsPerPoint), analysis: Recognition(transcript: ""),
+                        geometry: .pending, awaitingText: true)
+        if let saved {
+            phase = .idle
+            applyDocument(saved, for: id)
+        } else {
+            phase = .idle
+            watchedID = id
+            history.readings.watch(id, pixels: pixels) { [weak self] update in self?.receive(update, for: id) }
+        }
+    }
+
+    private func receive(_ update: ImageReadings.Update, for id: UUID) {
+        guard activeHistoryID == id, watchedID == id, result != nil else { return }
+        switch update {
+        case .backup(let text, let final):
+            if result?.awaitingText == true || (result?.usesBackup == true && result?.analysis.transcript != text) {
+                result?.analysis = Recognition(transcript: text)
+                result?.usesBackup = true
+                result?.awaitingText = false
+                textArrived(text)
+                historySearch?.supplyText(text, for: id)
+            }
+            // No document reading is coming for now, so the ring ends. A late one still turns on dragging.
+            if final { finishProgress(for: id) }
+        case .document(let reading):
+            applyDocument(reading, for: id)
+        case .failed:
+            finishProgress(for: id)
+            guard result?.awaitingText == true else { return }
+            result?.awaitingText = false
+            result?.readFailed = true
+            result?.geometry = .ready(nil)
+            failedHistoryID = id
+            notice = Self.unreadable
+        }
+    }
+
+    /// The document reader's result turns on dragging, links and tables. Its text replaces Live Text's, unless that is in use.
+    private func applyDocument(_ reading: TextReading, for id: UUID) {
+        guard activeHistoryID == id, var current = result else { return }
+        // Never change text under someone's hands. Their transcript or edits keep Live Text's text until they leave the image
+        // or close the panel.
+        let keepsBackupText = panelVisible && current.usesBackup && (backupInUse || mode == .transcript)
+        let map = FragmentMap(reading)
+        current.geometry = .ready(map.isEmpty ? nil : map)
+        current.links = reading.links
+        current.document = DocumentLayout(reading)
+        current.awaitingText = false
+        current.readFailed = false
+        if keepsBackupText {
+            documentTextAfterLeaving = reading
+        } else {
+            current.analysis = Recognition(transcript: reading.text)
+            current.usesBackup = false
+        }
+        result = current
+        if failedHistoryID == id {
+            failedHistoryID = nil
+            if notice == Self.unreadable { clearNotice() }
+        }
+        finishProgress(for: id)
+        if !keepsBackupText { textArrived(reading.text) }
+        if restoreImageRangesIfPossible() { saveDraft() }
+        stopFollowingReading(keepingTableRecovery: true)
+        recoverTables(of: reading, for: id)
+    }
+
+    /// Checks the saved transcript selection against the text that arrived, as loading does.
+    private func textArrived(_ transcript: String) {
+        guard let draft = savedDraft else { return }
+        nativeRanges = draft.trustedRanges(in: transcript)
+        // A selection saved while the image was shown belongs to the image, even if the transcript was opened meanwhile.
+        let savedImageText = draft.preservesImageText == true || draft.mode == .verify
+        savedImageRanges = savedImageText && fragments.isEmpty && !selection.isEmpty ? draft.nativeRanges : nil
+        if result?.usesBackup == false { savedDraft = nil }
+    }
+
+    /// Whether the ring is still waiting for the image to become ready.
+    var isPreparingImage: Bool { loadProgress != nil && loadProgress?.finished == nil }
+
+    /// The panel shows the transcript, also while its text is still on its way.
+    var showsTranscript: Bool {
+        guard mode == .transcript, let result else { return false }
+        return result.awaitingText || !result.analysis.transcript.isEmpty
+    }
+
+    /// Every load starts a new ring from empty, with its own times.
+    private func startProgress(for id: UUID, estimate: Double) {
+        loadProgressEnd?.cancel()
+        loadProgressEnd = nil
+        // The image on display may still be preparing. Its ring comes back if this load doesn't happen.
+        if let shown = loadProgressImage, shown == activeHistoryID, let progress = loadProgress, progress.finished == nil {
+            displayedProgress = (shown, progress)
+        }
+        loadProgressImage = id
+        loadProgress = LoadProgress(started: Date().timeIntervalSinceReferenceDate, estimate: estimate)
+    }
+
+    /// The image is ready, or nothing more is coming. The ring closes, stays at least its shortest time, and fades out.
+    private func finishProgress(for id: UUID) {
+        if displayedProgress?.image == id { displayedProgress = nil }
+        guard loadProgressImage == id, var progress = loadProgress, progress.finished == nil else { return }
+        progress.finished = Date().timeIntervalSinceReferenceDate
+        loadProgress = progress
+        let token = progress.id
+        let remaining = (progress.ends ?? 0) - Date().timeIntervalSinceReferenceDate
+        loadProgressEnd = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, remaining)))
+            guard !Task.isCancelled, let self, loadProgress?.id == token else { return }
+            loadProgress = nil
+            loadProgressImage = nil
+        }
+    }
+
+    /// A load ended without changing images. If the image on display is still being prepared, its own ring comes back and
+    /// carries on. Otherwise the ring of the load ends.
+    private func endProgress(ofCancelledLoad id: UUID) {
+        if let stashed = displayedProgress, stashed.image == activeHistoryID, loadProgressImage == id {
+            displayedProgress = nil
+            loadProgressEnd?.cancel()
+            loadProgressEnd = nil
+            loadProgressImage = stashed.image
+            loadProgress = stashed.progress
+        } else {
+            finishProgress(for: id)
+        }
+    }
+
+    private func noteBackupInUse() {
+        if result?.usesBackup == true { backupInUse = true }
+    }
+
+    /// Leaving the image or closing the panel ends the wait: the document reader's text replaces Live Text's.
+    private func applyDocumentTextAfterLeaving() {
+        guard let reading = documentTextAfterLeaving, var current = result else { return }
+        documentTextAfterLeaving = nil
+        backupInUse = false
+        let draft = currentDraft
+        current.analysis = Recognition(transcript: reading.text)
+        current.usesBackup = false
+        result = current
+        // Check the transcript selection against the new text, as loading does. The saved draft keeps its ranges until the
+        // user changes it, so build 28, which reads Live Text's text, still finds them.
+        nativeRanges = draft.trustedRanges(in: reading.text)
+        savedDraft = nil
+        if restoreImageRangesIfPossible() { saveDraft() }
+    }
+
+    private func stopFollowingReading(keepingTableRecovery: Bool = false) {
+        if let watchedID { history?.readings.stopWatching(watchedID) }
+        watchedID = nil
+        if !keepingTableRecovery {
+            tableRecovery?.cancel()
+            tableRecovery = nil
+        }
+    }
+
+    /// A table's identity comes from its text and place, so the tuned reader may not find the table that saved cells refer
+    /// to. Read the image once more exactly as build 28 did. If that finds the table, keep it under its saved identity in
+    /// place of the new one there, so the selection and edits fit unchanged, also in build 28. Otherwise leave them untouched.
+    private func recoverTables(of reading: TextReading, for id: UUID) {
+        tableRecovery?.cancel()
+        tableRecovery = nil
+        guard !tableRecoveryTried.contains(id), let selection = tableSelection, let history, let pixels = result?.pixels else { return }
+        let missing = selection.referencedTableIDs.subtracting(reading.tables.map(\.id))
+        guard !missing.isEmpty else { return }
+        tableRecovery = Task(name: "Find saved tables") { [weak self] in
+            let earlier = try? await ReadingTurns.shared.run { try await DocumentLayout.tablesAsInBuild28(in: pixels) }
+            guard !Task.isCancelled, let self else { return }
+            // Once per image and launch: a table that build 28's reading doesn't find either won't turn up on the next open.
+            tableRecoveryTried.insert(id)
+            let found = (earlier ?? []).filter { missing.contains($0.id) }
+            guard !found.isEmpty, activeHistoryID == id else {
+                tableRecovery = nil
+                return
+            }
+            var updated = reading
+            for table in found {
+                func shared(_ index: Int) -> CGFloat {
+                    let both = updated.tables[index].bounds.intersection(table.bounds)
+                    return both.isNull ? 0 : both.width * both.height
+                }
+                let place = updated.tables.indices.max { shared($0) < shared($1) }
+                if let place, shared(place) > 0 { updated.tables[place] = table }
+                else { updated.tables.append(table) }
+            }
+            await history.readings.replaceSaved(updated, for: id)
+            guard !Task.isCancelled, activeHistoryID == id else { return }
+            result?.document = DocumentLayout(updated)
+            tableRecovery = nil
+        }
+    }
+
+    @discardableResult
+    private func restoreImageRangesIfPossible() -> Bool {
+        guard mode == .verify, let savedImageRanges, !savedImageRanges.isEmpty,
+              nativeRanges.count == savedImageRanges.count, let result, let map = result.fragmentMap,
+              let spans = map.restoredSpans(for: nativeRanges, in: result.analysis.transcript) else { return false }
+        // Keep the text exactly as it was selected in the transcript, where wrapped lines may already be joined.
+        let transcript = result.analysis.transcript
+        fragments = zip(spans, nativeRanges).map { span, range in
+            var fragment = SelectedFragment(span)
+            if let selected = Range(range, in: transcript) { fragment.text = String(transcript[selected]) }
+            return fragment
+        }
+        if let nativePreview { fragments.replacePreview(with: nativePreview) }
+        savedDraft = nil
+        nativePreview = nil
+        selection = ""
+        nativeRanges = []
+        self.savedImageRanges = nil
+        return true
     }
 
     private func restoreNativeText(_ draft: SavedSelection, transcript: String) {
@@ -754,106 +979,22 @@ final class PanelModel {
         savedImageRanges = savedImageText && fragments.isEmpty && !selection.isEmpty ? draft.nativeRanges : nil
     }
 
-    // Copy All and the transcript are usable while character coordinates are still being computed.
-    private func prepareFragmentsIfNeeded() {
-        prepareDocumentIfNeeded()
-        guard geometryTask == nil, let result, result.preparingFragments else { return }
-        let pixels = result.pixels
-        let transcript = result.analysis.transcript
-        // The reading may belong to a newer image that is still loading.
-        let started = reading?.pixels === pixels ? reading?.task : nil
-        if started != nil { reading = nil }
-        geometryTask = Task(name: "Locate selectable characters") { [weak self] in
-            let found = try? await Self.locate(in: pixels, transcript: transcript, started: started)
-            guard !Task.isCancelled, let self, self.result?.pixels === pixels else { return }
-            self.result?.geometry = .ready(found?.map.isEmpty == false ? found?.map : nil)
-            self.geometryTask = nil
-            if let links = found?.links {
-                self.result?.links = links
-                self.remember(Located(map: self.result?.fragmentMap, links: links), for: self.activeHistoryID)
-            }
-            if self.restoreImageRangesIfPossible() { self.saveDraft() }
-            self.prepareDocumentIfNeeded()
-        }
-    }
-
-    // Only the displayed image needs document structure. Give ordinary text selection first use of Vision.
-    private func prepareDocumentIfNeeded() {
-        guard documentTask == nil, let result, !result.preparingFragments, result.document == nil else { return }
-        let pixels = result.pixels
-        documentTask = Task(name: "Read screenshot document structure", priority: .utility) { [weak self, recognizeDocument] in
-            var document = try? await recognizeDocument(pixels, result.links.needsDocumentLines)
-            let links = if let document { await Self.complete(result.links, with: document) } else { result.links }
-            document?.lines = []
-            guard !Task.isCancelled, let self, self.result?.pixels === pixels else { return }
-            self.result?.document = document ?? DocumentLayout()
-            self.result?.links = links
-            self.documentTask = nil
-            // Locating characters can fail. Remember tables only alongside a real result, so the next opening tries again.
-            let isLocated = result.analysis.transcript.isEmpty || self.located.contains { $0.id == self.activeHistoryID }
-            if let document, isLocated {
-                self.remember(Located(map: self.result?.fragmentMap, links: links, document: document), for: self.activeHistoryID)
-            }
-        }
-    }
-
-    @concurrent private static func complete(_ links: ImageLinks, with document: DocumentLayout) async -> ImageLinks {
-        var links = links
-        links.complete(with: document)
-        return links
-    }
-
-    @concurrent private static func locate(in pixels: CGImage, transcript: String, started: Task<FragmentMap.Reading, any Error>?)
-        async throws -> (map: FragmentMap, links: ImageLinks) {
-        try await withTaskCancellationHandler {
-            let reading = if let started { try await started.value } else { try await FragmentMap.read(pixels) }
-            try Task.checkCancellation()
-            async let links = ImageLinks(transcript: transcript, lines: reading.rawLines)
-            return (reading.map(referenceText: transcript), await links)
-        } onCancel: { started?.cancel() }
-    }
-
-    private func remember(_ found: Located, for id: UUID?) {
-        guard let id else { return }
-        // Forget this ID's earlier result and any image that has left history.
-        located.removeAll { old in old.id == id || history?.entries.contains { $0.id == old.id } != true }
-        located.append((id, found))
-        if located.count > Self.locatedLimit { located.removeFirst() }
-    }
-
-    @discardableResult
-    private func restoreImageRangesIfPossible() -> Bool {
-        guard mode == .verify, let savedImageRanges, !savedImageRanges.isEmpty,
-              nativeRanges.count == savedImageRanges.count, let result, let map = result.fragmentMap,
-              let spans = map.restoredSpans(for: nativeRanges, in: result.analysis.transcript) else { return false }
-        fragments = spans.map(SelectedFragment.init)
-        if let nativePreview { fragments.replacePreview(with: nativePreview) }
-        nativePreview = nil
-        selection = ""
-        nativeRanges = []
-        self.savedImageRanges = nil
-        return true
-    }
-
-    @concurrent static func recognize(_ pixels: CGImage) async throws -> Recognition {
-        try Task.checkCancellation()
-        return Recognition(transcript: try await ImageAnalyzer().analyze(pixels, orientation: .up, configuration: .init(.text)).transcript)
-    }
-
     func copy(all: Bool) {
         guard case .idle = phase, let result else { return }
         if !all && isSelectingCells { copyTable(); return }
+        noteBackupInUse()
         let string = all ? result.analysis.transcript : selectionText
         writeToPasteboard(string, confirmation: all ? "Copied all text." : "Copied selection.")
     }
 
     func copyPreviewText(_ string: String) {
         guard case .idle = phase, hasSelection else { return }
+        noteBackupInUse()
         writeToPasteboard(string, confirmation: "Copied selection.")
     }
 
     /// Links have buttons on the image, except while its cells are being selected.
-    var links: [ImageLink] { isSelectingCells ? [] : result?.links.placed ?? [] }
+    var links: [ImageLink] { isSelectingCells ? [] : result?.links ?? [] }
 
     func copyLink(_ link: ImageLink) -> Bool {
         guard case .idle = phase else { return false }

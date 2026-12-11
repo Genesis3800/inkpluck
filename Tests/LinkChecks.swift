@@ -8,8 +8,7 @@ import Synchronization
 enum LinkChecks {
     static func run(directory: URL) async throws {
         try await checkAddresses()
-        try await checkPlacement()
-        try await checkDocumentPlacement()
+        try await checkReaderLinks()
         try await checkCrowdsAndTinyText()
         try await checkClicks()
         try await checkUnreadLink()
@@ -40,133 +39,55 @@ enum LinkChecks {
         }
     }
 
-    // MARK: Placement
+    // MARK: Links read from the picture
 
-    /// Each character is 10 by 20 pixels, and each row starts 40 pixels below the last.
-    private static func reading(_ lines: [String]) -> LinkReading { reading(lines.enumerated().map { ($0.element, $0.offset) }) }
-
-    private static func reading(_ lines: [(text: String, row: Int)]) -> LinkReading {
-        lines.map { text, row in (text, text.indices.enumerated().map { CGRect(x: $0.offset * 10, y: row * 40, width: 10, height: 20) }) }
-    }
-
-    /// The address, row and columns of every placed link.
-    private static func describe(_ links: ImageLinks) -> [String] {
-        links.placed.map {
-            let address = $0.url.absoluteString.dropFirst("https://".count)
-            return "\(address) \(Int($0.bounds.minY / 40)):\(Int($0.bounds.minX / 10))-\(Int($0.bounds.maxX / 10))"
-        }
-    }
-
-    private static func places(_ transcript: String, read lines: [String]) async -> [String] {
-        await describe(ImageLinks(transcript: transcript, lines: reading(lines)))
-    }
-
-    private static func places(_ transcript: String, read fast: [String] = [], document lines: [(text: String, row: Int)]) async -> [String] {
-        var links = await ImageLinks(transcript: transcript, lines: reading(fast))
-        var document = DocumentLayout()
-        document.lines = reading(lines)
-        links.complete(with: document)
-        return describe(links)
-    }
-
-    private static func checkPlacement() async throws {
-        let sentence = "the link to our page is https://example.com/abcd"
-        try check(await places(sentence, read: ["the link to our page is https:Ilexample.comlabcd"]) == ["example.com/abcd 0:24-48"],
-                  "A link is found although its slashes were read as letters")
-        try check(await places("See https://shop.example.net/team!", read: ["See https: //shop.example. netlteam !"]) == ["shop.example.net/team 0:4-35"],
-                  "A link is found although spaces were added")
-        try check(await places("Open example.com. Then wait", read: ["Open example.com. Then wait"]) == ["example.com 0:5-16"], "An address can end a sentence")
-        try check(await places("example.com/a\nexample.com/a", read: ["1 example.com/a", "2 example.com/a"])
-                    == ["example.com/a 0:2-15", "example.com/a 1:2-15"], "A repeated address gets a button each time")
-        let list = (1040...1047).map { "example.com/item/\($0)" }
-        try check(await places(list.joined(separator: "\n"), read: list).count == 8, "Nearly identical addresses each get their own line")
-        for lines in [["support.example.com", "example.comlpricing", "example.com"], ["support. example.com", "example.com /pricing", "example.com"]] {
-            let ends = lines[0].contains(" ") ? 20 : 19
-            try check(await places("example.com\nexample.com/pricing\nsupport.example.com", read: lines)
-                        == ["example.com 2:0-11", "example.com/pricing 1:0-\(ends)", "support.example.com 0:0-\(ends)"],
-                      "A short address is not placed inside a longer one\(ends == 20 ? " that was split" : "")")
-        }
-
-        // Each of these could put a button beside the wrong address, so it is left to the document reader.
-        for (transcript, lines, doubt) in [
-            ("log.info", ["catalog.info", "log.information", "log.info.gz"], "a name inside another word or file name"),
-            ("Open example.com. Then wait", ["example.com.crt and wait"], "a file name that starts like an address"),
-            ("example.com/a3/x\nexample.com/a8/x", ["example.com/a7/x"], "a line as close to one address as to another"),
-            ("example.com/item/1238\nexample.com/item/1233", ["example.com/item/1233", "example.com/item/1233"], "two lines that read the same"),
-            ("example.com/item/1233", ["example.com/item/1233", "example.com/item/1233"], "one line more than Live Text found"),
-            ("example.com/item/1238\nexample.com/item/1233", ["example.com/item/1233"], "a line that one misread digit could explain"),
-            ("https://shop.example.net/eUErrjf\nhttps://shop.example.net/cUErrjf", ["https:Ilshop. exarnple.netleUErrJf"], "one letter in a badly read line"),
-            ("http://cdn.example.com/watch?v=3VNt53M71iB) I left\n(https://cdn.example.com) I think", ["http'.Ilcdn.example.comlwatchTr3VNt53M71i81 I leftlwo"],
-             "the start of a longer address with another scheme"),
-            ("example.com/ docs\nx.com/ posts", ["•xampl•.coml doc8", "coml posts"], "the end of a longer name"),
-            ("example.com/7\nor example.com", ["example.comn", "or"], "a longer address without its ending"),
-            ("example.com/pricing\nexample.com", ["example.com"], "what may be left of a longer address"),
-            ("example.com/x.com\nexample.com | x.com", ["example.com | x.com"], "two addresses that could be one longer one"),
-            ("example.com/fall\nexample.com/tall", ["example.com/lall", "example.com/lall"], "addresses that look alike")
-        ] {
-            try check(await places(transcript, read: lines).isEmpty, "No button is guessed from \(doubt)")
-        }
-
+    /// The document reader's own lines supply each address and its letters.
+    private static func checkReaderLinks() async throws {
         // Expected positions come from the fixture's font, independently of Vision.
-        let read = try await FragmentMap.read(ImageImport.decode(.bytes(page([sentence]))))
-        let bounds = await ImageLinks(transcript: sentence, lines: read.rawLines).placed.first?.bounds ?? .null
-        try check(abs(bounds.minX - point(after: "the link to our page is ", row: 0).x) < 6 && abs(bounds.maxX - point(after: sentence, row: 0).x) < 6
+        let sentence = "the link to our page is https://example.com/abcd"
+        let read = try await DocumentReader.read(ImageImport.decode(.bytes(page([sentence]))))
+        let bounds = read.links.first?.bounds ?? .null
+        try check(read.links.map(\.url.absoluteString) == ["https://example.com/abcd"]
+                    && abs(bounds.minX - point(after: "the link to our page is ", row: 0).x) < 6 && abs(bounds.maxX - point(after: sentence, row: 0).x) < 6
                     && bounds.contains(CGPoint(x: bounds.midX, y: point(after: "", row: 0).y)), "A real link is placed on its letters")
-    }
-
-    private static func checkDocumentPlacement() async throws {
-        let transcript = "example.com/fall\nexample.com/tall\nexample.com/news"
-        var links = await ImageLinks(transcript: transcript, lines: reading(["", "", "", "example.com/news"]))
-        var document = DocumentLayout()
-        document.lines = reading([("example.com/tall", 1), ("example.com/news", 3), ("example.com/fall", 0), ("example.com/unseen", 5)])
-        document.codes = [try unwrap(URL(string: "https://example.com/map").flatMap { ImageLink(url: $0, letters: [CGRect(x: 300, y: 0, width: 80, height: 80)]) })]
-        for _ in 1...2 { links.complete(with: document) }
-        try check(describe(links) == ["example.com/fall 0:0-16", "example.com/tall 1:0-16", "example.com/news 3:0-16", "example.com/map 0:30-38"],
-                  "The document reader places the rest and adds QR codes, but no links that Live Text didn't report")
-        try check(await places("example.com/item/1233\nexample.com/item/1238\nexample.com", document: [("example.com/item/1238", 1), ("example.com", 2)])
-                    == ["example.com/item/1238 1:0-21", "example.com 2:0-11"], "One address that it missed doesn't take the buttons of others like it")
-        try check(await places("example.com\nexample.com/2", document: [("example.com 2", 1), ("example.com", 0)]).isEmpty,
-                  "An address that turns up too often may be what it read of a longer one")
-        try check(await places("example.com/item/1288", document: [("example.com/item/1233", 0), ("example.com/item/1238", 1), ("example.com/item/1288", 2)])
-                    == ["example.com/item/1288 2:0-21"], "Its closest match counts, not its first")
-        try check(await places("/example.com/S7\nhttps://example.com/57\nhttps://example.com/S7",
-                               document: [("/example.com/57", 0), ("https://example.com/57", 1), ("https://example.com/S7", 2)])
-                    == ["example.com/S7 0:1-15", "example.com/57 1:0-22", "example.com/S7 2:0-22"], "A link without its https keeps its own place among look-alikes")
-        try check(await places("example.com/v1\nexample.com/vl", document: [("example.com/vl", 1), ("example.com/vl", 0)])
-                    == ["example.com/v1 0:0-14", "example.com/vl 1:0-14"], "Look-alike addresses that it reads the same go by their order from the top")
-        try check(await places("example.com/v1\nexample.com/vl", document: [("example.com/vl", 1)]) == ["example.com/vl 1:0-14"],
-                  "Without a place for each, only the exact one counts")
-        let guess = await places("example.com/a1\nexample.com/b2", read: ["example.com/b2"])
-        let corrected = await places("example.com/a1\nexample.com/b2", read: ["example.com/b2"], document: [("example.com/a1", 0), ("example.com/b2", 1)])
-        try check(guess == ["example.com/b2 0:0-14"] && corrected == ["example.com/a1 0:0-14", "example.com/b2 1:0-14"],
-                  "It corrects a button beside the wrong address")
-        try check(await places("x.com", read: ["x.com"], document: [("x.company", 0)]).isEmpty, "It removes a button from a longer word")
-        try check(await places("https: //api.example.com/v7/a\nhttps://api.example.com/v1/a", document: [("https://api.example.com/v7/a", 0), ("https://api.example.com/v1/a", 1)])
-                    == ["api.example.com/v7/a 0:8-28", "api.example.com/v1/a 1:0-28"], "An address that Live Text split keeps its own place")
-        try check(await places("https://api.example.com/v1/a\nhttps://api.example.com/v2/a",
-                               document: [("GET https://api .example.com/v1/a 200", 0), ("GET https: //api.example.com/v2/a 200", 1)])
-                    == ["api.example.com/v1/a 0:4-33", "api.example.com/v2/a 1:4-33"], "An address with a space read into it keeps its place")
-        try check(await places("fetch('https://example.net/news').then(r", document: [("fetch('https://example.net/news').then(r", 0)]) == ["example.net/news 0:7-31"],
-                  "A link inside a longer run of text gets only its own letters")
+        let repeated = try await DocumentReader.read(ImageImport.decode(.bytes(page(["1 example.com/a", "2 example.com/a"]))))
+        try check(repeated.links.map(\.url.absoluteString) == ["https://example.com/a", "https://example.com/a"]
+                    && repeated.links[0].bounds.maxY < repeated.links[1].bounds.minY, "A repeated address gets a button each time")
+        // Copy All may join a word that continues on the next line and drop its hyphen. The button keeps the printed address.
+        let wrapped = try await DocumentReader.read(ImageImport.decode(.bytes(page(["Read https://example.com/release-", "notes before you install."]))))
+        try check(wrapped.links.map(\.url.absoluteString) == ["https://example.com/release-"] && (wrapped.links.first?.bounds.maxY ?? 99) < 70,
+                  "An address that wraps after a hyphen keeps the hyphen as printed, on its own line")
         let caption = "Scan this code."
-        let qrOnly = try await DocumentLayout.recognize(in: ImageImport.decode(.bytes(page([caption], code: "https://example.com/map"))))
-        try check(qrOnly.lines.isEmpty && qrOnly.codes.map(\.url.absoluteString) == ["https://example.com/map"],
-                  "A QR code is recognized without measuring letters in an ordinary caption")
+        let qrOnly = try await DocumentReader.read(ImageImport.decode(.bytes(page([caption], code: "https://example.com/map"))))
+        try check(qrOnly.links.map(\.url.absoluteString) == ["https://example.com/map"], "A QR code gets a button when the text has no links")
         // It gives one box for a whole run of letters, except in Chinese and Japanese.
         for (text, address, limit) in [("fetch('https://example.net/news').then(read)", "https://example.net/news", 30.0),
                                        ("会議の議事録（status.example.org/pricing）を確認してください。", "status.example.org/pricing", 12.0)] {
-            var real = await ImageLinks(transcript: text, lines: [])
-            real.complete(with: try await DocumentLayout.recognize(in: ImageImport.decode(.bytes(page([text]))), locatingTextLinks: true))
+            let reading = try await DocumentReader.read(ImageImport.decode(.bytes(page([text]))))
             let before = text.prefix(upTo: try unwrap(text.range(of: address)).lowerBound)
             let (start, end) = (point(after: String(before), row: 0).x, point(after: before + address, row: 0).x)
-            let bounds = real.placed.first?.bounds ?? .null
+            let bounds = reading.links.first?.bounds ?? .null
             try check(abs(bounds.minX - start) < limit && abs(bounds.maxX - end) < limit, "It locates \(address) inside a longer run of text")
         }
-        guard let fall = links.placed.first else { throw CheckFailure("Missing link.") }
+        // Sixteen letters of 10 by 20 pixels, from the left edge.
+        let fall = try unwrap(URL(string: "https://example.com/fall").flatMap {
+            ImageLink(url: $0, letters: (0..<16).map { CGRect(x: $0 * 10, y: 0, width: 10, height: 20) })
+        })
         try check(!fall.isTouched(by: CGRect(x: -50, y: 0, width: 52, height: 20)) && fall.isTouched(by: CGRect(x: -50, y: 0, width: 58, height: 20))
                     && fall.isTouched(by: CGRect(x: 152, y: 0, width: 60, height: 20)) && !fall.isTouched(by: CGRect(x: 0, y: 40, width: 160, height: 20)),
                   "Selecting either end of an address touches it, and selecting beside it does not")
         try check(fall.isTouched(by: CGRect(x: 61, y: 2, width: 3, height: 16)), "So does selecting a letter narrower than its box")
+    }
+
+    /// Removes the letter positions of `word` from a reading, as on a line whose letters the reader couldn't place.
+    nonisolated private static func unlocate(_ word: String, onLineContaining marker: String? = nil, in reading: inout TextReading) {
+        for index in reading.lines.indices {
+            let text = reading.lines[index].text
+            if let marker, !text.contains(marker) { continue }
+            guard let range = text.range(of: word, options: .backwards) else { continue }
+            let lower = text.distance(from: text.startIndex, to: range.lowerBound), upper = text.distance(from: text.startIndex, to: range.upperBound)
+            for offset in lower..<upper where offset < reading.lines[index].boxes.count { reading.lines[index].boxes[offset] = .null }
+        }
     }
 
     // MARK: Buttons
@@ -313,10 +234,12 @@ enum LinkChecks {
         try check(before && smaller && full.buttons.visibleLabel == nil, "The label stays in view when the window gets smaller, and goes when the pointer is outside")
     }
 
-    /// The document reader can place a link whose letters the fast recognizer did not read well enough to select.
+    /// A link can have a button where its letters have no position to select.
     private static func checkUnreadLink() async throws {
         let pixels = try await ImageImport.decode(.bytes(page(["HARBOR LANTERN MEADOW"])))
-        let map = try await FragmentMap.recognize(in: pixels, referenceText: "HARBOR MEADOW")
+        var reading = try await DocumentReader.read(pixels)
+        unlocate("LANTERN", in: &reading)
+        let map = FragmentMap(reading)
         let (from, to) = (point(after: "HARBOR ", row: 0), point(after: "HARBOR LANTERN", row: 0))
         let letters = (0..<7).map { CGRect(x: from.x + CGFloat($0) * (to.x - from.x) / 7, y: from.y - 12, width: (to.x - from.x) / 7, height: 24) }
         let link = try unwrap(URL(string: "https://example.com").flatMap { ImageLink(url: $0, letters: letters) })
@@ -346,21 +269,29 @@ enum LinkChecks {
         let gate = Gate()
         var opened: [URL] = []
         var opens = true
-        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), recognizeDocument: { pixels, locatingTextLinks in
+        var readers = TextReaders.system
+        readers.document = { pixels in
             gate.arrive()
             while !gate.isOpen { try await Task.sleep(for: .milliseconds(10)) }
-            return try await DocumentLayout.recognize(in: pixels, locatingTextLinks: locatingTextLinks)
-        }, openAddress: { opened.append($0); return opens })
+            var reading = try await DocumentReader.read(pixels)
+            // The middle of the first address has no letter positions, as when the reader gives a word no box.
+            unlocate("example.com", onLineContaining: "example.com/abcd", in: &reading)
+            return reading
+        }
+        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), readers: readers,
+                               openAddress: { opened.append($0); return opens })
         let stage = Stage(PanelView(model: model).environment(\.accessibilityEnabled, true))
         defer { stage.close() }
         try await collectAndOpen(page([sentence, bare, coded], code: "https://example.com/map"), in: model, on: board)
-        try await waitUntil("links") { model.links.count == 3 }
         try await waitUntil("document reader") { gate.arrivals == 1 }
-        try check(model.result?.document == nil, "Buttons come from Live Text without waiting for the document reader")
+        try await waitUntil("Live Text standing in") { model.canCopyAll }
+        try check(model.links.isEmpty && model.result?.document == nil && model.result?.fragmentMap == nil,
+                  "While the document reader is held, Live Text's text stands in and buttons wait for the document reader")
         gate.open()
-        try await waitUntil("QR code", timeout: .seconds(120)) { model.result?.document != nil }
+        try await waitUntil("buttons", timeout: .seconds(120)) { model.result?.document != nil && model.links.count == 4 }
         try check(model.links.map(\.url.absoluteString).filter { !$0.contains("/d/") }
-                    == ["https://example.com/abcd", "https://example.org/workshop", "https://example.com/map"], "The QR code's button follows")
+                    == ["https://example.com/abcd", "https://example.org/workshop", "https://example.com/map"],
+                  "The buttons, and the QR code's after them, arrive with the document reader")
         guard let result = model.result else { throw CheckFailure("No image.") }
         var surface: NSImageView?
         try await waitUntil("four buttons") {
@@ -438,7 +369,7 @@ enum LinkChecks {
         let after = shows(page)
         try gesture(.leftMouseUp, "the link to our page")
         try check(before && !during && after && model.selectionText == "page", "The button hides as soon as a drag reaches the link, and returns if it leaves")
-        // The end of this address was misread, so its letters can't be selected. A fast drag can jump straight there.
+        // The middle of this address has no letter positions, so it can't be selected. A fast drag can jump straight past it.
         for path in [["the link to our page is https://example.com/abc"], ["the link to our page is https://example.", "the link to our page is https://example.com/abc"]] {
             try gesture(.leftMouseDown, "the link to our ")
             for stop in path { try gesture(.leftMouseDragged, stop) }
@@ -516,7 +447,7 @@ enum LinkChecks {
         guard let second = model.activeHistoryID else { throw CheckFailure("The second image was not saved.") }
         model.selectHistory(first)
         try await waitUntil("first image again") { model.activeHistoryID == first && model.canCopyAll }
-        try check(model.links.count == 4 && gate.arrivals == 2, "Going back to a recent screenshot reuses its links and QR code")
+        try check(model.links.count == 4 && gate.arrivals == 2, "Going back to a screenshot reuses its saved links and QR code")
         model.commitFragment(try unwrap(result.fragmentMap?.word(at: point(after: "the link to our page is ht", row: 0))), additive: false)
         model.selectHistory(second)
         try await waitUntil("second image again") { model.activeHistoryID == second && model.canCopyAll }

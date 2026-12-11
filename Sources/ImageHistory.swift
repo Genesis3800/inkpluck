@@ -30,6 +30,7 @@ final class ImageHistory {
     private(set) var needsRepair = false
     private(set) var skippedFromLastCopy = 0
     let search: HistorySearch
+    let readings: ImageReadings
     @ObservationIgnored var onMissingDraft: ((UUID) -> Void)?
     @ObservationIgnored var onHistoryCleared: ((Set<UUID>, Bool) -> Void)?
 
@@ -93,11 +94,17 @@ final class ImageHistory {
         case failure(String)
     }
 
-    init(store: HistoryStore, pasteboard: NSPasteboard) {
+    init(store: HistoryStore, pasteboard: NSPasteboard, readers: TextReaders = .system,
+         preparation: ReaderReadiness.Steps = .system) {
         self.store = store
-        self.search = HistorySearch(store: store)
+        let readings = ImageReadings(store: store, readers: readers,
+                                     readiness: ReaderReadiness(steps: preparation, clock: readers.clock))
+        self.readings = readings
+        self.search = HistorySearch(store: store) { [weak readings] id in try await readings?.searchText(for: id) }
         self.pasteboard = pasteboard
         self.access = pasteboard.accessBehavior
+        readings.onDocumentText = { [weak self] id, text in self?.search.replaceText(text, for: id) }
+        readings.onSaved = { [weak self] id, size in self?.recordSize(size, for: id) }
     }
 
     func start(restoringAfterUpdate: Bool = false, entriesChanged: @escaping () -> Void) {
@@ -116,9 +123,10 @@ final class ImageHistory {
                 case .capture(let capture):
                     if case .file = capture.input, quitting.isRequested { continue }
                     do {
-                        let pixels = try await ImageImport.decode(capture.input)
-                        if let insertion = try await store.capture(pixels, at: capture.date, promoteExisting: capture.promoteExisting,
-                                                                   automaticClipboard: capture.version, submittedAt: capture.submittedAt) {
+                        let decoded = try await ImageImport.decodeKeepingSize(capture.input)
+                        if let insertion = try await store.capture(decoded.image, at: capture.date, promoteExisting: capture.promoteExisting,
+                                                                   automaticClipboard: capture.version, submittedAt: capture.submittedAt,
+                                                                   pixelsPerPoint: decoded.pixelsPerPoint) {
                             output.yield(.inserted(insertion))
                         }
                     } catch is ImageImport.Failure {
@@ -181,7 +189,7 @@ final class ImageHistory {
                     await search.refreshStorageUsage()
                 case .inserted(let insertion):
                     merge(insertion)
-                    search.updateEntries(entries.map(\.id))
+                    updateReaderAndSearchEntries()
                     entriesChanged()
                     await search.refreshStorageUsage()
                 case .copyFinished(let outcome, let completion):
@@ -255,6 +263,8 @@ final class ImageHistory {
         monitor = watcher
         watcher.suspendedForUpdate = restoringAfterUpdate
         watcher.start()
+        // macOS may still have to prepare the document reader, which takes most of a minute the first time.
+        readings.readiness.start()
     }
 
     private func reportUnavailable(_ error: any Error, doing task: String) {
@@ -275,7 +285,7 @@ final class ImageHistory {
 
     private func publish(_ snapshot: HistoryStore.Snapshot) {
         entries = snapshot.entries
-        search.updateEntries(entries.map(\.id))
+        updateReaderAndSearchEntries()
         preferredID = snapshot.activeID
         limit = snapshot.settings.limit
         monitor?.historyLimit = limit
@@ -295,6 +305,12 @@ final class ImageHistory {
     private func updateSize(_ size: Int64, for id: UUID) {
         let previous = sizes.updateValue(size, forKey: id) ?? 0
         usedBytes += size - previous
+    }
+
+    private func updateReaderAndSearchEntries() {
+        let ids = entries.map(\.id)
+        readings.keep(Set(ids))
+        search.updateEntries(ids)
     }
 
     private func merge(_ insertion: HistoryStore.Insertion) {
@@ -461,7 +477,10 @@ final class ImageHistory {
         }
     }
 
+    func pixelsPerPoint(for id: UUID) async -> Double { await store.pixelsPerPoint(for: id) }
+
     func image(for id: UUID) async throws -> CGImage { try await store.image(for: id) }
+    func readingEstimate(for id: UUID) -> Double { store.readingEstimate(for: id) }
 
     func draft(for id: UUID) -> SavedSelection {
         if let draft = deferredDrafts[id] { return draft }
@@ -482,6 +501,13 @@ final class ImageHistory {
             if try !writeDraft(draft, for: id) { onMissingDraft?(id) }
         }
         catch { notice = "Couldn’t save the selection. \(error.localizedDescription)" }
+    }
+
+    /// A saved reading changed an image's size. Writes made off the main thread can arrive out of order.
+    private func recordSize(_ size: HistoryStore.DraftSize, for id: UUID) {
+        if let newer = editedSizes[id], newer.savedAt > size.savedAt { return }
+        editedSizes[id] = size
+        if sizes[id] != nil { updateSize(size.bytes, for: id) }
     }
 
     private func writeDraft(_ draft: SavedSelection, for id: UUID, makeActive: Bool = false) throws -> Bool {

@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import Vision
 
 struct FragmentSpan: Codable, Equatable, Sendable {
     let range: Range<Int>
@@ -19,115 +18,57 @@ struct FragmentMap: Sendable {
         var end: Int { start + boxes.count }
     }
 
+    /// Where a printed line sits in the reader's own text, so a selection in the transcript can be found on the image.
+    fileprivate struct Trace: Sendable {
+        let start: Int
+        let transcriptStart: Int
+        /// The characters that Copy All kept: all of the line, or all but a dropped hyphen.
+        let count: Int
+    }
+
     let imageSize: CGSize
     fileprivate let characters: [Character]
     fileprivate let lines: [Line]
+    fileprivate var traces: [Trace] = []
+    /// The text that `traces` refer to.
+    fileprivate var tracedText: String?
     var isEmpty: Bool { firstTextBounds == nil }
     var firstTextBounds: CGRect? { lines.first { !$0.bounds.isNull }?.bounds }
-
-    /// The fast recognizer's result before it is compared with the transcript.
-    struct Reading: Sendable {
-        fileprivate struct Line: Sendable {
-            let observation: RecognizedTextObservation
-            let text: String
-            let boxes: [CGRect]
-        }
-        fileprivate let size: CGSize
-        fileprivate let lines: [Line]
-        /// Everything that was read, including the letters that can't be selected.
-        var rawLines: [(text: String, boxes: [CGRect])] { lines.map { ($0.text, $0.boxes) } }
-    }
-
-    @concurrent
-    static func recognize(in image: CGImage, referenceText: String? = nil) async throws -> FragmentMap {
-        try await read(image).map(referenceText: referenceText)
-    }
-
-    @concurrent
-    static func read(_ image: CGImage) async throws -> Reading {
-        try Task.checkCancellation()
-        let size = CGSize(width: image.width, height: image.height)
-        let imageRect = CGRect(origin: .zero, size: size)
-        var request = RecognizeTextRequest()
-        // The fast recognizer locates individual characters. The accurate recognizer gives word boxes.
-        request.recognitionLevel = .fast
-        request.usesLanguageCorrection = false
-        request.minimumTextHeightFraction = min(request.minimumTextHeightFraction, Float(8 / size.height))
-        let observations = try await request.perform(on: image, orientation: .up)
-        // Vision answers one character at a time, and each answer costs more on a longer line.
-        let lines = try await withThrowingTaskGroup(of: (Int, Reading.Line?).self) { group in
-            for (index, observation) in observations.enumerated() {
-                group.addTask {
-                    guard let candidate = observation.topCandidates(1).first, !candidate.string.isEmpty else { return (index, nil) }
-                    let text = candidate.string
-                    var boxes: [CGRect] = []
-                    for start in text.indices {
-                        if boxes.count.isMultiple(of: 32) { try Task.checkCancellation() }
-                        boxes.append(candidate.boundingBox(for: start..<text.index(after: start))?.boundingBox
-                            .toImageCoordinates(size, origin: .upperLeft).intersection(imageRect) ?? .null)
-                    }
-                    return (index, Reading.Line(observation: observation, text: text, boxes: boxes))
-                }
-            }
-            var ordered = [Reading.Line?](repeating: nil, count: observations.count)
-            for try await (index, line) in group { ordered[index] = line }
-            return ordered.compactMap { $0 }
-        }
-        return Reading(size: size, lines: lines)
-    }
 }
 
-extension FragmentMap.Reading {
-    func map(referenceText: String?) -> FragmentMap {
-        let reference = referenceText.map(TranscriptVocabulary.init)
+extension FragmentMap {
+    /// The letters of a document reading. A line that can't be dragged across keeps its text but no letter positions.
+    init(_ reading: TextReading) {
         var characters: [Character] = []
-        var lines: [FragmentMap.Line] = []
-        for source in self.lines {
-            let text = source.text
-            let observation = source.observation
-            let trusted = reference?.trustedIndices(in: text)
+        var lines: [Line] = []
+        var traces: [Trace] = []
+        for source in reading.lines {
             if !lines.isEmpty { characters.append("\n") }
             let start = characters.count
             var boxes: [CGRect] = []
-            var previousBox = CGRect.null
-            for index in text.indices {
-                let rect = trusted?.contains(index) == false ? CGRect.null : source.boxes[boxes.count]
-                let box = rect.isEmpty ? CGRect.null : rect
-                if !box.isNull && box == previousBox {
-                    // If Vision gives adjacent characters one shared box, neither has an independent hit target.
+            var previous = CGRect.null
+            for (index, character) in source.text.enumerated() {
+                let placed = source.selectable && index < source.boxes.count ? source.boxes[index] : .null
+                let box = placed.isEmpty ? CGRect.null : placed
+                if !box.isNull && box == previous {
+                    // Two characters with one shared box have no independent hit target.
                     boxes[boxes.count - 1] = .null
                     boxes.append(.null)
                 } else {
                     boxes.append(box)
                 }
-                previousBox = box
-                characters.append(text[index])
+                previous = box
+                characters.append(character)
             }
-            // Use the recognized baseline for rotated lines and the logical direction for RTL text.
-            let left = observation.topLeft.toImageCoordinates(size, origin: .upperLeft)
-            let right = observation.topRight.toImageCoordinates(size, origin: .upperLeft)
-            let direction: CGVector
-            switch observation.textDirection {
-            case .rightToLeft: direction = CGVector(dx: left.x - right.x, dy: left.y - right.y)
-            case .topToBottom:
-                let bottom = observation.bottomLeft.toImageCoordinates(size, origin: .upperLeft)
-                direction = CGVector(dx: bottom.x - left.x, dy: bottom.y - left.y)
-            default:
-                if observation.textDirection == nil,
-                   let first = boxes.first(where: { !$0.isNull }), let last = boxes.last(where: { !$0.isNull }), first != last {
-                    direction = CGVector(dx: last.midX - first.midX, dy: last.midY - first.midY)
-                } else {
-                    direction = CGVector(dx: right.x - left.x, dy: right.y - left.y)
-                }
+            if let transcriptStart = source.start {
+                traces.append(Trace(start: start, transcriptStart: transcriptStart,
+                                    count: boxes.count - (source.dropsHyphen ? 1 : 0)))
             }
-            let bounds = boxes.reduce(CGRect.null) { $0.union($1) }
-            lines.append(FragmentMap.Line(start: start, boxes: boxes, bounds: bounds, direction: direction))
+            lines.append(Line(start: start, boxes: boxes, bounds: boxes.reduce(CGRect.null) { $0.union($1) }, direction: source.direction))
         }
-        return FragmentMap(imageSize: size, characters: characters, lines: lines)
+        self.init(imageSize: reading.size, characters: characters, lines: lines, traces: traces, tracedText: reading.text)
     }
-}
 
-extension FragmentMap {
     /// A caret is the insertion boundary on the side of the glyph nearest the pointer.
     func caret(at point: CGPoint, nearest: Bool) -> Int? {
         guard let (line, offset) = hit(at: point, nearest: nearest) else { return nil }
@@ -158,6 +99,49 @@ extension FragmentMap {
         }
         guard let firstLine else { return nil }
         return FragmentSpan(range: range, text: String(characters[range]), boxes: boxes, firstLine: firstLine)
+    }
+
+    /// The characters a saved drag takes up in this reading, as runs of neighbouring characters.
+    func ranges(of span: FragmentSpan) -> [Range<Int>] {
+        // A drag made from this reading keeps its exact range, spaces at its ends included.
+        if self.span(in: span.range) == span { return [span.range] }
+        // One from an earlier reading is found by position. Spaces and line breaks have no place on the image: they join the
+        // letters around them, and the drag takes as many at each end as it had.
+        var covered: [Int] = []
+        for line in lines where !line.bounds.isNull && span.boxes.contains(where: { $0.intersects(line.bounds) }) {
+            for (offset, box) in line.boxes.enumerated() where !box.isNull {
+                let center = CGPoint(x: box.midX, y: box.midY)
+                if span.boxes.contains(where: { $0.contains(center) }) { covered.append(line.start + offset) }
+            }
+        }
+        var runs: [Range<Int>] = []
+        for index in covered.sorted() {
+            if let last = runs.last, (last.upperBound..<index).allSatisfy({ !hasPlace($0) }) {
+                runs[runs.count - 1] = last.lowerBound..<index + 1
+            } else {
+                runs.append(index..<index + 1)
+            }
+        }
+        guard let first = runs.first, let last = runs.last else { return [] }
+        var lower = first.lowerBound, upper = last.upperBound
+        var leading = span.text.prefix(while: \.isWhitespace).count
+        while leading > 0, lower > 0, characters[lower - 1].isWhitespace { lower -= 1; leading -= 1 }
+        var trailing = span.text.reversed().prefix(while: \.isWhitespace).count
+        while trailing > 0, upper < characters.count, characters[upper].isWhitespace { upper += 1; trailing -= 1 }
+        runs[0] = lower..<runs[0].upperBound
+        runs[runs.count - 1] = runs[runs.count - 1].lowerBound..<upper
+        return runs
+    }
+
+    /// Whether a character has a place on the image. Line breaks between lines have none.
+    private func hasPlace(_ index: Int) -> Bool {
+        var low = 0, high = lines.count
+        while low < high {
+            let middle = (low + high) / 2
+            if lines[middle].end <= index { low = middle + 1 } else { high = middle }
+        }
+        guard low < lines.count, lines[low].start <= index else { return false }
+        return !lines[low].boxes[index - lines[low].start].isNull
     }
 
     /// The stretch of each line that a range covers, across any letters in it that have no position.
@@ -197,6 +181,7 @@ extension FragmentMap {
     /// Recover saved Live Text positions against the fast recognizer's independent text.
     /// When its transcript differs, match a unique enclosing line or whole token on both sides.
     func restoredSpans(for ranges: [NSRange], in transcript: String) -> [FragmentSpan]? {
+        if !traces.isEmpty, tracedText == transcript { return tracedSpans(for: ranges, in: transcript) }
         let mapped = String(characters)
         let sameText = mapped == transcript
         var spans: [FragmentSpan] = []
@@ -211,6 +196,27 @@ extension FragmentMap {
             }
             let upper = lower + transcript.distance(from: source.lowerBound, to: source.upperBound)
             guard let span = span(in: lower..<upper), span.text == transcript[source] else { return nil }
+            spans.append(span)
+        }
+        return spans
+    }
+
+    /// Every letter of the reader's own text belongs to a printed line, so a range there maps straight onto the image.
+    private func tracedSpans(for ranges: [NSRange], in transcript: String) -> [FragmentSpan]? {
+        func mapped(_ offset: Int) -> Int? {
+            traces.first { (offset - $0.transcriptStart) >= 0 && offset - $0.transcriptStart < $0.count }
+                .map { $0.start + offset - $0.transcriptStart }
+        }
+        let text = Array(transcript)
+        var spans: [FragmentSpan] = []
+        for range in ranges {
+            guard let source = Range(range, in: transcript) else { return nil }
+            let lower = transcript.distance(from: transcript.startIndex, to: source.lowerBound)
+            let upper = transcript.distance(from: transcript.startIndex, to: source.upperBound)
+            let letters = (lower..<upper).filter { !text[$0].isWhitespace }
+            guard let first = letters.first, let last = letters.last,
+                  letters.allSatisfy({ mapped($0) != nil }), let start = mapped(first), let end = mapped(last),
+                  start <= end, let span = span(in: start..<(end + 1)) else { return nil }
             spans.append(span)
         }
         return spans
@@ -267,55 +273,5 @@ extension FragmentMap {
             }
         }
         return best
-    }
-}
-
-/// Fast OCR can return Latin letters for a script that Live Text reads correctly.
-/// Leave uncorroborated words to the transcript while keeping small OCR disagreements editable.
-private struct TranscriptVocabulary {
-    private let words: Set<String>
-    private let variants: Set<String>
-    private let separators: Set<Character>
-
-    init(_ transcript: String) {
-        let words = Set(transcript.split(whereSeparator: Self.isSeparator).map(Self.fold))
-        self.words = words
-        self.variants = Set(words.lazy.flatMap(Self.substitutions))
-        self.separators = Set(transcript.filter(Self.isSeparator))
-    }
-
-    func trustedIndices(in text: String) -> Set<String.Index> {
-        let tokens = text.split(whereSeparator: Self.isSeparator)
-        var indices: Set<String.Index> = []
-        for token in tokens {
-            let key = Self.fold(token)
-            if words.contains(key) || Self.substitutions(key).contains(where: variants.contains) {
-                indices.formUnion(token.indices)
-            }
-        }
-        guard !indices.isEmpty || tokens.isEmpty else { return indices }
-        for index in text.indices where separators.contains(text[index]) {
-            indices.insert(index)
-        }
-        return indices
-    }
-
-    private static func isSeparator(_ character: Character) -> Bool {
-        !character.isLetter && !character.isNumber
-    }
-
-    private static func fold(_ token: Substring) -> String {
-        token.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
-                      locale: Locale(identifier: "en_US_POSIX"))
-    }
-
-    // One differing character in a longer word is plausible; an arbitrary one-letter word is not.
-    private static func substitutions(_ word: String) -> [String] {
-        guard (4...24).contains(word.count) else { return [] }
-        return word.indices.map { index in
-            var variant = word
-            variant.replaceSubrange(index..<word.index(after: index), with: "*")
-            return variant
-        }
     }
 }

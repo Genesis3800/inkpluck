@@ -28,36 +28,8 @@ struct ImageLink: Equatable, Sendable {
     }
 }
 
-/// Every link in one screenshot. Live Text supplies the addresses, and the other readers supply their positions.
-struct ImageLinks: Sendable {
-    private var placement: LinkPlacement?
-    private var letters: [[CGRect]?] = []
-    private(set) var placed: [ImageLink] = []
-
-    var needsDocumentLines: Bool { placement != nil }
-
-    init() {}
-
-    /// The fast recognizer's lines place many links at once.
-    init(transcript: String, lines: LinkReading) async {
-        let matches = await Self.webAddresses(in: transcript)
-        guard !matches.isEmpty else { return }
-        let placement = LinkPlacement(matches, in: transcript)
-        self.placement = placement
-        letters = placement.places(in: lines, isAccurate: false)
-        placed = links
-    }
-
-    /// The document reader is slower and more accurate. It places the rest, corrects mistakes and finds QR codes.
-    mutating func complete(with document: DocumentLayout) {
-        if let placement { letters = placement.places(letters, correctedBy: document.lines) }
-        placed = links + document.codes
-    }
-
-    private var links: [ImageLink] {
-        zip(placement?.urls ?? [], letters).compactMap { url, letters in letters.flatMap { ImageLink(url: url, letters: $0) } }
-    }
-
+/// Finding web addresses. Apple's detector decides what is a link.
+enum ImageLinks {
     /// Apple decides what is a link. Only web pages get a button, and never an address that carries a name or password.
     static func webAddresses(in text: String) async -> [(url: URL, range: Range<String.Index>)] {
         var found: [(url: URL, range: Range<String.Index>)] = []

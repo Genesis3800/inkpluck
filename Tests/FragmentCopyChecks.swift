@@ -180,7 +180,18 @@ struct FragmentCopyChecks {
         NSApplication.shared.setActivationPolicy(.prohibited)
         Task { @MainActor in
             do {
-                if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "copy-image" {
+                if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "prepare-reader" {
+                    // macOS prepares the document reader once per app and macOS build. Do it before any check waits on it.
+                    let readiness = ReaderReadiness(steps: .system, clock: SystemReadingClock())
+                    readiness.start()
+                    try await waitUntil("document reader prepared", timeout: .seconds(600)) { readiness.isReady && !readiness.isPreparing }
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "reader" {
+                    try await ReaderPipelineChecks.run()
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "ring" {
+                    try await RingChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "readings" {
+                    try await ReadingChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "copy-image" {
                     try await CopyImageChecks.run(fixture: URL(fileURLWithPath: CommandLine.arguments[1]),
                                                   directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "cleanup" {
@@ -188,6 +199,8 @@ struct FragmentCopyChecks {
                                                        directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "flow" {
                     try await HistoryFlowChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "zoom" {
+                    try await ZoomChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "links" {
                     try await LinkChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "document" {

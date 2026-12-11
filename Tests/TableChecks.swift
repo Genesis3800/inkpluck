@@ -127,32 +127,21 @@ enum TableChecks {
         try check(board.string(forType: .tabularText) == escaped, "History restoration retains exact table edits")
         await reopened.finishHistory()
 
-        guard let result = model.result, var document = result.document else { throw CheckFailure("Missing recognized table") }
-        // Recognize the same values at another position to exercise distinct table identities.
+        guard let result = model.result, case .reading(var reading)? = try store.savedReading(for: id) else {
+            throw CheckFailure("Missing saved table reading")
+        }
+        // Read the same values at another position to exercise distinct table identities.
         let crop = CGRect(x: 32, y: 0, width: result.pixels.width - 32, height: result.pixels.height)
         guard let cropped = result.pixels.cropping(to: crop),
-              let otherTable = try await DocumentLayout.recognize(in: cropped).tables.first,
+              let otherTable = try await DocumentReader.read(cropped).tables.first,
               otherTable.id != table.id else { throw CheckFailure("Missing second table identity") }
-        document.tables.append(otherTable)
-        let multipleTables = document
-        let (gate, release) = AsyncStream<Void>.makeStream()
-        defer { release.finish() }
-        let delayed = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp)) { _, _ in
-            for await _ in gate { break }
-            return multipleTables
-        }
+        reading.tables.append(otherTable)
+        guard try store.saveReading(reading, for: id) != nil else { throw CheckFailure("Could not save two tables") }
+        let delayed = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp))
         delayed.opened()
-        try await waitUntil("character selection before table restoration") { delayed.result?.fragmentMap != nil }
-        guard let span = delayed.result?.fragmentMap?.span(in: 0..<1) else { throw CheckFailure("Missing text range") }
-        delayed.commitFragment(span, additive: false)
-        delayed.editCopyPreview("My correction")
-        release.yield(())
-        try await waitUntil("delayed table result") { !delayed.tables.isEmpty }
-        try check(!delayed.isSelectingCells && delayed.selectionText == "My correction",
-                  "A late table result preserves a new text selection and its edited preview")
-        delayed.toggleCellSelection()
+        try await waitUntil("saved reading with two tables", timeout: .seconds(120)) { delayed.isSelectingCells && delayed.tables.count == 2 }
         try check(delayed.previewRowIndices == [1,3] && delayed.tableCellText(row: 3, column: 2) == "$49",
-                  "Returning to table mode still restores the previously saved rows and cells")
+                  "Reopening restores the previously saved rows and cells from the saved reading")
         delayed.commitCells(tableID: otherTable.id, rows: 2...2, columns: 1...2, additive: true)
         try check(delayed.selectedTable?.id == table.id && delayed.previewRowIndices == [1,3] && delayed.notice != nil,
                   "Command-drag across tables preserves the existing selection and explains the mismatch")
@@ -168,7 +157,7 @@ enum TableChecks {
                   "Returning to the first table starts a fresh selection and restores its corrected cell")
         await delayed.finishHistory()
 
-        let restored = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp)) { _, _ in multipleTables }
+        let restored = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp))
         restored.opened()
         try await waitUntil("multi-table draft after relaunch", timeout: .seconds(120)) { restored.isSelectingCells }
         restored.copyTable()

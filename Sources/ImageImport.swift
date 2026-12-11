@@ -96,9 +96,22 @@ enum ImageImport {
         return .bytes(data)
     }
 
+    /// A decoded picture, and how many of its pixels make one point at the size it had on screen.
+    struct Decoded: Sendable {
+        let image: CGImage
+        let pixelsPerPoint: Double
+    }
+
     /// Normalize orientation once, sharing this same decoded image between display and recognition.
     @concurrent
     static func decode(_ input: Input) async throws -> CGImage {
+        try await decodeKeepingSize(input).image
+    }
+
+    /// Also tells how large the picture was on screen. Only 144 DPI counts as a Retina screenshot, with two pixels per point.
+    /// Anything else is an ordinary picture with one pixel per point. A picture shrunk on import keeps its on-screen size.
+    @concurrent
+    static func decodeKeepingSize(_ input: Input) async throws -> Decoded {
         try Task.checkCancellation()
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         let source: CGImageSource?
@@ -137,6 +150,9 @@ enum ImageImport {
             throw Failure.invalidImage
         }
         try Task.checkCancellation()
-        return image
+        let resolution = properties[kCGImagePropertyDPIWidth] as? Double
+        let isRetina = resolution.map { abs($0 - 144) < 1 } ?? false
+        let shrunk = Double(max(image.width, image.height)) / edge
+        return Decoded(image: image, pixelsPerPoint: isRetina ? 2 * shrunk : 1)
     }
 }
