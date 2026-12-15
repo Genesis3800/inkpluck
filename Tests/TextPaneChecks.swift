@@ -212,7 +212,10 @@ enum TextPaneChecks {
         defer { window.close() }
         let text = try await textView(in: window)
         stand.isEditing = true
-        try await waitUntil("the editor") { text.isEditable }
+        try await waitUntil("the editor") {
+            window.host.layoutSubtreeIfNeeded()
+            return text.isEditable
+        }
         try check(window.panel.firstResponder === text && text.enclosingScrollView?.frame.height == 660,
                   "Editing gives the text the keyboard and the whole height")
         text.insertText("New ", replacementRange: NSRange(location: 0, length: 0))

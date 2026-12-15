@@ -202,6 +202,7 @@ struct PDFPageControls: View {
             .frame(height: 38)
             .background(Glass.firm)
             .modifier(GlassSurface(radius: 19))
+            .shadow(color: .black.opacity(0.16), radius: 9, y: 4)
             .onChange(of: pages.page) { AccessibilityNotification.Announcement(position).post() }
         }
     }
@@ -217,7 +218,7 @@ struct PDFStateView: View {
         VStack(spacing: 10) {
             switch pages.state {
             case .closed, .ready: EmptyView()
-            case .opening: ProgressView()
+            case .opening: ProgressView().accessibilityLabel("Opening")
             case .downloading:
                 ProgressView()
                 Text("Downloading from iCloud…")

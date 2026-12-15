@@ -159,7 +159,7 @@ struct CopiedFiles: View {
                 .font(.system(size: 60, weight: .light)).foregroundStyle(isMissing ? Glass.quietInk : Glass.accentInk)
                 .padding(.vertical, 14)
                 .accessibilityHidden(true)
-            Text(file.name).font(.system(size: 15, weight: .semibold)).textSelection(.enabled)
+            Text(file.name).font(.system(size: 15, weight: .semibold))
             Text(isMissing ? "File missing" : Self.details(size: size(0), path: path(0)))
                 .font(.system(size: 13)).foregroundStyle(Glass.quietInk).lineLimit(3).padding(.top, 3)
         }
