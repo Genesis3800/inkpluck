@@ -1,6 +1,552 @@
 import AppKit
 import SwiftUI
 
+/// Copied texts, links, colours and files: what is taken from the clipboard, how it is kept, and how it goes back.
+@MainActor
 enum ClipChecks {
-    @MainActor static func run(directory: URL) async throws {}
+    static func run(directory: URL) async throws {
+        try checkLinks()
+        try checkColors()
+        try checkImport()
+        try checkPrivateCopies()
+        try checkPictures(directory: directory.appending(path: "pictures"))
+        try await checkRoundTrip(directory: directory.appending(path: "round-trip"))
+        try checkRepeatedCopies(directory: directory.appending(path: "repeated"))
+        try checkLimits(directory: directory.appending(path: "limits"))
+        try checkDamage(directory: directory.appending(path: "damage"))
+        try await checkSharedFolder(directory: directory.appending(path: "shared"))
+        try await checkSearch(directory: directory.appending(path: "search"))
+        try await checkLargeText(directory: directory.appending(path: "large"))
+        try await checkFiles(directory: directory.appending(path: "files"))
+        try await checkSeveralFiles(directory: directory.appending(path: "several"))
+        try await checkFolders(directory: directory.appending(path: "folders"))
+        try checkQuitAfterCopy(directory: directory.appending(path: "quit"))
+        try await checkQuickCopies(directory: directory.appending(path: "quick"))
+    }
+
+    // MARK: Links and colours
+
+    /// The entries of a table that went wrong.
+    private static func listed(_ wrong: [String]) -> String { wrong.isEmpty ? "" : ", but not \(wrong)" }
+
+    private static func checkLinks() throws {
+        let links = [
+            "https://harbourferries.example/bookings?from=old-quay&to=skerry-island#times": nil,
+            "  https://inkpluck.app\n": "https://inkpluck.app",
+            "HTTPS://INKPLUCK.APP": nil,
+            "http://localhost:3000/status": nil,
+            "https://en.wikipedia.org/wiki/Ferry_(boat)": nil,
+            "inkpluck.app": "https://inkpluck.app",
+            "Inkpluck.app/help": "https://Inkpluck.app/help",
+            "www.harbourferries.com": "https://www.harbourferries.com",
+            "harbourferries.co.uk": "https://harbourferries.co.uk",
+            "harbourferries.com:8080": "https://harbourferries.com:8080",
+            "docs.rs/serde/latest": "https://docs.rs/serde/latest"
+        ]
+        let wrongLinks = links.filter { ClipKind.webAddress($0.key)?.absoluteString != $0.value ?? $0.key }.keys
+        try check(wrongLinks.isEmpty, "Whole addresses are links, and bare ones get https" + listed(wrongLinks.sorted()))
+
+        let texts = [
+            "", "main.rs", "README.md", "install.sh", "setup.py", "photos.zip", "ferry.mov", "logo.ai", "src/main.rs", "node.js", "index.html",
+            "com", "app", ".com", "e.g.", "3.5", "1.2.3", "and/or", "192.168.1.1", "foo,bar.com", "maya@inkpluck.app", "mailto:maya@inkpluck.app",
+            "https://maya:secret@inkpluck.app", "https://maya@inkpluck.app", "ftp://inkpluck.app", "file:///etc/hosts", "javascript:alert(1)",
+            "https://", "See https://inkpluck.app", "https://inkpluck.app is here", "https://inkpluck.app\nhttps://inkpluck.app/help",
+            "inkpluck.app and harbourferries.com", "https://inkpluck.app/" + String(repeating: "a", count: 9000)
+        ]
+        let wrongTexts = texts.filter { ClipKind.kind(of: $0) != .text }
+        try check(wrongTexts.isEmpty, "File names, mail addresses, addresses with a password and sentences stay text" + listed(wrongTexts))
+    }
+
+    private static func checkColors() throws {
+        func color(_ text: String) -> [Int]? {
+            ClipKind.color(text).map { [$0.red, $0.green, $0.blue, $0.opacity].map { Int(($0 * 255).rounded()) } }
+        }
+        let colors = [
+            "#0A2EC4": [10, 46, 196, 255], " #f97c10\n": [249, 124, 16, 255], "#fa0": [255, 170, 0, 255], "#fa08": [255, 170, 0, 136],
+            "#0A2EC480": [10, 46, 196, 128], "rgb(10, 46, 196)": [10, 46, 196, 255], "rgba(10,46,196,0.5)": [10, 46, 196, 128],
+            "RGB(10 46 196 / 50%)": [10, 46, 196, 128], "rgb(100%, 0%, 50%)": [255, 0, 128, 255], "rgb(300, -20, 0)": [255, 0, 0, 255],
+            "hsl(0, 100%, 50%)": [255, 0, 0, 255], "hsl(120deg 100% 25%)": [0, 128, 0, 255], "hsla(-120, 100%, 50%, .5)": [0, 0, 255, 128],
+            "hsl(210, 0%, 50%)": [128, 128, 128, 255]
+        ]
+        let wrong = colors.filter { color($0.key) != $0.value || ClipKind.kind(of: $0.key) != .color }.keys
+        try check(wrong.isEmpty, "Colours in hex, rgb and hsl are read" + listed(wrong.sorted()))
+        let texts = ["#", "#12", "#12345", "#1234567", "#ggg", "0A2EC4", "#0A2EC4 #F97C10", "colour: #0A2EC4", "#０A２EC４", "rgb(1, 2)",
+                     "rgb(1 2 3 4)", "rgb(a, b, c)", "rgb(1.2.3, 4, 5)", "rgb(1, 2, 3", "hsl(50%, 10%, 10%)", "hsv(1, 2, 3)"]
+        let taken = texts.filter { ClipKind.color($0) != nil }
+        try check(taken.isEmpty, "Anything else isn't a colour" + listed(taken))
+    }
+
+    // MARK: The clipboard
+
+    private static func withBoard<T>(_ body: (NSPasteboard) throws -> T) rethrows -> T {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        return try body(board)
+    }
+
+    private static func item(_ values: [NSPasteboard.PasteboardType: Data]) -> NSPasteboardItem {
+        let item = NSPasteboardItem()
+        for (type, data) in values { item.setData(data, forType: type) }
+        return item
+    }
+
+    private static func put(_ items: [any NSPasteboardWriting], on board: NSPasteboard) throws {
+        board.clearContents()
+        guard board.writeObjects(items) else { throw CheckFailure("Could not prepare the clipboard.") }
+    }
+
+    private static func capture(_ items: [any NSPasteboardWriting]) throws -> ClipCapture? {
+        try withBoard { board in
+            try put(items, on: board)
+            return ClipImport.capture(from: board)
+        }
+    }
+
+    private static func checkImport() throws {
+        let rtf = Data(#"{\rtf1 Harbour \b Ferries}"#.utf8), html = Data("Harbour <b>Ferries</b>".utf8)
+        guard case .text("Harbour Ferries", rtf, html)? = try capture([item([.string: Data("Harbour Ferries".utf8), .rtf: rtf, .html: html])])
+        else { throw CheckFailure("A copied text is read with its RTF and HTML.") }
+        try check(true, "A copied text is read with its RTF and HTML")
+        for blank in ["", " \n\t ", "\u{0}"] {
+            try check(try capture([item([.string: Data(blank.utf8), .html: html])]) == nil, "A copy of \(blank.debugDescription) is ignored")
+        }
+        guard case .text("Old Quay\nSkerry Island", nil, nil)? = try capture([
+            item([.string: Data("Old Quay".utf8), .rtf: rtf]), item([.html: html]), item([.string: Data("Skerry Island".utf8)])
+        ]) else { throw CheckFailure("Several copied texts become one, a line each, without the formatting of only one of them.") }
+        try check(true, "Several copied texts become one, a line each, without the formatting of only one of them")
+
+        let limit = 10 * 1024 * 1024
+        guard case .text(let longest, _, _)? = try capture([item([.string: Data(repeating: 65, count: limit)])]) else {
+            throw CheckFailure("A text of 10 MB is read.")
+        }
+        try check(longest.utf8.count == limit, "A text of 10 MB is read")
+        try check(try capture([item([.string: Data(repeating: 65, count: limit + 1)])]) == nil, "A longer text is ignored")
+        guard case .text("Harbour", nil, html)? = try capture([
+            item([.string: Data("Harbour".utf8), .rtf: Data(repeating: 65, count: 4 * 1024 * 1024 + 1), .html: html])
+        ]) else { throw CheckFailure("Formatting over 4 MB is left out and the text is kept.") }
+        try check(true, "Formatting over 4 MB is left out and the text is kept")
+    }
+
+    /// Provides a text when asked, and marks the copy as concealed only then.
+    private final class LateMark: NSObject, NSPasteboardItemDataProvider {
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+            pasteboard?.addTypes([concealed], owner: nil)
+            pasteboard?.setData(Data(), forType: concealed)
+            item.setString("secret", forType: type)
+        }
+    }
+
+    private static func checkPrivateCopies() throws {
+        let text = Data("secret".utf8)
+        for name in ["ConcealedType", "TransientType", "AutoGeneratedType"] {
+            let mark = NSPasteboard.PasteboardType("org.nspasteboard." + name)
+            let alone = try capture([item([.string: text, mark: Data()])])
+            let onAnother = try capture([item([.string: text]), item([mark: Data()])])
+            try check(alone == nil && onAnother == nil, "A copy marked \(name) is ignored, also when another of its items has the mark")
+        }
+        let provider = LateMark()
+        let promised = NSPasteboardItem()
+        promised.setDataProvider(provider, forTypes: [.string])
+        let late = try withExtendedLifetime(provider) { try capture([promised]) }
+        try check(late == nil, "A copy marked as private while its text is read is ignored")
+        try check(try capture([URL(filePath: "/tmp/Studio lease.pdf") as NSURL, item([.init("org.nspasteboard.ConcealedType"): Data()])]) == nil,
+                  "Copied files with a private mark are ignored")
+    }
+
+    private static func checkPictures(directory: URL) throws {
+        guard let pixels = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+                                            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let png = pixels.representation(using: .png, properties: [:]) else { throw CheckFailure("Could not draw a picture.") }
+        let html = Data(#"<img src="https://harbourferries.example/poster">"#.utf8)
+        try check(try capture([item([.png: png, .html: html])]) == nil, "A picture copied in Chrome doesn't also become a text")
+        for text in ["https://harbourferries.example/poster", "http://inkpluck.app/a.png\n", "data:image/png;base64,iVBORw0K", "Paper birds.png",
+                     "poster.JPG"] {
+            try check(try capture([item([.png: png, .string: Data(text.utf8)])]) == nil, "A copied picture's \(text.debugDescription) is ignored")
+        }
+        guard case .text("Old Quay\t08:15", _, _)? = try capture([item([.png: png, .string: Data("Old Quay\t08:15".utf8)])]),
+              case .text("https://harbourferries.example/poster", _, _)? =
+                try capture([item([.string: Data("https://harbourferries.example/poster".utf8)])]) else {
+            throw CheckFailure("A real text beside a picture is kept, and so is a picture's address without the picture.")
+        }
+        try check(true, "A real text beside a picture is kept, and so is a picture's address without the picture")
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let photo = directory.appending(path: "Paper birds.png"), lease = directory.appending(path: "Studio lease.pdf")
+        try png.write(to: photo)
+        try Data("%PDF".utf8).write(to: lease)
+        try check(try capture([photo as NSURL]) == nil, "A picture copied as a file becomes a picture only")
+        let mixed = try capture([photo as NSURL, lease as NSURL, directory as NSURL])
+        guard case .files(let urls)? = mixed else { throw CheckFailure("Other files beside a picture are kept.") }
+        try check(urls.map(\.lastPathComponent) == ["Studio lease.pdf", "pictures"], "From a mixed copy only the files that aren't pictures are kept")
+        let named = item([.string: Data("Studio lease.pdf".utf8), .fileURL: lease.dataRepresentation, .tiff: png])
+        guard case .files(let one)? = try capture([named]) else { throw CheckFailure("A file copied in Finder is a file.") }
+        try check(one.map(\.lastPathComponent) == ["Studio lease.pdf"], "A file copied in Finder with its name and icon is a file")
+    }
+
+    // MARK: Keeping
+
+    private static func history(_ directory: URL) -> ClipHistory {
+        let history = ClipHistory(store: ClipStore(directory: directory))
+        history.start()
+        return history
+    }
+
+    private static func date(_ seconds: Double) -> Date { Date(timeIntervalSinceReferenceDate: 800_000_000 + seconds) }
+
+    private static func mode(_ url: URL) throws -> Int? {
+        try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+    }
+
+    private static func names(in directory: URL, prefix: String) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(prefix) }.sorted()
+    }
+
+    private static func checkRoundTrip(directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let first = history(directory)
+        try check(first.isReady && first.clips.isEmpty && first.notice == nil, "A new history is empty and ready")
+        let text = "\n  Can we move\tThursday’s\r\nreview to 3:30? 👨‍👩‍👧\u{7}  \n" + String(repeating: "word ", count: 100)
+        let rtf = Data(#"{\rtf1 Can we}"#.utf8), html = Data("<b>Can we</b>".utf8)
+        first.add(.text(text, rtf: rtf, html: html), at: date(1), limit: 200)
+        first.add(.text("inkpluck.app"), at: date(2), limit: 200)
+        first.add(.text("#0A2EC4"), at: date(3), limit: 200)
+        let pinned = first.clips[1].id
+        first.setPin(-1.5, for: pinned)
+
+        let second = history(directory)
+        try check(second.clips == first.clips && second.usedBytes == first.usedBytes && second.usedBytes > 0,
+                  "Texts, links, colours and pins are the same after a restart")
+        try check(second.clips.map(\.kind) == [.color, .link, .text] && second.clips[1].pin == -1.5, "The newest copy comes first")
+        let saved = second.clips[2]
+        try check(saved.title.hasPrefix("Can we move Thursday’s review to 3:30? 👨‍👩‍👧 word word") && saved.title.count == 300,
+                  "The title is the start of the text on one line, without control characters")
+        try check(second.text(of: saved.id) == text && saved.hasFormatting && !second.clips[0].hasFormatting, "The whole text is kept as it was copied")
+        try check(try mode(directory) == 0o700 && names(in: directory, prefix: "").allSatisfy { try mode(directory.appending(path: $0)) == 0o600 },
+                  "Only the user can read the folder and its files")
+
+        var done = await second.copy(saved.id, plain: false, to: board)
+        try check(done && board.string(forType: .string) == text && board.data(forType: .rtf) == rtf && board.data(forType: .html) == html,
+                  "Copying a text gives back its formatting")
+        done = await second.copy(saved.id, plain: true, to: board)
+        try check(done && board.string(forType: .string) == text && board.types?.contains(.rtf) == false && board.types?.contains(.html) == false,
+                  "Copy as Plain Text gives back the text alone")
+        done = await second.copy(pinned, plain: false, to: board)
+        try check(done && board.string(forType: .string) == "inkpluck.app" && board.string(forType: .URL) == "https://inkpluck.app",
+                  "Copying a link gives back the text and its address")
+        done = await second.copy(UUID(), plain: false, to: board)
+        try check(!done && board.string(forType: .string) == "inkpluck.app", "A clip that is gone leaves the clipboard alone")
+
+        second.edit(saved.id, text: "#F97C10")
+        let third = history(directory)
+        let edited = third.clips[2]
+        try check(edited.id == saved.id && edited.kind == .color && edited.title == "#F97C10" && !edited.hasFormatting && edited.date == saved.date &&
+                  third.text(of: saved.id) == "#F97C10", "An edited text keeps its place and loses its formatting")
+        third.edit(saved.id, text: " \n")
+        try check(third.text(of: saved.id) == "#F97C10", "A text can't be edited to nothing")
+        third.remove([saved.id, pinned])
+        try check(third.clips.count == 1 && history(directory).clips == third.clips && third.text(of: saved.id) == nil &&
+                  names(in: directory, prefix: "clip-").count == 1, "Deleted clips are gone from the disk too")
+    }
+
+    private static func checkRepeatedCopies(directory: URL) throws {
+        let clips = history(directory)
+        let rtf = Data("{\\rtf1 A}".utf8), newer = Data("{\\rtf1 B}".utf8)
+        clips.add(.text("Booking reference QK7F 2291", rtf: rtf), at: date(1), limit: 200)
+        let id = clips.clips[0].id
+        clips.setPin(2, for: id)
+        clips.add(.text("Old Quay"), at: date(2), limit: 200)
+        clips.add(.text("Booking reference QK7F 2291"), at: date(3), limit: 200)
+        let store = ClipStore(directory: directory)
+        try check(clips.clips.count == 2 && clips.clips[0].id == id && clips.clips[0].pin == 2 && clips.clips[0].date == date(3) &&
+                  store.contents(of: id).rtf == rtf, "The same text copied again moves up and keeps its pin and formatting")
+        clips.add(.text("Booking reference QK7F 2291", rtf: newer), at: date(4), limit: 200)
+        try check(store.contents(of: id).rtf == newer && clips.clips.count == 2, "It takes the formatting of the newer copy")
+        clips.add(.text("booking reference QK7F 2291"), at: date(5), limit: 200)
+        try check(clips.clips.count == 3 && clips.clips[0].id != id, "A text that differs is another clip")
+        try Data("{".utf8).write(to: directory.appending(path: "clip-\(id.uuidString).json"))
+        try check(clips.text(of: id) == nil && clips.text(of: clips.clips[0].id) != nil, "A damaged clip loses only its own text")
+        clips.add(.text("Booking reference QK7F 2291"), at: date(6), limit: 200)
+        try check(clips.clips[0].id == id && clips.clips[0].pin == 2 && clips.text(of: id) == "Booking reference QK7F 2291",
+                  "Copying the text again repairs it")
+    }
+
+    private static func checkLimits(directory: URL) throws {
+        let clips = history(directory)
+        for number in 1...5 { clips.add(.text("Crossing \(number)"), at: date(Double(number)), limit: 5) }
+        clips.setPin(0, for: clips.clips[4].id)
+        func titles() -> [String] { clips.clips.map { String($0.title.suffix(1)) } }
+        clips.add(.text("Crossing 6"), at: date(6), limit: 5)
+        try check(titles() == ["6", "5", "4", "3", "2", "1"], "A pinned clip doesn't count towards the limit")
+        clips.add(.text("Crossing 7"), at: date(7), limit: 5)
+        try check(titles() == ["7", "6", "5", "4", "3", "1"], "Beyond the limit the oldest clip that isn't pinned goes")
+        clips.trim(to: 2)
+        try check(titles() == ["7", "6", "1"] && history(directory).clips == clips.clips && names(in: directory, prefix: "clip-").count == 3,
+                  "A lower limit applies at once, also on disk, and pinned clips stay")
+    }
+
+    private static func checkDamage(directory: URL) throws {
+        let clips = history(directory)
+        for number in 1...4 { clips.add(.text("Crossing \(number)", html: Data("<i>".utf8)), at: date(Double(number)), limit: 200) }
+        clips.setPin(3, for: clips.clips[3].id)
+        let before = clips.clips
+        let index = directory.appending(path: "index.json")
+        func file(_ clip: Clip) -> URL { directory.appending(path: "clip-\(clip.id.uuidString).json") }
+
+        try Data("{\"rows\":[{".utf8).write(to: index)
+        try check(history(directory).clips == before, "A damaged index is rebuilt with every date and pin")
+        try check(try names(in: directory, prefix: "index-damaged-").count == 1, "The damaged index is set aside")
+        try FileManager.default.removeItem(at: index)
+        clips.add(.text("Crossing 5"), at: date(5), limit: 200)
+        try check(Array(clips.clips.dropFirst()) == before, "An index that is lost while Inkpluck runs is rebuilt too")
+
+        try Data("damaged".utf8).write(to: index)
+        try Data("damaged".utf8).write(to: file(before[1]))
+        let rebuilt = history(directory)
+        try check(rebuilt.clips == clips.clips.filter { $0.id != before[1].id } && names(in: directory, prefix: "index-damaged-").count == 2 &&
+                  rebuilt.notice == nil, "With a damaged clip beside it, only that clip is lost")
+
+        // What a crash leaves behind: a clip that never reached the index, and half-written files.
+        let leftover = directory.appending(path: "clip-\(UUID().uuidString).json")
+        try Data(contentsOf: file(before[0])).write(to: leftover)
+        try Data("{".utf8).write(to: directory.appending(path: "index.json.new"))
+        try Data("{".utf8).write(to: directory.appending(path: file(before[0]).lastPathComponent + ".new"))
+        try FileManager.default.removeItem(at: file(before[2]))
+        let swept = history(directory)
+        try check(swept.clips == rebuilt.clips.filter { $0.id != before[2].id }, "A row whose file is gone goes too")
+        try check(try names(in: directory, prefix: "clip-").count == swept.clips.count && names(in: directory, prefix: "index").count == 3,
+                  "Leftovers of an interrupted save are removed, and the damaged indexes are kept")
+
+        let blocked = directory.appending(path: "blocked")
+        try Data().write(to: blocked)
+        let failing = history(blocked)
+        failing.add(.text("Crossing 6"), at: date(6), limit: 200)
+        try check(failing.clips.isEmpty && failing.notice?.hasPrefix("Couldn’t save what you copied.") == true, "A copy that can't be saved says so")
+    }
+
+    private static func checkSharedFolder(directory: URL) async throws {
+        let first = history(directory), second = history(directory)
+        first.add(.text("From the first"), at: date(1), limit: 200)
+        second.add(.text("From the second"), at: date(2), limit: 200)
+        first.add(.text("From the first again"), at: date(3), limit: 200)
+        try check(first.clips.map(\.title) == ["From the first again", "From the second", "From the first"],
+                  "Two running copies of Inkpluck keep each other's clips")
+        second.remove([first.clips[2].id])
+        first.setPin(1, for: first.clips[2].id)
+        try check(first.clips.count == 2 && first.clips == history(directory).clips, "A clip that the other copy deleted doesn't come back")
+
+        let start = date(10)
+        try await withThrowingTaskGroup { group in
+            for writer in 0..<4 {
+                group.addTask {
+                    let store = ClipStore(directory: directory)
+                    for number in 0..<25 {
+                        _ = try store.add(.text("Writer \(writer), copy \(number)"), at: start + Double(number), limit: 200)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+        try check(history(directory).clips.count == 102, "Copies saved at the same moment are all kept")
+    }
+
+    // MARK: Searching
+
+    private static func checkSearch(directory: URL) async throws {
+        let clips = history(directory)
+        let letter = String(repeating: "Thank you for the revised floor plan. ", count: 200) + "The Café\n  GLAZE is by the door."
+        clips.add(.text(letter), at: date(1), limit: 200)
+        clips.add(.text("Old Quay"), at: date(2), limit: 200)
+        clips.add(.files([URL(filePath: "/Volumes/Harbour/Open weekend/Studio lease.pdf"), URL(filePath: "/Volumes/Harbour/Rota.txt")]),
+                  at: date(3), limit: 200)
+        await clips.finish()
+        let files = clips.clips[0].id, quay = clips.clips[1].id, long = clips.clips[2].id
+        func found(_ query: String) async -> Set<UUID> { await clips.matches(TranscriptIndex.normalize(query)) }
+        let deep = await found("cafe\u{301} glaze IS")
+        try check(deep == [long], "Search looks through the whole text, whatever its case, its line breaks and the way its accents are stored")
+        let byName = await found("rota.TXT"), byPath = await found("open weekend")
+        try check(byName == [files] && byPath == [files], "Search finds files by name and by folder")
+        let shared = await found("O"), nothing = await found(" "), missing = await found("kiln")
+        try check(shared == [files, quay, long] && nothing.isEmpty && missing.isEmpty, "Search finds every match, and nothing without a query")
+        clips.edit(long, text: "The kiln room")
+        let old = await found("glaze"), new = await found("kiln")
+        try check(old.isEmpty && new == [long], "After an edit, search finds the new text and not the old one")
+
+        // The edit arrives while the search is busy with an older, long text.
+        clips.add(.text(String(repeating: "Thank you. ", count: 300_000)), at: date(0), limit: 200)
+        let search = Task { await found("ferry") }
+        try await Task.sleep(for: .milliseconds(50))
+        clips.edit(quay, text: "Ferry from Old Quay")
+        let during = await search.value
+        try check(during == [quay], "A text that changes during a search is searched again")
+    }
+
+    private static func checkLargeText(directory: URL) async throws {
+        let clips = history(directory)
+        let text = String(repeating: "Saturday’s crossing leaves Old Quay at 08:15.\n", count: 200_000) + "glaze"
+        let started = ContinuousClock.now
+        clips.add(.text(text), at: date(1), limit: 200)
+        let time = ContinuousClock.now - started
+        try check(clips.text(of: clips.clips[0].id) == text, "A text of \(text.utf8.count / 1_000_000) MB is kept whole")
+        try check(time < .milliseconds(500), "Saving it doesn't hold up the main thread (\(time))")
+        let index = try Data(contentsOf: directory.appending(path: "index.json"))
+        try check(index.count < 2000, "The index stays small")
+        let found = await clips.matches("glaze")
+        try check(found == [clips.clips[0].id], "Its last word is found")
+
+        for number in 0..<300 { clips.add(.text("Crossing \(number)"), at: date(Double(number + 2)), limit: 1000) }
+        let again = ContinuousClock.now
+        clips.add(.text("One more"), at: date(500), limit: 1000)
+        let oneMore = ContinuousClock.now - again
+        try check(oneMore < .milliseconds(100), "Saving a short text beside 300 others is quick (\(oneMore))")
+    }
+
+    // MARK: Files
+
+    /// Copies files as another app would, and waits until Inkpluck has lasting access to them.
+    private static func add(_ urls: [URL], to clips: ClipHistory, at time: Double) async throws -> UUID {
+        guard let capture = try capture(urls as [NSURL]) else { throw CheckFailure("The copied files weren't read.") }
+        clips.add(capture, at: date(time), limit: 200)
+        let id = clips.clips[0].id
+        await clips.finish()
+        _ = await clips.fileStates(of: id)
+        return id
+    }
+
+    private static func makeFile(_ name: String, in folder: URL, bytes: Int = 1200) throws -> URL {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appending(path: name)
+        try Data(repeating: 37, count: bytes).write(to: url)
+        return url
+    }
+
+    private static func paths(on board: NSPasteboard) -> [String] {
+        (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []).map(\.lastPathComponent)
+    }
+
+    private static func checkFiles(directory: URL) async throws {
+        let files = FileManager.default
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let store = directory.appending(path: "store"), documents = directory.appending(path: "Documents")
+        let lease = try makeFile("Studio lease.pdf", in: documents)
+        let clips = history(store)
+        let id = try await add([lease], to: clips, at: 1)
+        try await waitUntil("the file's size") { clips.clips[0].byteCount == 1200 }
+        try check(clips.clips[0].title == "Studio lease.pdf" && clips.clips[0].files[0].isPDF && clips.clips[0].files[0].byteCount == 1200,
+                  "A copied file shows its name and size")
+        let kept = try Data(contentsOf: store.appending(path: "clip-\(id.uuidString).json"))
+        try check(kept.range(of: Data(repeating: 37, count: 100)) == nil, "What is in the file isn't kept")
+
+        // Looked at twice, as the bookmark spells the temporary folder's path its own way.
+        _ = await clips.fileStates(of: id)
+        clips.setPin(0, for: id)
+        _ = try await add([lease], to: clips, at: 2)
+        try check(clips.clips.count == 1 && clips.clips[0].id == id && clips.clips[0].pin == 0 && clips.clips[0].date == date(2),
+                  "The same file copied again keeps its identity and its pin")
+
+        let archive = directory.appending(path: "Archive")
+        try files.createDirectory(at: archive, withIntermediateDirectories: true)
+        let moved = archive.appending(path: "Signed lease.pdf")
+        try files.moveItem(at: lease, to: moved)
+        try Data(repeating: 37, count: 1500).write(to: moved)
+        let restarted = history(store)
+        var states = await restarted.fileStates(of: id)
+        guard case .available(let found, 1500)? = states.first else { throw CheckFailure("A moved file is found: \(states)") }
+        try check(found.resolvingSymlinksInPath().path == moved.resolvingSymlinksInPath().path, "After a restart a moved and renamed file is found")
+        let renamed = restarted.clips[0]
+        try check(renamed.title == "Signed lease.pdf" && renamed.files[0].path.hasSuffix("Archive/Signed lease.pdf") && renamed.byteCount == 1500 &&
+                  history(store).clips == restarted.clips, "Its row gets the new name, place and size")
+        var done = await restarted.copy(id, plain: false, to: board)
+        try check(done && paths(on: board) == ["Signed lease.pdf"], "Copying it gives back the file")
+
+        let trash = directory.appending(path: ".Trash")
+        try files.createDirectory(at: trash, withIntermediateDirectories: true)
+        let trashed = trash.appending(path: "Signed lease.pdf")
+        try files.moveItem(at: moved, to: trashed)
+        let version = board.changeCount
+        states = await restarted.fileStates(of: id)
+        done = await restarted.copy(id, plain: false, to: board)
+        try check(states == [.missing] && !done && board.changeCount == version, "A file in the Trash is missing, and copying it writes nothing")
+        try files.moveItem(at: trashed, to: moved)
+        states = await restarted.fileStates(of: id)
+        try check(states.first?.url != nil, "Put back from the Trash it is there again")
+        try files.removeItem(at: moved)
+        states = await restarted.fileStates(of: id)
+        done = await restarted.copy(id, plain: false, to: board)
+        try check(states == [.missing] && !done && board.changeCount == version && restarted.clips[0].title == "Signed lease.pdf",
+                  "A deleted file is missing and keeps its name in the list")
+    }
+
+    private static func checkSeveralFiles(directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let documents = directory.appending(path: "Documents")
+        let urls = try ["Studio lease.pdf", "Rota.txt", "Floor plan.pdf"].map { try makeFile($0, in: documents, bytes: 100) }
+        let clips = history(directory.appending(path: "store"))
+        let id = try await add(urls, to: clips, at: 1)
+        try await waitUntil("the files' sizes") { clips.clips[0].byteCount == 300 }
+        try check(clips.clips[0].title == "Studio lease.pdf and 2 more", "Several files show the first one's name and how many more there are")
+        try FileManager.default.removeItem(at: urls[0])
+        let states = await clips.fileStates(of: id)
+        try check(states.map { $0 == .missing } == [true, false, false], "Every file has its own state")
+        var done = await clips.copy(id, plain: false, to: board)
+        try check(done && paths(on: board) == ["Rota.txt", "Floor plan.pdf"], "Copying several files gives back those that are still there")
+        for url in urls.dropFirst() { try FileManager.default.removeItem(at: url) }
+        done = await clips.copy(id, plain: false, to: board)
+        try check(!done && paths(on: board).count == 2, "Once all are gone nothing is copied")
+    }
+
+    private static func checkFolders(directory: URL) async throws {
+        let photos = directory.appending(path: "Open studio photos")
+        _ = try makeFile("one.txt", in: photos, bytes: 1000)
+        _ = try makeFile("two.txt", in: photos.appending(path: "Saturday"), bytes: 500)
+        let elsewhere = try makeFile("large.txt", in: directory.appending(path: "Elsewhere"), bytes: 90_000)
+        try FileManager.default.createSymbolicLink(at: photos.appending(path: "link"), withDestinationURL: elsewhere.deletingLastPathComponent())
+        let clips = history(directory.appending(path: "store"))
+        let id = try await add([photos], to: clips, at: 1)
+        try await waitUntil("the folder's size") { clips.clips[0].byteCount > 0 }
+        try check(clips.clips[0].files[0].isFolder && clips.clips[0].byteCount == 1500, "A folder's size counts everything in it, without following links")
+        let states = await clips.fileStates(of: id)
+        guard case .available(_, 1500)? = states.first else { throw CheckFailure("A folder keeps its size: \(states)") }
+        try check(CopiedFile.folderSize(at: photos, before: .now) == nil && CopiedFile.folderSize(at: elsewhere, before: .now + .seconds(5)) == nil,
+                  "A folder that takes too long to count has no size, and neither has a file")
+    }
+
+    /// AppKit can keep the main thread busy while it waits for the app to finish, so finishing can't need it.
+    private static func checkQuitAfterCopy(directory: URL) throws {
+        let store = directory.appending(path: "store")
+        let lease = try makeFile("Studio lease.pdf", in: directory)
+        let clips = history(store)
+        guard let capture = try capture([lease as NSURL]) else { throw CheckFailure("The copied file wasn't read.") }
+        clips.add(capture, at: date(1), limit: 200)
+        try check(clips.clips.map(\.title) == ["Studio lease.pdf"] && clips.clips[0].files[0].isPDF, "A copied file is in the list at once")
+        let finished = DispatchSemaphore(value: 0)
+        Task.detached {
+            await clips.finish()
+            finished.signal()
+        }
+        try check(finished.wait(timeout: .now() + 10) == .success, "Quitting right after a copy doesn't wait for the main thread")
+        let files = try ClipStore(directory: store).contents(of: clips.clips[0].id).clip.files
+        try check(files[0].bookmark != nil && files[0].byteCount == 1200, "By then Inkpluck has lasting access to the file")
+    }
+
+    private static func checkQuickCopies(directory: URL) async throws {
+        let urls = try (1...20).map { try makeFile("Crossing \($0).txt", in: directory.appending(path: "Documents"), bytes: $0) }
+        let clips = history(directory.appending(path: "store"))
+        for (index, url) in urls.enumerated() {
+            clips.add(.files([url]), at: date(Double(index)), limit: 200)
+            clips.add(.text("Text \(index + 1)"), at: date(Double(index) + 0.5), limit: 200)
+            // The same file twice in a row, before the first copy has been looked at.
+            clips.add(.files([url]), at: date(Double(index) + 0.2), limit: 200)
+        }
+        let expected = (1...20).reversed().flatMap { ["Text \($0)", "Crossing \($0).txt"] }
+        try check(clips.clips.map(\.title) == expected, "Files and texts copied in quick succession keep their order")
+        clips.remove([clips.clips[1].id])
+        await clips.finish()
+        try await waitUntil("the files' sizes") { clips.clips.allSatisfy { $0.byteCount > 0 } }
+        try check(clips.clips.map(\.title) == expected.filter { $0 != "Crossing 20.txt" } && history(directory.appending(path: "store")).clips == clips.clips,
+                  "Looking at the files changes neither the order nor what was deleted meanwhile")
+    }
 }

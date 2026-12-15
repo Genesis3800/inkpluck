@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import Synchronization
 
 /// The copied texts, links, colours and files, newest first. Pictures stay in ImageHistory.
 @MainActor
@@ -10,27 +11,136 @@ final class ClipHistory {
     private(set) var usedBytes: Int64 = 0
     private(set) var isReady = false
 
-    init(store: ClipStore) {}
+    private let store: ClipStore
+    /// Goes up with every change, for searches under way and for views that show a whole text.
+    private var revision = 0
+    /// Clips whose files Inkpluck is still taking lasting access to. Quitting looks at them without the main thread.
+    @ObservationIgnored private nonisolated let filesInProgress = Mutex<[UUID: Task<Void, Never>]>([:])
+
+    init(store: ClipStore) { self.store = store }
 
     /// Reads the saved clips.
-    func start() {}
+    func start() { publish("open the saved copies") { try store.load() } }
+
+    private func publish(_ task: String, _ change: () throws -> ClipStore.Snapshot) {
+        do {
+            let snapshot = try change()
+            clips = snapshot.clips
+            usedBytes = snapshot.usedBytes
+            revision += 1
+            isReady = true
+            notice = nil
+        } catch {
+            notice = "Couldn’t \(task). \(error.localizedDescription)"
+        }
+    }
+
     /// Saves what was copied. The same thing copied again moves to the top instead of appearing twice. Beyond `limit` the
     /// oldest clips that aren't pinned go.
-    func add(_ capture: ClipCapture, at date: Date, limit: Int) {}
+    func add(_ capture: ClipCapture, at date: Date, limit: Int) {
+        publish("save what you copied") {
+            let (id, snapshot) = try store.add(capture, at: date, limit: limit)
+            if case .files(let urls) = capture { keepAccess(to: urls, for: id) }
+            return snapshot
+        }
+    }
+
+    /// The row is there already. The rest can wait for a slow disk.
+    private func keepAccess(to urls: [URL], for id: UUID) {
+        filesInProgress.withLock { tasks in
+            tasks[id]?.cancel()
+            tasks[id] = Task(name: "Keep access to copied files") { @concurrent [store] in
+                // If this fails the clip still has the files' paths.
+                try? store.keepAccess(to: urls, for: id)
+                // The same files copied again have a task of their own.
+                self.filesInProgress.withLock { if !Task.isCancelled { $0[id] = nil } }
+                // Nobody waits for a folder's size.
+                Task(name: "Measure copied folders", priority: .utility) {
+                    await self.refresh()
+                    if store.measureFolders(of: urls, for: id) { await self.refresh() }
+                }
+            }
+        }
+    }
+
+    /// Changes made off the main thread are read again here, as they can arrive in any order.
+    private func refresh() { publish("open the saved copies") { try store.snapshot() } }
+
     /// Puts a clip back on the clipboard. Returns false if it can't, as when its file is missing.
-    func copy(_ id: UUID, plain: Bool, to pasteboard: NSPasteboard) async -> Bool { false }
+    func copy(_ id: UUID, plain: Bool, to pasteboard: NSPasteboard) async -> Bool {
+        guard let kind = clips.first(where: { $0.id == id })?.kind else { return false }
+        if kind == .files {
+            let urls = await fileStates(of: id).compactMap(\.url)
+            guard !urls.isEmpty else { return false }
+            // The app that pastes gets the access that Inkpluck has while it writes.
+            let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
+            defer { accessed.forEach { $0.stopAccessingSecurityScopedResource() } }
+            pasteboard.clearContents()
+            return pasteboard.writeObjects(urls as [NSURL])
+        }
+        guard let contents = try? store.contents(of: id), let text = contents.text else { return false }
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        if !plain {
+            if let rtf = contents.rtf { item.setData(rtf, forType: .rtf) }
+            if let html = contents.html { item.setData(html, forType: .html) }
+            if kind == .link, let address = ClipKind.webAddress(text) { item.setString(address.absoluteString, forType: .URL) }
+        }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
+    }
+
     /// The whole text, or nil for files.
-    func text(of id: UUID) -> String? { nil }
+    func text(of id: UUID) -> String? {
+        _ = revision // A view that shows the text reads it again after a change.
+        return try? store.contents(of: id).text
+    }
+
     /// Replaces a clip's text, without formatting.
-    func edit(_ id: UUID, text: String) {}
-    func setPin(_ pin: Double?, for id: UUID) {}
-    func remove(_ ids: Set<UUID>) {}
+    func edit(_ id: UUID, text: String) {
+        guard !Clip.title(of: text).isEmpty else { return }
+        publish("save the text") {
+            try store.update(id) { contents in
+                guard contents.text != nil else { return }
+                (contents.text, contents.rtf, contents.html) = (text, nil, nil)
+            }
+        }
+    }
+
+    func setPin(_ pin: Double?, for id: UUID) {
+        publish(pin == nil ? "unpin the item" : "pin the item") { try store.update(id) { $0.clip.pin = pin } }
+    }
+
+    func remove(_ ids: Set<UUID>) { publish("delete the item") { try store.remove(ids) } }
+
     /// Applies a lower limit at once. Pinned clips stay.
-    func trim(to limit: Int) {}
+    func trim(to limit: Int) { publish("remove the oldest items") { try store.trim(to: limit) } }
+
     /// The clips whose whole text or file names contain the query, which TranscriptIndex.normalize has prepared.
-    func matches(_ normalizedQuery: String) async -> Set<UUID> { [] }
+    func matches(_ normalizedQuery: String) async -> Set<UUID> {
+        guard !normalizedQuery.isEmpty else { return [] }
+        while true {
+            let searched = revision
+            let found = await store.matches(normalizedQuery)
+            // A clip that has just been added or edited may not have been searched.
+            if revision == searched || Task.isCancelled { return found }
+        }
+    }
+
     /// The clip's files as they are now, in order. Finding them can touch the disk, so it happens off the main thread.
-    func fileStates(of id: UUID) async -> [FileState] { [] }
-    /// Waits for saves still on their way, for quitting.
-    func finish() async {}
+    func fileStates(of id: UUID) async -> [FileState] {
+        // A path alone doesn't give access, so a clip that was just copied has to wait for its bookmarks.
+        await filesInProgress.withLock { $0[id] }?.value
+        let (states, haveChanged) = await store.fileStates(of: id)
+        if haveChanged { refresh() }
+        return states
+    }
+
+    /// Waits for saves still on their way, for quitting. AppKit can keep the main thread busy then, so this does without it.
+    @concurrent
+    func finish() async {
+        // A disk that doesn't answer must not keep Inkpluck from quitting.
+        let deadline = ContinuousClock.now + .seconds(3)
+        while filesInProgress.withLock({ !$0.isEmpty }), .now < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+    }
 }
