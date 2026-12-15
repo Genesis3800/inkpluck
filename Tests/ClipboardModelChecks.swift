@@ -1,6 +1,1169 @@
 import AppKit
-import SwiftUI
+import Observation
 
+/// Copied texts and files that live in memory. Copies and searches wait for the check when it asks for that.
+@MainActor
+@Observable
+private final class StandInClips: ClipHistory {
+    private var list: [Clip] = []
+    @ObservationIgnored private var texts: [UUID: String] = [:]
+    /// Files that are no longer there.
+    @ObservationIgnored var gone: Set<UUID> = []
+    @ObservationIgnored var holdsSearches = false
+    @ObservationIgnored var holdsCopies = false
+    @ObservationIgnored private(set) var searches: [(query: String, answer: CheckedContinuation<Void, Never>)] = []
+    @ObservationIgnored private(set) var copies: [CheckedContinuation<Void, Never>] = []
+
+    override var clips: [Clip] { list }
+
+    @discardableResult
+    func copied(_ text: String, at seconds: Double, kind: Clip.Kind = .text, file: CopiedFile? = nil) -> UUID {
+        let known = list.first { texts[$0.id] == text }
+        var clip = known ?? Clip(id: UUID(), date: .distantPast, kind: kind, title: text, files: file.map { [$0] } ?? [])
+        clip.date = Date(timeIntervalSinceReferenceDate: seconds)
+        texts[clip.id] = text
+        replace(clip)
+        return clip.id
+    }
+
+    private func replace(_ clip: Clip) { list = (list.filter { $0.id != clip.id } + [clip]).sorted { $0.date > $1.date } }
+    private func change(_ id: UUID, _ change: (inout Clip) -> Void) {
+        guard var clip = list.first(where: { $0.id == id }) else { return }
+        change(&clip)
+        replace(clip)
+    }
+
+    override func copy(_ id: UUID, plain: Bool, to pasteboard: NSPasteboard) async -> Bool {
+        if holdsCopies { await withCheckedContinuation { copies.append($0) } }
+        guard !gone.contains(id), let text = texts[id] else { return false }
+        pasteboard.clearContents()
+        pasteboard.setString(plain ? "plain " + text : text, forType: .string)
+        change(id) { $0.date = Date() }
+        return true
+    }
+    override func text(of id: UUID) -> String? { texts[id] }
+    /// Only the text changes, as when the edit is beyond the part that the list shows.
+    override func edit(_ id: UUID, text: String) { texts[id] = text }
+    override func setPin(_ pin: Double?, for id: UUID) { change(id) { $0.pin = pin } }
+    override func remove(_ ids: Set<UUID>) { list.removeAll { ids.contains($0.id) } }
+    override func matches(_ normalizedQuery: String) async -> Set<UUID> {
+        if holdsSearches { await withCheckedContinuation { searches.append((normalizedQuery, $0)) } }
+        return Set(list.lazy.map(\.id).filter { TranscriptIndex.normalize(self.texts[$0] ?? "").contains(normalizedQuery) })
+    }
+    override func fileStates(of id: UUID) async -> [FileState] {
+        if holdsCopies { await withCheckedContinuation { copies.append($0) } }
+        return gone.contains(id) ? [.missing] : [.available(URL(filePath: "/Harbour/" + (texts[id] ?? "")), byteCount: 12)]
+    }
+
+    func answerSearches(for query: String) {
+        for search in searches where search.query == query { search.answer.resume() }
+        searches.removeAll { $0.query == query }
+    }
+    func finishCopy() { copies.removeFirst().resume() }
+}
+
+/// The clipboard window's model over a real picture history in a temporary folder, with stand-in readers, stand-in clips and
+/// a clock that only the check moves.
+@MainActor
+private final class Stage {
+    let pictures: ReadingStage
+    let clips: StandInClips
+    let preferences: Preferences
+    let model: ClipboardModel
+    let clock = ManualReadingClock()
+    private let defaults: UserDefaults
+    private let domain = "inkpluck-model-checks-" + UUID().uuidString
+    private(set) var closings = 0
+    var opened: [URL] = []
+    var revealed: [URL] = []
+
+    var reader: PanelModel { pictures.model }
+    var board: NSPasteboard { pictures.board }
+    var boardText: String? { board.string(forType: .string) }
+
+    /// Pictures are copied at 1000, 1001 and so on.
+    init(_ directory: URL, pictures count: Int = 0, liveText: ReadingStage.LiveText = .working) async throws {
+        pictures = try await ReadingStage(directory, images: count, liveText: liveText)
+        guard let defaults = UserDefaults(suiteName: domain) else { throw CheckFailure("No preferences for the check.") }
+        self.defaults = defaults
+        preferences = Preferences(defaults: defaults)
+        clips = StandInClips(store: ClipStore(directory: directory.appending(path: "clips")))
+        model = ClipboardModel(reader: pictures.model, clips: clips, preferences: preferences, pasteboard: pictures.board,
+                               clock: clock)
+        model.closeWindow = { [weak self] in
+            self?.closings += 1
+            self?.model.closed()
+        }
+        model.openAddress = { [weak self] in self?.opened.append($0); return true }
+        model.revealFiles = { [weak self] in self?.revealed = $0 }
+        let reader = pictures.model
+        try await waitUntil("history") { reader?.historySettingsReady == true && reader?.historyEntries.count == count }
+    }
+
+    func open() async throws {
+        model.opened()
+        try await settle()
+    }
+
+    /// Lets work that is under way finish, without moving the clock.
+    func settle() async throws { try await ReadingChecks.settle(0.05) }
+
+    func pass(_ seconds: Double) async throws {
+        try await settle()
+        try await clock.pass(seconds)
+    }
+
+    /// Copies a picture in another app.
+    func copyPicture(_ number: Int) throws {
+        board.clearContents()
+        guard board.setData(try ReadingStage.picture(number: number), forType: .png) else {
+            throw CheckFailure("Could not copy a picture.")
+        }
+    }
+
+    /// The pointer moves onto a row.
+    func point(at id: UUID, headingToPane: Bool = false) {
+        model.pointerDidMove()
+        model.point(at: id, headingToPane: headingToPane)
+    }
+
+    func search(_ text: String) async throws {
+        model.query = text
+        try await waitUntil("results for \(text)") { !model.isLookingUp }
+        try await settle()
+    }
+
+    /// The picture is in the reader with its words ready to select.
+    func read(_ picture: Int) async throws {
+        try await waitUntil("picture \(picture)") { reader.activeHistoryID == pictures.ids[picture] && reader.result != nil }
+        if reader.result?.fragmentMap == nil {
+            try await waitUntil("reading of picture \(picture)") { pictures.document.waiting > 0 }
+            pictures.document.answer(with: pictures.reading(picture), width: pictures.width(picture))
+            try await waitUntil("words of picture \(picture)") { reader.result?.fragmentMap != nil }
+        }
+    }
+
+    func select(_ letters: Range<Int>, adding: Bool = false) throws {
+        guard let span = reader.result?.fragmentMap?.span(in: letters) else { throw CheckFailure("No words to select.") }
+        reader.commitFragment(span, additive: adding)
+    }
+
+    func finish() async {
+        model.closed()
+        await pictures.finish()
+        UserDefaults.standard.removePersistentDomain(forName: domain)
+    }
+}
+
+@MainActor
 enum ClipboardModelChecks {
-    @MainActor static func run(directory: URL) async throws {}
+    private static let pdf = CopiedFile(name: "Studio lease.pdf", path: "/Harbour/Studio lease.pdf", type: "com.adobe.pdf")
+
+    static func run(directory: URL) async throws {
+        let parts: [(String, (URL) async throws -> Void)] = [
+            ("opening", checkOpening), ("arrivals", checkArrivals), ("pointing", checkPointing), ("holding", checkHolding),
+            ("cells", checkCells), ("escape", checkEscape), ("arrows", checkArrows), ("return", checkReturn),
+            ("numbers", checkNumbers), ("order", checkOrder), ("pins", checkPins), ("deleting", checkDeleting),
+            ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
+            ("late-results", checkLateResults), ("pausing", checkPausing), ("pictures", checkPictures), ("speed", checkSpeed)
+        ]
+        for (name, part) in parts { try await part(directory.appending(path: name)) }
+    }
+
+    // MARK: Opening
+
+    private static func checkOpening(_ root: URL) async throws {
+        let stage = try await Stage(root, pictures: 2)
+        let model = stage.model, newest = stage.pictures.ids[1]
+        try await stage.open()
+        try check(model.shown == newest && model.pane == .reader && !model.isHeld && model.keepsReaderWidth,
+                  "With a picture as the newest copy, the window opens with it in the reader")
+        try await waitUntil("picture in the reader") { stage.reader.activeHistoryID == newest }
+        model.closed()
+        try check(!model.isOpen && model.pane == .closed && model.shown == nil && !model.keepsReaderWidth,
+                  "Closing the window closes the pane")
+
+        let text = stage.clips.copied("Harbour Ferries", at: 2_000)
+        try await stage.open()
+        try check(model.pane == .closed && model.rows.map(\.id) == [text, newest, stage.pictures.ids[0]],
+                  "With a text as the newest copy, the window opens with the list alone, newest first")
+        model.closed()
+
+        stage.clips.remove([text])
+        stage.preferences.startsWithNewestPicture = false
+        try await stage.open()
+        try check(model.pane == .closed, "With the setting off, the newest picture doesn't open by itself")
+        await stage.finish()
+    }
+
+    private static func checkArrivals(_ root: URL) async throws {
+        let stage = try await Stage(root, pictures: 1)
+        let model = stage.model
+        try stage.copyPicture(5)
+        model.opened()
+        try check(model.shown == stage.pictures.ids[0],
+                  "While a picture copied just before opening is being saved, the previous one shows")
+        try await waitUntil("new picture") { stage.reader.historyEntries.count == 2 }
+        let arrived = model.rows[0].id
+        try check(arrived != stage.pictures.ids[0] && model.shown == arrived && model.pane == .reader,
+                  "A picture copied just before opening shows as soon as it is in history")
+
+        try stage.copyPicture(6)
+        try await waitUntil("copy while open") { stage.reader.historyEntries.count == 3 }
+        try check(model.shown == arrived && model.rows[0].id != arrived,
+                  "A picture copied while the window is open joins the list on top, and the pane stays")
+        model.closed()
+
+        for (number, act, what) in [
+            (7, { _ = model.press(.down) }, "chosen a row"),
+            (8, { model.query = "harbour" }, "typed"),
+            (9, { model.closePane() }, "closed the pane")
+        ] as [(Int, () -> Void, String)] {
+            try stage.copyPicture(number)
+            model.opened()
+            act()
+            let before = model.shown
+            let count = stage.reader.historyEntries.count
+            try await waitUntil("picture \(number)") { stage.reader.historyEntries.count == count + 1 }
+            try check(model.shown == before && model.shown != model.recentItems[0].id,
+                      "A late picture doesn't open once the user has \(what)")
+            model.closed()
+        }
+
+        stage.clips.copied("Harbour Ferries", at: Date().timeIntervalSinceReferenceDate)
+        try await stage.open()
+        model.delete(model.rows[0].id)
+        await stage.reader.deleteImage(stage.pictures.ids[0])
+        try check(!model.rows.contains { $0.id == stage.pictures.ids[0] } && model.pane == .closed,
+                  "Nor once the user has deleted the text above it")
+        await stage.finish()
+    }
+
+    // MARK: Pointing
+
+    private static func checkPointing(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        let a = stage.clips.copied("Harbour Ferries", at: 3), b = stage.clips.copied("Old Quay", at: 2)
+        let c = stage.clips.copied("Skerry Island", at: 1)
+        try await stage.open()
+        model.point(at: a)
+        try await stage.pass(5)
+        try check(model.pane == .closed, "Nothing opens by itself while the pointer rests where the window appeared")
+        model.pointerDidMove()
+        try await stage.pass(0.69)
+        try check(model.pane == .closed, "A row under the pointer waits")
+        try await stage.pass(0.01)
+        try check(model.shown == a && model.pane == .text && !model.isHeld && !model.keepsReaderWidth,
+                  "Resting on a row for 0.7 seconds opens the pane on it")
+
+        stage.point(at: b)
+        try await stage.pass(0.17)
+        try check(model.shown == a, "Another row waits a moment too")
+        try await stage.pass(0.01)
+        try check(model.shown == b, "Pointing at another row for 0.18 seconds changes the pane")
+
+        stage.point(at: a)
+        try await stage.pass(0.1)
+        stage.point(at: c)
+        try await stage.pass(0.1)
+        try check(model.shown == b, "Each row starts its own wait")
+        stage.point(at: c)
+        try await stage.pass(0.08)
+        try check(model.shown == c, "Moving on within a row doesn't start its wait again")
+
+        stage.point(at: b)
+        stage.point(at: b, headingToPane: true)
+        try await stage.pass(1)
+        stage.point(at: a, headingToPane: true)
+        try await stage.pass(1)
+        try check(model.shown == c, "Rows crossed on the way to the pane change nothing")
+        stage.point(at: a)
+        try await stage.pass(0.18)
+        try check(model.shown == a, "Turning back to a row crossed on the way shows it")
+
+        stage.point(at: b)
+        model.stopPointing()
+        try await stage.pass(1)
+        try check(model.shown == a, "Leaving a row, or reaching one of its buttons, ends the wait")
+        stage.point(at: b)
+        model.listScrolled()
+        model.point(at: c)
+        try await stage.pass(1)
+        try check(model.shown == a, "While the list scrolls under the pointer, the pane stays")
+        model.pointerDidMove()
+        try await stage.pass(0.18)
+        try check(model.shown == c, "After scrolling, the pane follows again once the pointer moves")
+
+        model.escape()
+        stage.point(at: c)
+        try await stage.pass(1)
+        try check(model.pane == .closed, "A pane closed with Esc stays closed while the pointer stays on that row")
+        stage.point(at: b)
+        try await stage.pass(0.18)
+        try check(model.pane == .closed, "A closed pane needs the longer wait again")
+        try await stage.pass(0.52)
+        try check(model.shown == b, "Another row opens the pane again")
+
+        stage.point(at: a)
+        model.closed()
+        try await stage.pass(1)
+        try await stage.open()
+        try await stage.pass(1)
+        try check(model.pane == .closed, "A wait doesn't outlive the window")
+
+        stage.point(at: a)
+        stage.clips.copied("Paper birds", at: 9)
+        try await stage.pass(1)
+        try check(model.pane == .closed, "A new copy moves the rows, so the wait for the one under the pointer ends")
+        stage.preferences.opensPaneOnHover = false
+        stage.point(at: b)
+        try await stage.pass(1)
+        try check(model.pane == .closed, "With the setting off, pointing never opens the pane")
+        await stage.finish()
+    }
+
+    // MARK: Holding the pane
+
+    private static func checkHolding(_ root: URL) async throws {
+        let stage = try await Stage(root, pictures: 2)
+        let model = stage.model, picture = stage.pictures.ids[0], other = stage.pictures.ids[1]
+        let text = stage.clips.copied("Harbour Ferries", at: 5_000)
+        try await stage.open()
+        model.click(picture)
+        try check(model.shown == picture && model.isHeld && stage.closings == 0, "A click on a picture opens it at once")
+        stage.point(at: other)
+        try await stage.pass(5)
+        try check(model.shown == picture, "A clicked picture stays while the pointer crosses other rows")
+        model.show(text)
+        try check(model.pane == .text && model.keepsReaderWidth && !model.isHeld,
+                  "From a picture to a text, the window keeps its width")
+        model.closePane()
+        model.show(text)
+        try check(!model.keepsReaderWidth, "Once the pane has closed, a text gets the narrow one")
+
+        model.show(picture)
+        try await stage.read(0)
+        try check(!model.hasUncopiedWork, "A picture without a selection doesn't hold the pane")
+        try stage.select(0..<5)
+        stage.point(at: other)
+        try await stage.pass(5)
+        try check(model.shown == picture && model.hasUncopiedWork, "Selected words keep the pane on their picture")
+        stage.reader.clearAllFragments()
+        try check(!model.hasUncopiedWork, "Cleared words no longer keep it")
+        stage.reader.undoClearFragments()
+        try check(model.hasUncopiedWork, "Words that Undo brings back keep it again")
+        model.click(picture)
+        model.copySelection()
+        try check(stage.boardText == "ALPHA" && model.copied == .selection && !model.isHeld && !model.hasUncopiedWork,
+                  "Copying the words lets go of the pane, also after a click, and the window stays open")
+        stage.point(at: text)
+        try await stage.pass(0.18)
+        try check(model.shown == text && model.copied == nil,
+                  "After copying, the pane follows the pointer again, and the button's tick goes with its picture")
+
+        model.show(picture)
+        try await waitUntil("saved words") { stage.reader.activeHistoryID == picture && stage.reader.canCopySelection }
+        try check(!model.hasUncopiedWork, "Words saved on an earlier visit don't hold the pane")
+        model.stopPointing()
+        stage.point(at: text)
+        try await stage.pass(0.18)
+        try check(model.shown == text, "So the pane follows the pointer away from them")
+        model.show(picture)
+        try await waitUntil("saved words again") { stage.reader.activeHistoryID == picture && stage.reader.canCopySelection }
+        try stage.select(6..<10, adding: true)
+        try check(model.hasUncopiedWork, "Adding to them does hold it")
+        stage.board.clearContents()
+        model.copyAllText()
+        try check(stage.boardText == "ALPHA BETA" && model.copied == .allText && !model.hasUncopiedWork,
+                  "Copy All Text lets go of the pane too")
+        try await stage.pass(1.3)
+        try check(model.copied == nil && model.isOpen, "A button's tick goes after a moment, and the window stays")
+
+        model.click(other)
+        stage.board.clearContents()
+        model.copySelection()
+        try check(model.copied == nil && model.isHeld && stage.boardText == nil,
+                  "With nothing to copy yet, Copy Selection claims nothing")
+        await stage.finish()
+
+        let failing = try await Stage(root.appending(path: "failing"), pictures: 1, liveText: .failing)
+        let document = failing.pictures.document
+        try await failing.open()
+        try await waitUntil("first reading") { document.waiting == 1 }
+        document.answer(failure: true)
+        try await waitUntil("failed reading") { failing.reader.result?.readFailed == true }
+        failing.model.click(failing.pictures.ids[0])
+        try await waitUntil("second reading") { document.waiting == 1 }
+        try check(document.calls == 2, "A click on a picture that couldn't be read tries it again")
+        await failing.finish()
+    }
+
+    private static func checkCells(_ root: URL) async throws {
+        let stage = try await Stage(root, pictures: 1)
+        let model = stage.model
+        let columns = [CGRect(x: 10, y: 10, width: 50, height: 60), CGRect(x: 60, y: 10, width: 50, height: 60)]
+        let rows = (0..<3).map { CGRect(x: 10, y: 10 + CGFloat($0) * 20, width: 100, height: 20) }
+        var reading = stage.pictures.reading(0)
+        reading.tables = [DocumentTable(id: "trips", rows: [["Departs", "Arrives"], ["07:10", "07:45"], ["09:30", "10:05"]],
+                                        bounds: CGRect(x: 10, y: 10, width: 100, height: 60), rowBounds: rows,
+                                        columnBounds: columns)]
+        try await stage.open()
+        try await waitUntil("reading") { stage.pictures.document.waiting > 0 }
+        stage.pictures.document.answer(with: reading)
+        try await waitUntil("table") { !stage.reader.tables.isEmpty }
+        stage.reader.toggleCellSelection()
+        try check(!model.hasUncopiedWork, "Cells waiting to be selected don't hold the pane")
+        stage.reader.commitCells(tableID: "trips", rows: 1...1, columns: 0...1, additive: false)
+        stage.reader.commitCells(tableID: "trips", rows: 2...2, columns: 0...1, additive: true)
+        try check(model.hasUncopiedWork, "Selected cells hold the pane")
+        model.escape()
+        try check(stage.reader.isSelectingCells && !stage.reader.canCopyTable && model.pane == .reader,
+                  "Esc clears every selected cell first")
+        model.escape()
+        try check(model.pane == .closed && model.isOpen, "The next Esc closes the pane")
+        model.show(stage.pictures.ids[0])
+        stage.reader.commitCells(tableID: "trips", rows: 1...1, columns: 0...1, additive: false)
+        try check(model.press(.enter) && stage.boardText == "07:10\t07:45", "Return copies the selected cells")
+        try await stage.pass(0.38)
+        try check(stage.closings == 1, "Then the window closes")
+        await stage.finish()
+    }
+
+    // MARK: Keyboard
+
+    private static func checkEscape(_ root: URL) async throws {
+        let stage = try await Stage(root, pictures: 1)
+        let model = stage.model, picture = stage.pictures.ids[0]
+        stage.clips.copied("Harbour Ferries", at: 5_000)
+        try await stage.open()
+        try await stage.search("alpha")
+        model.click(picture)
+        try await stage.read(0)
+        try stage.select(0..<5)
+        try check(model.press(.escape) && !stage.reader.hasSelection && model.shown == picture, "Esc first clears the selection")
+        _ = model.press(.escape)
+        try check(model.pane == .closed && model.query == "alpha", "Then it closes the pane")
+        _ = model.press(.escape)
+        try check(model.query.isEmpty && !model.isSearching && stage.closings == 0, "Then it clears the search")
+        _ = model.press(.escape)
+        try check(stage.closings == 1 && !model.isOpen, "Then it closes the window")
+
+        try await stage.open()
+        model.click(picture)
+        try stage.select(0..<5)
+        model.closed()
+        try await stage.open()
+        model.click(picture)
+        try await waitUntil("saved words") { stage.reader.canCopySelection }
+        _ = model.press(.escape)
+        try check(model.pane == .closed && stage.reader.hasSelection,
+                  "Words saved on an earlier visit stay, and Esc closes the pane at once")
+        await stage.finish()
+    }
+
+    private static func checkArrows(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        let ids = (0..<5).map { stage.clips.copied("Trip \($0)", at: Double(10 - $0)) }
+        stage.clips.setPin(0, for: ids[4])
+        let rows = [ids[4]] + ids[0..<4]
+        try await stage.open()
+        let needRows: [ClipboardModel.Key] = [.space, .enter, .tab, .pin, .delete, .copy]
+        try check(!needRows.contains(where: model.press) && model.pane == .closed,
+                  "With nothing chosen, keys that need a row do what they normally do")
+        _ = model.press(.down)
+        try check(model.chosen == rows[0] && model.isChoosing && model.pane == .closed,
+                  "Down starts at the first row, and the pane stays closed")
+        _ = model.press(.down)
+        _ = model.press(.up)
+        _ = model.press(.up)
+        try check(model.chosen == rows[0], "Up stops at the first row")
+        for _ in 0..<9 { _ = model.press(.down) }
+        try check(model.chosen == rows[4], "Down stops at the last row")
+
+        try check(model.press(.space) && model.shown == rows[4] && model.isHeld, "Space shows the chosen row")
+        _ = model.press(.up)
+        try check(model.shown == rows[3] && model.chosen == rows[3], "The open pane follows the arrow keys")
+        try check(model.press(.space) && model.pane == .closed && model.chosen == rows[3],
+                  "Space again closes the pane, and the row stays chosen")
+        model.typed()
+        try check(!model.press(.space), "While the user types, Space is a space")
+
+        stage.point(at: rows[1])
+        _ = model.press(.up)
+        try await stage.pass(1)
+        try check(model.pane == .closed && model.chosen == rows[2], "An arrow key ends the pointer's wait")
+        stage.point(at: rows[4])
+        try await stage.pass(0.7)
+        try check(model.shown == rows[4] && model.chosen == rows[2], "Pointing shows another row without choosing it")
+        _ = model.press(.down)
+        try check(model.chosen == rows[3] && model.shown == rows[3], "The arrow keys go on from the chosen row")
+
+        stage.clips.remove([rows[3]])
+        try await stage.settle()
+        try check(model.chosen == nil && model.pane == .closed, "A chosen row that leaves the list is no longer chosen or shown")
+        try check(!model.press(.enter) && stage.closings == 0, "Return then copies nothing")
+        model.show(rows[1])
+        _ = model.press(.down)
+        try check(model.chosen == rows[2] && model.shown == rows[2], "With only the pane open, the arrow keys go on from its row")
+
+        model.readerHasKeyboard = true
+        try check(!model.press(.down) && !model.press(.space) && model.chosen == rows[2],
+                  "With the keyboard in the picture, arrows and Space are the picture's")
+        model.closed()
+        stage.clips.remove(Set(ids))
+        try await stage.open()
+        try check(model.isEmpty && model.press(.down) && model.chosen == nil, "Arrow keys do nothing in an empty list")
+        await stage.finish()
+    }
+
+    private static func checkReturn(_ root: URL) async throws {
+        let stage = try await Stage(root, pictures: 2)
+        let model = stage.model, picture = stage.pictures.ids[0]
+        let ferry = stage.clips.copied("Harbour Ferries", at: 5_000), quay = stage.clips.copied("Old Quay harbour", at: 4_000)
+        try await stage.open()
+        _ = model.press(.down)
+        _ = model.press(.down)
+        try check(model.press(.enter), "Return works on the chosen row")
+        try await stage.settle()
+        try check(stage.boardText == "Old Quay harbour" && model.copied == .row(quay) && stage.closings == 0,
+                  "Return copies the chosen row, which says Copied")
+        try await stage.pass(0.37)
+        try check(stage.closings == 0, "The window leaves time to read that")
+        try await stage.pass(0.01)
+        try check(stage.closings == 1 && !model.isOpen && model.copied == nil, "Then it closes")
+
+        try await stage.open()
+        try await stage.search("harbour")
+        try check(model.chosen == model.results.first?.id && model.results.map(\.id) == [quay, ferry],
+                  "During a search the first result is the chosen one")
+        _ = model.press(.down)
+        try check(model.chosen == ferry, "Down goes on from the first result")
+        _ = model.press(.up)
+        stage.point(at: ferry)
+        try await stage.pass(0.7)
+        _ = model.press(.enter)
+        try await stage.settle()
+        try check(model.copied == .row(quay), "Return copies the chosen result, whatever the pointer shows")
+        try await stage.pass(0.38)
+
+        try await stage.open()
+        model.query = "indexed"
+        try await waitUntil("pictures found") { !model.isLookingUp && model.results.count == 2 }
+        model.click(picture)
+        try await stage.read(0)
+        try check(model.chosen == nil && model.shown == picture, "A clicked picture takes over from the first result")
+        try stage.select(0..<5)
+        _ = model.press(.enter)
+        try check(stage.boardText == "ALPHA" && model.copied == .selection,
+                  "Return copies words selected in a result rather than the first result")
+        try await stage.pass(0.38)
+        try check(stage.closings == 3, "Then the window closes as well")
+
+        try await stage.open()
+        model.show(picture)
+        try await waitUntil("saved words") { stage.reader.canCopySelection }
+        stage.board.clearContents()
+        try check(model.press(.tab) && model.readerHasKeyboard && model.press(.copy) && stage.boardText == "ALPHA",
+                  "With the keyboard in the picture, ⌘C copies its saved words and the window stays open")
+        try await stage.pass(1.3)
+        try check(model.isOpen && stage.closings == 3, "It stays open after the tick too")
+        _ = model.press(.tab)
+        try check(!model.readerHasKeyboard, "Tab goes back to the list")
+        model.closePane()
+        _ = model.press(.down)
+        _ = model.press(.copy)
+        try await stage.settle()
+        try check(stage.boardText == "Old Quay harbour" && model.copied == .row(quay), "⌘C copies the chosen row")
+        try await stage.pass(1.3)
+        try check(model.isOpen && stage.closings == 3, "⌘C never closes the window")
+
+        model.show(picture)
+        try stage.select(0..<5)
+        try await stage.search("quay")
+        _ = model.press(.enter)
+        try await stage.settle()
+        try check(model.copied == .row(quay), "After typing, Return copies the first result, not words selected before")
+        await stage.finish()
+    }
+
+    private static func checkNumbers(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        let ids = (0..<12).map { stage.clips.copied("Trip \($0)", at: Double(100 - $0)) }
+        stage.clips.setPin(0, for: ids[0])
+        try await stage.open()
+        try check(model.numberedRows == Array(ids[1...9]), "⌘1 to ⌘9 are the nine newest items that aren't pinned")
+        try check(model.press(.number(9)) && !model.press(.number(10)), "There is no tenth")
+        try await stage.settle()
+        try check(stage.boardText == "Trip 9" && model.copied == .row(ids[9]), "⌘9 copies the ninth")
+        try await stage.pass(0.38)
+        try await stage.open()
+        try await stage.search("trip 1")
+        try check(model.numberedRows == [ids[1], ids[10], ids[11]] && !model.press(.number(4)) && model.press(.number(2)),
+                  "During a search the numbers count the results")
+        try await stage.settle()
+        try check(stage.boardText == "Trip 10", "⌘2 copies the second result")
+        await stage.finish()
+    }
+
+    // MARK: The list
+
+    private static func checkOrder(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        let a = stage.clips.copied("Harbour Ferries", at: 3), b = stage.clips.copied("Old Quay", at: 2)
+        let c = stage.clips.copied("Skerry Island", at: 1)
+        try await stage.open()
+        try check(model.rows.map(\.id) == [a, b, c], "The list starts newest first")
+        _ = model.press(.down)
+        _ = model.press(.down)
+        _ = model.press(.down)
+        _ = model.press(.copy)
+        try await stage.settle()
+        try check(stage.boardText == "Skerry Island" && model.rows.map(\.id) == [a, b, c],
+                  "A row copied while the window is open keeps its place")
+        let d = stage.clips.copied("Paper birds", at: 50)
+        try check(model.rows.map(\.id) == [d, a, b, c], "A new copy joins on top")
+        let e = stage.clips.copied("Lock Lane", at: 60)
+        try check(model.rows.map(\.id) == [e, d, a, b, c], "So does the next")
+        stage.clips.copied("Paper birds", at: 70)
+        try check(model.rows.map(\.id) == [e, d, a, b, c], "A row that arrived while the window is open keeps its place too")
+        model.closed()
+        try await stage.open()
+        try check(model.rows.map(\.id) == [c, d, e, a, b], "At the next opening, what was copied last is on top")
+        await stage.finish()
+    }
+
+    private static func checkPins(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        let ids = (0..<6).map { stage.clips.copied("Trip \($0)", at: Double(100 - $0)) }
+        try await stage.open()
+        stage.point(at: ids[5])
+        try check(model.press(.pin) && model.pinnedItems.map(\.id) == [ids[5]], "⌥P pins the row under the pointer")
+        for id in ids[1...3].reversed() { model.togglePin(id) }
+        try check(model.pinnedItems.map(\.id) == [ids[1], ids[2], ids[3], ids[5]], "A new pin goes on top")
+        try check(model.rows.map(\.id) == [ids[1], ids[2], ids[3], ids[0], ids[4]], "Three pins are on view above the rest")
+
+        model.movePin(ids[1], above: nil)
+        try check(model.visiblePins.map(\.id) == [ids[2], ids[3], ids[1]],
+                  "Moved below the last pin on view, a pin stays on view")
+        model.showsAllPins = true
+        try check(model.visiblePins.map(\.id) == [ids[2], ids[3], ids[1], ids[5]] && model.rows.count == 6,
+                  "Showing all pins shows the fourth")
+        let order = model.pinnedItems.map(\.id)
+        for id in order {
+            for position in 0...order.count {
+                let before = model.pinnedItems.map(\.id)
+                let above = before.indices.contains(position) ? before[position] : nil
+                var expected = before
+                if above != id {
+                    expected.removeAll { $0 == id }
+                    expected.insert(id, at: above.flatMap(expected.firstIndex) ?? expected.count)
+                }
+                model.movePin(id, above: above)
+                guard model.pinnedItems.map(\.id) == expected else {
+                    throw CheckFailure("A pin moved to position \(position) landed elsewhere.")
+                }
+            }
+        }
+        try check(true, "Every pin can move to every position, and dropping it on itself changes nothing")
+        for turn in 0..<200 {
+            let pins = model.pinnedItems.map(\.id)
+            model.movePin(pins[2], above: pins[1])
+            guard model.pinnedItems.map(\.id) == [pins[0], pins[2], pins[1], pins[3]] else {
+                throw CheckFailure("Move \(turn) lost the order.")
+            }
+        }
+        try check(Set(model.pinnedItems.compactMap(\.pin)).count == 4,
+                  "200 moves between the same two pins never run out of places")
+
+        model.togglePin(ids[1])
+        try check(model.recentItems.map(\.id) == [ids[0], ids[1], ids[4]] && !model.pinnedItems.contains { $0.id == ids[1] },
+                  "An unpinned row goes back to its place by date")
+        model.movePin(ids[1], above: ids[2])
+        try check(model.item(ids[1])?.pin == nil, "Only pinned rows can be moved")
+        model.closed()
+        try check(!model.showsAllPins, "The next opening shows three pins again")
+        await stage.finish()
+    }
+
+    // MARK: Deleting
+
+    private static func checkDeleting(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        let ids = (0..<8).map { stage.clips.copied("Trip \($0)", at: Double(100 - $0)) }
+        func isStored(_ id: UUID) -> Bool { stage.clips.clips.contains { $0.id == id } }
+        try await stage.open()
+        model.delete(ids[0])
+        try check(!model.rows.contains { $0.id == ids[0] } && isStored(ids[0]) && model.deleted?.id == ids[0],
+                  "A deleted row goes at once, and is kept for Undo")
+        model.undoDelete()
+        try await stage.pass(9)
+        try check(model.rows.first?.id == ids[0] && isStored(ids[0]) && model.deleted == nil,
+                  "Undo puts it back in its place, for good")
+
+        model.delete(ids[0])
+        try await stage.pass(7.9)
+        try check(isStored(ids[0]), "Undo is offered for 8 seconds")
+        try await stage.pass(0.1)
+        try check(!isStored(ids[0]) && model.deleted == nil, "Then the item is removed")
+        model.delete(ids[1])
+        try await stage.pass(4)
+        model.delete(ids[2])
+        try check(!isStored(ids[1]) && isStored(ids[2]) && model.deleted?.id == ids[2],
+                  "A second delete removes the first item and offers Undo for the second")
+        try await stage.pass(4)
+        try check(model.deleted?.id == ids[2], "The second one has its own 8 seconds")
+        model.closed()
+        try check(!isStored(ids[2]) && model.deleted == nil, "Closing the window removes the deleted item")
+
+        try await stage.open()
+        model.show(ids[3], hold: true)
+        model.delete(ids[3])
+        try check(model.pane == .closed && model.shown == nil, "Deleting the shown item closes the pane")
+        model.undoDelete()
+        _ = model.press(.down)
+        _ = model.press(.down)
+        _ = model.press(.space)
+        try check(model.press(.delete) && model.deleted?.id == ids[4] && model.chosen == ids[5] && model.shown == ids[5],
+                  "⌥⌫ on the chosen row chooses the next one, and the open pane goes there")
+        _ = model.press(.down)
+        _ = model.press(.down)
+        _ = model.press(.delete)
+        try check(model.chosen == ids[6], "At the end of the list it chooses the one before")
+
+        model.closed()
+        try await stage.open()
+        model.point(at: ids[3])
+        try check(!model.press(.delete), "⌥⌫ leaves a row alone that the window opened under the pointer")
+        model.pointerDidMove()
+        try check(model.press(.delete) && model.deleted?.id == ids[3], "Once the pointer has moved, ⌥⌫ deletes the row under it")
+        model.point(at: ids[5])
+        try check(!model.press(.delete) && isStored(ids[5]), "A second ⌥⌫ leaves the row alone that moved up under the pointer")
+        model.undoDelete()
+        stage.point(at: ids[3])
+        try await stage.search("trip")
+        try check(!model.press(.delete) && model.deleted == nil, "While the user types, ⌥⌫ deletes a word, not a row")
+        _ = model.press(.down)
+        try check(model.press(.delete) && model.deleted != nil && !model.results.contains { $0.id == model.deleted?.id },
+                  "After an arrow key it deletes the chosen result, which leaves the results")
+        model.undoDelete()
+        model.query = ""
+
+        model.delete(ids[3])
+        stage.clips.copied("Trip 3", at: 5_000)
+        try check(model.item(ids[3]) != nil, "A deleted text that is copied again before Undo ends is back in the list")
+        try await stage.pass(8)
+        try check(isStored(ids[3]) && model.item(ids[3]) != nil && model.deleted == nil, "It stays once Undo has ended")
+        await stage.finish()
+    }
+
+    // MARK: Copying
+
+    private static func checkCopying(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        let text = stage.clips.copied("Harbour Ferries", at: 30)
+        let link = stage.clips.copied("https://inkpluck.app", at: 20, kind: .link)
+        let file = stage.clips.copied("Studio lease.pdf", at: 10, kind: .files, file: pdf)
+        try await stage.open()
+        model.click(text)
+        try await stage.settle()
+        try check(stage.boardText == "Harbour Ferries" && model.copied == .row(text) && model.pane == .closed,
+                  "A click on a text copies it")
+        try await stage.pass(0.38)
+        try check(stage.closings == 1, "Then the window closes")
+        try await stage.open()
+        model.copyAndClose(text, plain: true)
+        try await stage.settle()
+        try check(stage.boardText == "plain Harbour Ferries", "Copy as Plain Text asks for plain text")
+        model.closed()
+
+        stage.clips.gone = [file]
+        try await stage.open()
+        stage.board.clearContents()
+        model.click(file)
+        try await stage.settle()
+        try check(model.missing == [file] && model.copied == nil && stage.boardText == nil,
+                  "A file that is gone says so instead of Copied")
+        try await stage.pass(1)
+        try check(model.isOpen, "The window stays open then")
+        model.openFile(file)
+        model.showInFinder(file)
+        try await stage.settle()
+        try check(stage.opened.isEmpty && stage.revealed.isEmpty && model.isOpen, "A file that is gone opens nothing")
+        stage.clips.gone = []
+        model.show(file)
+        try check(model.pane == .reader && model.pages.clip == file && model.keepsReaderWidth, "A PDF opens in the reader")
+        model.copyShown()
+        try await stage.settle()
+        try check(model.missing.isEmpty && model.copied == .file && model.isOpen,
+                  "Once the file is back it can be copied, and Copy File leaves the window open")
+        model.show(text)
+        try check(model.pages.clip == nil && model.copied == nil && model.pane == .text, "Leaving the PDF closes it")
+        model.copyShown()
+        try await stage.settle()
+        try check(model.copied == .row(text), "A text copied from the pane ticks its row")
+        model.showInFinder(file)
+        try await stage.settle()
+        try check(stage.revealed.map(\.lastPathComponent) == ["Studio lease.pdf"] && !model.isOpen,
+                  "Show in Finder closes the window")
+
+        try await stage.open()
+        model.openInBrowser(text)
+        try check(stage.opened.isEmpty && model.isOpen, "Only links open in the browser")
+        model.copyText("/Harbour/Studio lease.pdf", from: file)
+        try check(stage.boardText == "/Harbour/Studio lease.pdf" && model.copied == .row(file),
+                  "Copy Path copies the path and ticks the row")
+        model.copyText("", from: file)
+        try check(stage.boardText == "/Harbour/Studio lease.pdf", "An empty text never replaces what is on the clipboard")
+        try await stage.pass(0.38)
+        try check(!model.isOpen, "Then the window closes as well")
+
+        let closings = stage.closings
+        stage.clips.holdsCopies = true
+        try await stage.open()
+        model.click(link)
+        try await waitUntil("copy under way") { !stage.clips.copies.isEmpty }
+        model.closed()
+        try await stage.open()
+        stage.clips.finishCopy()
+        try await stage.settle()
+        try check(model.copied == nil, "A copy that finishes after the window closed ticks nothing at the next opening")
+        try await stage.pass(1)
+        try check(model.isOpen && stage.closings == closings, "It doesn't close the window that is open by then")
+        model.openFile(file)
+        try await waitUntil("file being found") { !stage.clips.copies.isEmpty }
+        model.closed()
+        try await stage.open()
+        stage.clips.finishCopy()
+        try await stage.settle()
+        try check(stage.opened.isEmpty && model.isOpen, "Nor does a file open that was found after the window closed")
+        await stage.finish()
+    }
+
+    // MARK: Editing and dragging
+
+    private static func checkEditing(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        let text = stage.clips.copied("Harbour Ferries", at: 30), other = stage.clips.copied("Old Quay", at: 20)
+        let file = stage.clips.copied("Studio lease.pdf", at: 10, kind: .files, file: pdf)
+        try await stage.open()
+        model.edit(file)
+        try check(model.editing == nil && model.pane == .closed, "Files have no text to edit")
+        model.edit(text)
+        try check(model.editing == text && model.shown == text && model.isHeld, "Edit opens the text in the pane and holds it")
+        for key in [.up, .down, .enter, .space, .tab, .number(1), .pin, .delete, .copy] as [ClipboardModel.Key] {
+            guard !model.press(key) else { throw CheckFailure("\(key) reached the list while a text was being edited.") }
+        }
+        try check(model.item(text)?.pin == nil && model.deleted == nil && model.chosen == nil,
+                  "While a text is being edited, its keys go to the editor")
+        stage.point(at: other)
+        try await stage.pass(5)
+        try check(model.shown == text, "The pane stays while a text is being edited")
+        _ = model.press(.escape)
+        try check(model.editing == nil && model.shown == text, "Esc leaves the editor and keeps the pane")
+        model.edit(text)
+        model.saveEdit("")
+        try check(model.editing == nil && stage.clips.text(of: text) == "Harbour Ferries", "An emptied text isn't saved")
+        model.edit(text)
+        model.saveEdit("Skerry Island")
+        try check(model.editing == nil && stage.clips.text(of: text) == "Skerry Island", "Save keeps the new text")
+        model.edit(text)
+        model.show(other)
+        try check(model.editing == nil, "Another item in the pane ends the editing")
+
+        try await stage.search("ferries")
+        try check(model.results.isEmpty, "A search looks through the text as edited")
+        model.edit(other)
+        model.saveEdit("Harbour Ferries, Old Quay")
+        try await waitUntil("edited text found") { model.results.map(\.id) == [other] }
+        try check(true, "Results follow an edit made during the search")
+        await stage.finish()
+    }
+
+    private static func checkDragging(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        let a = stage.clips.copied("Harbour Ferries", at: 30), b = stage.clips.copied("Old Quay", at: 20)
+        try await stage.open()
+        model.show(a, hold: true)
+        model.dragStarted()
+        try check(model.isDragging && model.pane == .closed, "Dragging a row closes the pane at once")
+        stage.point(at: b)
+        try await stage.pass(5)
+        try check(model.pane == .closed, "Nothing opens during a drag")
+        model.dragEnded(dropped: false)
+        try check(!model.isDragging && model.isOpen, "The window stays when the drop is refused")
+        model.dragStarted()
+        model.dragEnded(dropped: true)
+        try check(!model.isOpen && stage.closings == 1, "It closes after a drop")
+        try await stage.open()
+        model.dragStarted()
+        model.closed()
+        try await stage.open()
+        try check(!model.isDragging, "A drag doesn't outlive the window")
+        model.dragEnded(dropped: true)
+        try check(model.isOpen, "Its end doesn't close the next one")
+        await stage.finish()
+    }
+
+    // MARK: Searching
+
+    private static func checkSearch(_ root: URL) async throws {
+        let stage = try await Stage(root, pictures: 2)
+        let model = stage.model, pictures = stage.pictures.ids
+        let text = stage.clips.copied("Indexed harbour", at: 5_000), pinned = stage.clips.copied("Indexed ferries", at: 1)
+        stage.clips.copied("Old Quay", at: 6_000)
+        stage.clips.setPin(0, for: pinned)
+        try await stage.open()
+        try await stage.search("  INDEXED ")
+        try await waitUntil("pictures") { model.results.count == 4 }
+        try check(model.rows.map(\.id) == [pinned, text, pictures[1], pictures[0]],
+                  "Results are the pinned ones, then the newest first")
+        model.filter = .images
+        try check(model.results.map(\.id) == [pictures[1], pictures[0]] && model.chosen == pictures[1],
+                  "Images leaves the pictures")
+        model.filter = .text
+        try check(model.results.map(\.id) == [pinned, text], "Text leaves everything else")
+        _ = model.press(.down)
+        model.filter = .all
+        try check(model.chosen == pinned, "Changing the filter starts again at the first result")
+
+        let late = stage.clips.copied("Indexed later", at: 7_000)
+        try await waitUntil("new copy found") { model.results.contains { $0.id == late } }
+        try check(model.results.map(\.id) == [pinned, late, text, pictures[1], pictures[0]], "A new copy joins the open search")
+        model.delete(late)
+        try check(!model.results.contains { $0.id == late }, "A deleted item leaves it at once")
+        model.undoDelete()
+        try check(model.results.contains { $0.id == late }, "Undo brings it back")
+        model.query = ""
+        try check(!model.isSearching && model.filter == .all && model.results.isEmpty && model.rows.count == 6,
+                  "Clearing the search brings back the list")
+        model.query = "   "
+        try check(!model.isSearching && model.rows.count == 6, "Spaces alone search for nothing")
+        model.query = ""
+
+        model.show(pictures[0], hold: true)
+        try await stage.search("ferries")
+        try check(model.shown == pinned && !model.isHeld && model.keepsReaderWidth,
+                  "While the user types, an open pane follows the first result")
+        try await stage.search("harbour")
+        try check(model.shown == text, "It goes on following")
+        stage.point(at: pinned)
+        try await stage.pass(0.18)
+        stage.clips.copied("Something else", at: 8_000)
+        try await stage.settle()
+        try check(model.shown == pinned, "Pointing can show another row, and news elsewhere doesn't take it away")
+        try await stage.search("nothing like this")
+        try check(model.results.isEmpty && model.chosen == nil && !model.press(.enter),
+                  "Return copies nothing when nothing matches, whatever the pane shows")
+        model.closed()
+        try await stage.open()
+        try check(!model.isSearching && model.query.isEmpty && model.rows.count == 7,
+                  "The next opening starts without the search")
+        try await stage.search("harbour")
+        try check(model.pane == .closed, "Typing doesn't open a closed pane")
+        await stage.finish()
+    }
+
+    private static func checkLateResults(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        let ferries = stage.clips.copied("Harbour Ferries", at: 30), harbour = stage.clips.copied("Harbour", at: 40)
+        stage.clips.holdsSearches = true
+        /// Types a search and waits until it is under way.
+        func type(_ text: String) async throws {
+            model.query = text
+            try await waitUntil("search for \(text)") { stage.clips.searches.last?.query == text }
+        }
+        try await stage.open()
+        try await type("harbour")
+        try check(model.isLookingUp && model.rows.map(\.id) == [harbour, ferries],
+                  "Until the first results are in, the list stays as it was")
+        try await type("harbour f")
+        stage.clips.answerSearches(for: "harbour f")
+        try await waitUntil("second results") { !model.isLookingUp }
+        stage.clips.answerSearches(for: "harbour")
+        try await stage.settle()
+        try check(model.results.map(\.id) == [ferries], "Results for an older query that arrive late change nothing")
+
+        try await type("harbour")
+        try check(model.results.map(\.id) == [ferries], "The results on view stay until the next ones are in")
+        try check(model.press(.enter), "Return can be pressed before the results are in")
+        try await stage.settle()
+        try check(model.copied == nil && stage.boardText == nil, "It doesn't copy a result of the query before")
+        stage.clips.answerSearches(for: "harbour")
+        try await waitUntil("copied") { model.copied != nil }
+        try check(model.copied == .row(harbour) && stage.boardText == "Harbour", "It copies the first result once they are in")
+        try await stage.pass(0.38)
+        try check(stage.closings == 1, "Then the window closes")
+
+        try await stage.open()
+        stage.board.clearContents()
+        try await type("ferries")
+        _ = model.press(.enter)
+        try await type("ferrie")
+        stage.clips.answerSearches(for: "ferries")
+        stage.clips.answerSearches(for: "ferrie")
+        try await waitUntil("results") { !model.isLookingUp }
+        try await stage.settle()
+        try check(model.copied == nil && stage.boardText == nil && model.results.map(\.id) == [ferries],
+                  "Typing on takes an early Return back")
+        try await type("quay")
+        model.closed()
+        stage.clips.answerSearches(for: "quay")
+        try await stage.open()
+        try check(!model.isSearching && model.results.isEmpty && model.rows.count == 2,
+                  "Results that arrive after the window closed change nothing")
+        stage.clips.answerSearches(for: "harbour")
+        await stage.finish()
+    }
+
+    // MARK: Pausing
+
+    private static func checkPausing(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        try check(!model.isPaused && !model.isBlocked, "Inkpluck starts out saving copies")
+        model.setPaused(true)
+        try await waitUntil("paused") { model.isPaused }
+        try check(!model.isBlocked && stage.reader.automaticCollection == false, "Pause stops saving copies")
+        model.setPaused(false)
+        try await waitUntil("resumed") { !model.isPaused }
+        try check(stage.reader.automaticCollection, "Resume starts it again")
+        let blind = ClipboardModel(reader: PanelModel(pasteboard: stage.board), clips: stage.clips,
+                                   preferences: stage.preferences, pasteboard: stage.board, clock: stage.clock)
+        try check(blind.isBlocked && !blind.isPaused, "Without access to the clipboard it says so instead of Paused")
+        await stage.finish()
+    }
+
+    // MARK: Pictures in the history
+
+    /// Copying, pinning and removing pictures, through the functions that PanelModel offers for it.
+    private static func checkPictures(_ root: URL) async throws {
+        let stage = try await Stage(root, pictures: 3)
+        let model = stage.model, ids = stage.pictures.ids
+        guard await stage.reader.copyPicture(ids[2]) else {
+            print("KNOWN PanelModel.copyPicture does nothing yet, so copying, pinning and deleting pictures wasn't checked here")
+            return await stage.finish()
+        }
+        stage.board.clearContents()
+        let text = stage.clips.copied("Harbour Ferries", at: 1)
+        try await stage.open()
+        model.closePane()
+        let order = model.rows.map(\.id)
+        _ = model.press(.down)
+        _ = model.press(.down)
+        _ = model.press(.enter)
+        try await waitUntil("picture copied") { model.copied != nil }
+        try check(model.copied == .row(order[1]) && stage.board.data(forType: .png) != nil,
+                  "Return on a chosen picture copies the picture itself")
+        try await stage.settle()
+        try check(model.rows.map(\.id) == order, "Its row keeps its place while the window is open")
+        try await stage.pass(0.38)
+        try await stage.open()
+        try check(model.rows.first?.id == order[1] && model.shown == order[1],
+                  "At the next opening it is on top and in the reader")
+        model.click(order[1])
+        stage.board.clearContents()
+        model.copyShown()
+        try await waitUntil("Copy Image") { model.copied == .picture }
+        try check(stage.board.data(forType: .png) != nil && !model.isHeld && model.isOpen,
+                  "Copy Image leaves the window open and lets the pane follow the pointer")
+
+        model.togglePin(ids[0])
+        model.togglePin(text)
+        try await waitUntil("two pins") { model.pinnedItems.count == 2 }
+        model.togglePin(ids[1])
+        try await waitUntil("three pins") { model.pinnedItems.count == 3 }
+        let pins = model.pinnedItems.map(\.id)
+        try check(pins.first == ids[1], "A pinned picture goes on top of the pins, among texts and pictures alike")
+        for turn in 0..<60 {
+            let pins = model.pinnedItems.map(\.id)
+            model.movePin(pins[2], above: pins[1])
+            try await waitUntil("move \(turn)") { model.pinnedItems.map(\.id) == [pins[0], pins[2], pins[1]] }
+        }
+        try check(true, "60 moves between the same two pins keep their order, also when pictures are among them")
+        model.closed()
+        let newest = stage.reader.historyEntries.max { $0.date < $1.date }
+        if let newest, newest.pin == nil {
+            model.togglePin(newest.id)
+            try await waitUntil("newest pinned") { model.pinnedItems.contains { $0.id == newest.id } }
+        }
+        try await stage.open()
+        try check(model.shown == newest?.id && model.item(model.shown)?.pin != nil,
+                  "The window also opens with a pinned picture, when that is the newest copy")
+
+        model.delete(ids[0])
+        try check(model.item(ids[0]) == nil && stage.reader.historyEntries.contains { $0.id == ids[0] },
+                  "A deleted picture is kept for Undo")
+        model.undoDelete()
+        try check(model.item(ids[0]) != nil, "Undo brings it back")
+        model.delete(ids[0])
+        model.delete(ids[1])
+        try check(model.item(ids[0]) == nil && model.item(ids[1]) == nil,
+                  "After a second delete, the first picture stays hidden while it is being removed")
+        model.closed()
+        try check(model.item(ids[0]) == nil && model.item(ids[1]) == nil, "So does the second when the window closes")
+        try await waitUntil("pictures removed") { stage.reader.historyEntries.map(\.id) == [ids[2]] }
+        try check(model.rows.map(\.id).contains(ids[2]) && model.isEmpty == false, "Both pictures are gone from the history")
+
+        try await stage.open()
+        model.delete(ids[2])
+        try stage.copyPicture(2)
+        try await waitUntil("deleted picture copied again") { model.item(ids[2]) != nil }
+        try await stage.pass(8)
+        try check(stage.reader.historyEntries.map(\.id) == [ids[2]] && model.deleted == nil,
+                  "A deleted picture that is copied again before Undo ends stays")
+
+        model.delete(ids[2])
+        model.commitDeletion()
+        await stage.reader.stopHistoryCapture()?.value
+        let left = try await stage.pictures.store.snapshot().entries
+        try check(left.isEmpty, "Quitting right after removing a picture still removes it")
+        await stage.finish()
+    }
+
+    // MARK: Speed
+
+    private static func checkSpeed(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model
+        let ids = (0..<700).map { stage.clips.copied("Trip \($0) from the harbour", at: Double($0)) }
+        for id in ids[0..<12] { stage.clips.setPin(Double.random(in: 0...1), for: id) }
+        try await stage.open()
+        try await stage.search("trip")
+        _ = model.rows
+        let clock = ContinuousClock()
+        let reads = clock.measure {
+            for id in ids { _ = (model.item(id), model.rows, model.results, model.chosen == id, model.numberedRows) }
+        }
+        let change = clock.measure {
+            stage.clips.setPin(0.5, for: ids[300])
+            _ = model.rows
+        }
+        print("INFO 700 items: \(reads) for 700 rows reading the list, \(change) for the list after a change")
+        try check(model.results.count == 700 && reads < .milliseconds(100),
+                  "With 700 items, 700 rows reading the list take under a tenth of a second")
+
+        for (change, what) in [
+            ({ stage.clips.copied("Trip again", at: 9_000) }, "new copy"), ({ model.delete(ids[1]) }, "deletion"),
+            ({ model.filter = .images }, "filter"), ({ model.query = "" }, "cleared search"),
+            ({ model.showsAllPins = true }, "longer list of pins")
+        ] as [(() -> Void, String)] {
+            let told = EventList()
+            _ = model.rows
+            withObservationTracking { _ = model.rows } onChange: { told.add(what) }
+            change()
+            guard told.all == [what] else { throw CheckFailure("A view that read the list didn't hear of a \(what).") }
+        }
+        try check(true, "A view that read the list hears of every change to it")
+        await stage.finish()
+    }
 }

@@ -5,7 +5,7 @@ import Synchronization
 /// The copied texts, links, colours and files, newest first. Pictures stay in ImageHistory.
 @MainActor
 @Observable
-final class ClipHistory {
+class ClipHistory {
     private(set) var clips: [Clip] = []
     private(set) var notice: String?
     private(set) var usedBytes: Int64 = 0

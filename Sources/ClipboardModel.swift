@@ -46,8 +46,8 @@ final class ClipboardModel {
     private(set) var shown: UUID?
     /// The pane stays on its item while the pointer moves over other rows.
     private(set) var isHeld = false
-    /// The row chosen with the arrow keys.
-    private(set) var chosen: UUID?
+    /// The arrow keys were used last, so Space shows the chosen row instead of typing a space.
+    private(set) var isChoosing = false
     /// The keyboard is in the picture rather than in the list.
     var readerHasKeyboard = false
     private(set) var copied: Copied?
@@ -56,7 +56,13 @@ final class ClipboardModel {
     /// A file that couldn't be copied, so its row says File missing.
     private(set) var missing: Set<UUID> = []
     var showsAllPins = false
-    var filter: Filter = .all { didSet { if filter != oldValue { chosen = nil } } }
+    var filter: Filter = .all {
+        didSet {
+            guard filter != oldValue else { return }
+            picked = nil
+            isChoosing = false
+        }
+    }
     var query = "" { didSet { if query != oldValue { queryChanged() } } }
     /// An item is being dragged out of the window, which then stays open.
     private(set) var isDragging = false
@@ -65,26 +71,42 @@ final class ClipboardModel {
     /// The item whose text is being edited in the pane.
     private(set) var editing: UUID?
 
-    @ObservationIgnored private var clipMatches: Set<UUID> = []
-    private var matchesVersion = 0
-    @ObservationIgnored private var matching: Task<Void, Never>?
+    /// The row picked with the arrow keys.
+    private var picked: UUID?
+    /// Deleted pictures stay hidden until the history has let go of them.
+    private var leaving: Set<UUID> = []
+    /// The query as the search uses it, and the one that `clipMatches` belongs to.
+    private var term = ""
+    private var matchedTerm = ""
+    private var clipMatches: Set<UUID> = []
+    /// What the last finished search found. It stays on view until the next results are in, so the list doesn't flicker.
+    @ObservationIgnored private var found: Set<UUID> = []
     /// Original texts of matching pictures, for the words shown in search results.
     private var transcripts: [UUID: String] = [:]
+    @ObservationIgnored private var matching: Task<Void, Never>?
+    /// Return, pressed before the results were in.
+    @ObservationIgnored private var returning: Task<Void, Never>?
+    /// The first result that the pane has followed.
+    @ObservationIgnored private var followed: UUID?
     @ObservationIgnored private var pointing: Task<Void, Never>?
     @ObservationIgnored private var feedback: Task<Void, Never>?
     @ObservationIgnored private var undoEnd: Task<Void, Never>?
+    @ObservationIgnored private var watchers: [Task<Void, Never>] = []
+    /// The row under the pointer.
     @ObservationIgnored private var pointed: UUID?
     /// Nothing opens by itself until the pointer has moved, as it may already rest on a row when the window opens.
     @ObservationIgnored private var pointerMoved = false
-    /// The arrow keys were used last, so Space shows the chosen row instead of typing a space.
-    private(set) var isChoosing = false
-    /// Copies made before the window opened can still be on their way into history.
+    /// Copies made before the window opened can still be on their way into history. Nil once the user has done something.
     @ObservationIgnored private var arrivalsUntil: Date?
-    /// Rows keep their place while the window is open, also when one is copied again.
-    private var datesAtOpening: [UUID: Date] = [:]
+    /// Each row's date when it first appeared. Rows keep their place while the window is open, also when one is copied again.
+    @ObservationIgnored private var firstDates: [UUID: Date] = [:]
     /// The reader's work when its picture was shown, and when it was last copied.
     @ObservationIgnored private var workAtShowing = 0
     @ObservationIgnored private var workAtCopying = 0
+    /// Goes up when the window closes, so a copy that finishes late leaves the next visit alone.
+    @ObservationIgnored private var visit = 0
+    @ObservationIgnored private var savedListing: Listing?
+    private var listingVersion = 0
 
     init(reader: PanelModel, clips: ClipHistory, preferences: Preferences, pages: PDFPages = PDFPages(),
          pasteboard: NSPasteboard = .general, clock: any ReadingClock = SystemReadingClock()) {
@@ -101,80 +123,144 @@ final class ClipboardModel {
 
     // MARK: The list
 
-    private var allItems: [ClipboardItem] {
-        (reader.historyEntries.map(ClipboardItem.image) + clips.clips.map(ClipboardItem.clip)).filter { $0.id != deleted?.id }
+    /// The rows, in order. Every row asks for them, so they are worked out again only once something in them has changed.
+    private struct Listing {
+        var items: [UUID: ClipboardItem] = [:]
+        var pins: [ClipboardItem] = []
+        var recent: [ClipboardItem] = []
+        var results: [ClipboardItem] = []
+        var rows: [ClipboardItem] = []
+        /// Where each item is in `rows`.
+        var places: [UUID: Int] = [:]
+    }
+
+    /// Reading the version passes every change on to the views, also those that only ever get the saved listing.
+    private var listing: Listing {
+        _ = listingVersion
+        if let savedListing { return savedListing }
+        let made = withObservationTracking { makeListing() } onChange: { [weak self] in
+            MainActor.assumeIsolated {
+                self?.savedListing = nil
+                self?.listingVersion += 1
+            }
+        }
+        savedListing = made
+        return made
+    }
+
+    private func makeListing() -> Listing {
+        let items = storedItems.filter { !isHidden($0) }
+        if isOpen { for item in items where firstDates[item.id] == nil { firstDates[item.id] = item.date } }
+        func date(_ item: ClipboardItem) -> Date { isOpen ? firstDates[item.id] ?? item.date : item.date }
+        var made = Listing()
+        made.items = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        made.pins = items.filter { $0.pin != nil }.sorted { a, b in
+            a.pin == b.pin ? a.id.uuidString < b.id.uuidString : (a.pin ?? 0) < (b.pin ?? 0)
+        }
+        made.recent = items.filter { $0.pin == nil }.sorted { a, b in
+            let aDate = date(a), bDate = date(b)
+            return aDate == bDate ? a.id.uuidString > b.id.uuidString : aDate > bDate
+        }
+        if isSearching {
+            if !isLookingUp { found = clipMatches.union(reader.historySearch?.matches ?? []) }
+            made.results = (made.pins + made.recent).filter { item in
+                found.contains(item.id) && (filter == .all || item.isImage == (filter == .images))
+            }
+            made.rows = made.results
+        } else {
+            made.rows = made.pins.prefix(showsAllPins ? made.pins.count : Self.pinnedRows) + made.recent
+        }
+        made.places = Dictionary(made.rows.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return made
+    }
+
+    private var storedItems: [ClipboardItem] {
+        reader.historyEntries.map(ClipboardItem.image) + clips.clips.map(ClipboardItem.clip)
+    }
+
+    /// Deleted, unless it has been copied again since.
+    private func isHidden(_ item: ClipboardItem) -> Bool {
+        leaving.contains(item.id) || deleted.map { $0.id == item.id && item.date <= $0.date } == true
     }
 
     /// Every pinned item, in the user's order.
-    var pinnedItems: [ClipboardItem] {
-        allItems.filter { $0.pin != nil }.sorted { ($0.pin ?? 0, $0.id.uuidString) < ($1.pin ?? 0, $1.id.uuidString) }
-    }
-
+    var pinnedItems: [ClipboardItem] { listing.pins }
     /// Everything else, newest first.
-    var recentItems: [ClipboardItem] {
-        let dates = datesAtOpening
-        func date(_ item: ClipboardItem) -> Date { dates[item.id] ?? item.date }
-        return allItems.filter { $0.pin == nil }.sorted {
-            let a = date($0), b = date($1)
-            return a == b ? $0.id.uuidString > $1.id.uuidString : a > b
-        }
-    }
-
-    var isSearching: Bool { !TranscriptIndex.normalize(query).isEmpty }
-
+    var recentItems: [ClipboardItem] { listing.recent }
     /// The pinned rows on view: at most three until the user asks for the rest.
-    var visiblePins: [ClipboardItem] {
-        let pins = pinnedItems
-        return showsAllPins || pins.count <= Self.pinnedRows ? pins : Array(pins.prefix(Self.pinnedRows))
-    }
-
+    var visiblePins: [ClipboardItem] { Array(pinnedItems.prefix(showsAllPins ? pinnedItems.count : Self.pinnedRows)) }
     /// The search's results, pinned ones first.
-    var results: [ClipboardItem] {
-        guard isSearching else { return [] }
-        _ = matchesVersion
-        let images = reader.historySearch?.matches ?? []
-        return (pinnedItems + recentItems).filter { item in
-            switch item {
-            case .image(let entry): filter != .text && images.contains(entry.id)
-            case .clip(let clip): filter != .images && clipMatches.contains(clip.id)
-            }
-        }
-    }
-
+    var results: [ClipboardItem] { listing.results }
     /// Every row on view, from top to bottom.
-    var rows: [ClipboardItem] { isSearching ? results : visiblePins + recentItems }
-    var isEmpty: Bool { allItems.isEmpty }
-    func item(_ id: UUID?) -> ClipboardItem? { id.flatMap { id in allItems.first { $0.id == id } } }
+    var rows: [ClipboardItem] { listing.rows }
+    var isEmpty: Bool { listing.items.isEmpty }
+    func item(_ id: UUID?) -> ClipboardItem? { id.flatMap { listing.items[$0] } }
     /// The rows ⌘1 to ⌘9 copy: the newest nine, or the first nine results.
     var numberedRows: [UUID] { (isSearching ? results : recentItems).prefix(9).map(\.id) }
+
+    /// The row that Return copies: the one picked with the arrow keys or, during a search, the first result, unless the user
+    /// is at work on a picture.
+    var chosen: UUID? {
+        if let picked, listing.places[picked] != nil { return picked }
+        return isSearching && !isHeld && !hasFreshSelection ? results.first?.id : nil
+    }
+
+    // MARK: Searching
+
+    var isSearching: Bool { !term.isEmpty }
+    /// The results for the query are still on their way.
+    var isLookingUp: Bool { isSearching && (matchedTerm != term || reader.historySearch?.isSearching == true) }
 
     /// The words around a match in a picture, once its text has been looked up.
     func transcript(of id: UUID) -> String? { transcripts[id] }
 
     private func queryChanged() {
-        chosen = nil
-        isChoosing = false
-        reader.historySearch?.query = query
+        if !isSearching { found = Set(rows.map(\.id)) }
+        term = TranscriptIndex.normalize(query)
+        returning?.cancel()
         matching?.cancel()
-        let normalized = TranscriptIndex.normalize(query)
-        guard !normalized.isEmpty else {
+        reader.historySearch?.query = query
+        picked = nil
+        isChoosing = false
+        arrivalsUntil = nil
+        listScrolled()
+        guard isSearching else {
             clipMatches = []
+            matchedTerm = ""
             transcripts = [:]
             filter = .all
-            matchesVersion += 1
             return
         }
-        matching = Task { [weak self, clips] in
-            let found = await clips.matches(normalized)
+        // Like the arrow keys, typing moves on from what the pane shows.
+        followed = nil
+        isHeld = false
+        readerHasKeyboard = false
+        workAtShowing = reader.workCount
+        lookThroughClips()
+    }
+
+    private func lookThroughClips() {
+        matching?.cancel()
+        matching = Task { [weak self, clips, term] in
+            let found = await clips.matches(term)
             guard !Task.isCancelled, let self else { return }
             clipMatches = found
-            matchesVersion += 1
+            matchedTerm = term
         }
+    }
+
+    private var firstResult: UUID? { isLookingUp ? nil : results.first?.id }
+
+    /// While the user types, an open pane follows the first result.
+    private func follow(_ result: UUID?) {
+        guard let result, result != followed else { return }
+        followed = result
+        if pane != .closed, chosen == result, editing == nil { show(result) }
     }
 
     /// Looks up the text of a matching picture, for its row in the results.
     func loadTranscript(of id: UUID) async {
-        guard transcripts[id] == nil, let text = await reader.transcript(of: id) else { return }
+        guard transcripts[id] == nil, let text = await reader.transcript(of: id), isSearching else { return }
         transcripts[id] = text
     }
 
@@ -182,45 +268,66 @@ final class ClipboardModel {
 
     func opened() {
         guard !isOpen else { return }
+        firstDates = [:]
         isOpen = true
-        datesAtOpening = Dictionary((reader.historyEntries.map { ($0.id, $0.date) } + clips.clips.map { ($0.id, $0.date) }),
-                                    uniquingKeysWith: { first, _ in first })
-        pointerMoved = false
         missing = []
+        listScrolled()
         reader.opened()
         // Opening checks the clipboard once more, so a copy made just before counts as made before.
         arrivalsUntil = Date()
         showNewestPicture()
+        watch({ [clips] in clips.clips }) { [weak self] _ in self?.clipsChanged() }
+        watch({ [weak self] in self?.firstResult }) { [weak self] in self?.follow($0) }
     }
 
     func closed() {
         guard isOpen else { return }
-        isOpen = false
+        for watcher in watchers { watcher.cancel() }
+        watchers = []
+        feedback?.cancel()
         commitDeletion()
         closePane()
         query = ""
         filter = .all
         showsAllPins = false
-        chosen = nil
+        picked = nil
         isChoosing = false
         copied = nil
-        feedback?.cancel()
-        arrivalsUntil = nil
-        datesAtOpening = [:]
+        isDragging = false
+        visit += 1
+        isOpen = false
         reader.dismissed()
     }
 
+    /// Passes on a value now and whenever it may have changed, until the window closes.
+    private func watch<Value: Sendable>(_ value: @escaping @MainActor @Sendable () -> Value,
+                                        _ act: @escaping @MainActor (Value) -> Void) {
+        watchers.append(Task { for await value in Observations(value) where !Task.isCancelled { act(value) } })
+    }
+
     private func historyChanged() {
-        if let shown, item(shown) == nil, !isShowingPage { closePane() }
+        itemsChanged()
         showNewestPicture()
+    }
+
+    private func clipsChanged() {
+        itemsChanged()
+        if isSearching { lookThroughClips() }
+    }
+
+    private func itemsChanged() {
+        if shown != nil, pane == .closed { closePane() }
+        listScrolled()
     }
 
     /// With a picture as the newest copy, the window opens with it in the reader. Not once the user has started on anything.
     private func showNewestPicture() {
-        guard isOpen, let arrivalsUntil, preferences.startsWithNewestPicture, shown == nil, chosen == nil, query.isEmpty,
-              case .image(let entry)? = allItems.max(by: { $0.date < $1.date }), entry.thumbnail != nil, entry.date <= arrivalsUntil
-        else { return }
+        guard isOpen, let until = arrivalsUntil, preferences.startsWithNewestPicture, !hasFreshSelection,
+              case .image(let entry)? = listing.items.values.max(by: { $0.date < $1.date }),
+              entry.thumbnail != nil, entry.date <= until else { return }
         show(entry.id)
+        // A still newer picture may follow.
+        arrivalsUntil = until
     }
 
     // MARK: The side pane
@@ -230,81 +337,101 @@ final class ClipboardModel {
         return item.isImage || item.isPDF ? .reader : .text
     }
 
-    private var isShowingPage: Bool { item(shown)?.isPDF == true }
-
     func show(_ id: UUID, hold: Bool = false) {
         pointing?.cancel()
-        guard let item = item(id) else { return }
-        if hold { isHeld = true }
-        guard shown != id else { return }
-        finishEditing()
-        if !hold { isHeld = false }
-        if isShowingPage { pages.close() }
-        shown = id
         arrivalsUntil = nil
-        readerHasKeyboard = false
-        copied = nil
+        guard let item = item(id) else { return }
+        guard shown != id else {
+            if hold { isHeld = true }
+            // The reader then tries a picture again that it couldn't read.
+            if hold, item.isImage { reader.selectHistory(id) }
+            return
+        }
+        leaveShown()
+        shown = id
+        isHeld = hold
         if item.isImage || item.isPDF { keepsReaderWidth = true }
-        switch item {
-        case .image(let entry):
-            reader.selectHistory(entry.id)
-        case .clip(let clip) where item.isPDF:
-            pages.open(clip.id) { [clips] in await clips.fileStates(of: clip.id).first ?? .missing }
-        case .clip: break
+        if item.isImage {
+            reader.selectHistory(id)
+        } else if item.isPDF {
+            pages.open(id) { [clips] in await clips.fileStates(of: id).first ?? .missing }
         }
         workAtShowing = reader.workCount
-        workAtCopying = reader.workCount
     }
 
     func closePane() {
         pointing?.cancel()
-        finishEditing()
-        if isShowingPage { pages.close() }
+        arrivalsUntil = nil
+        leaveShown()
         shown = nil
         isHeld = false
-        readerHasKeyboard = false
         keepsReaderWidth = false
-        arrivalsUntil = nil
-        if copied != nil, case .row = copied {} else { copied = nil }
     }
 
-    /// The button in the search bar: opens the pane on the chosen row, or the last one pointed at, or the first.
+    private func leaveShown() {
+        editing = nil
+        readerHasKeyboard = false
+        if pages.clip != nil { pages.close() }
+        // A button's tick goes with its item. A row's stays until the window closes.
+        if case .row? = copied {} else { copied = nil }
+    }
+
+    /// The button in the search bar: opens the pane on the chosen row, or on the first.
     func togglePane() {
-        if shown != nil { closePane() }
-        else if let id = item(chosen)?.id ?? item(pointed)?.id ?? rows.first?.id { show(id, hold: true) }
+        if pane != .closed { closePane() } else if let id = chosen ?? rows.first?.id { show(id, hold: true) }
     }
 
-    /// The user selected or edited something here since the picture was shown, and hasn't copied it yet.
-    var hasUncopiedWork: Bool { pane == .reader && reader.workCount > max(workAtShowing, workAtCopying) && hasReaderSelection }
-    private var hasReaderSelection: Bool { reader.hasSelection || (reader.isSelectingCells && reader.canCopyTable) }
-    /// Something is selected that was selected since the picture was shown, so Esc clears it first.
-    private var hasFreshSelection: Bool { pane == .reader && reader.workCount > workAtShowing && hasReaderSelection }
+    /// The user selected or edited something since the picture was shown. A selection saved on an earlier visit doesn't count.
+    private var hasFreshSelection: Bool { pane == .reader && reader.canCopySelection && reader.workCount > workAtShowing }
+    /// The same, not copied yet. The pane then doesn't follow the pointer.
+    var hasUncopiedWork: Bool { hasFreshSelection && reader.workCount > workAtCopying }
+    /// Return and ⌘C copy the selection rather than a whole item.
+    private var isSelectionCurrent: Bool {
+        hasFreshSelection || (pane == .reader && readerHasKeyboard && reader.canCopySelection)
+    }
 
     // MARK: Pointing
 
     /// The pointer moved inside the window.
-    func pointerDidMove() { pointerMoved = true }
+    func pointerDidMove() {
+        guard !pointerMoved else { return }
+        pointerMoved = true
+        if let id = pointed {
+            pointed = nil
+            point(at: id)
+        }
+    }
 
-    /// The pointer is on a row, but not on one of the row's own buttons. `headingToPane` says that it is moving towards the
-    /// open pane, so rows crossed on the way don't count.
+    /// The pointer moves on a row, but not on one of the row's own buttons. `headingToPane` says that it is moving towards the
+    /// open pane, so rows crossed on the way don't count. Only the first call for a row starts the wait. So moving on within
+    /// the row doesn't start it again, and a pane closed with Esc stays closed until the pointer reaches another row.
     func point(at id: UUID, headingToPane: Bool = false) {
+        guard !headingToPane else { return stopPointing() }
+        guard id != pointed else { return }
         pointing?.cancel()
         pointed = id
-        guard pointerMoved, preferences.opensPaneOnHover, shown != id, !isHeld, !hasUncopiedWork, editing == nil, !isDragging,
-              !headingToPane else { return }
-        let delay = shown == nil ? Self.openingDelay : Self.changingDelay
+        guard pointerMoved, followsPointer(to: id) else { return }
+        let delay = pane == .closed ? Self.openingDelay : Self.changingDelay
         pointing = Task { [weak self, clock] in
             try? await clock.sleep(seconds: delay)
-            guard !Task.isCancelled, let self, isOpen, pointed == id, !isDragging else { return }
+            guard !Task.isCancelled, let self, followsPointer(to: id) else { return }
             show(id)
         }
     }
 
-    /// The pointer left the rows, reached a row's button or the pane, or the list scrolled.
-    func stopPointing() { pointing?.cancel() }
+    private func followsPointer(to id: UUID) -> Bool {
+        isOpen && preferences.opensPaneOnHover && shown != id && !isHeld && !hasUncopiedWork && editing == nil && !isDragging
+    }
 
-    func listScrolled() {
+    /// The pointer left the rows, or reached a row's button or the pane.
+    func stopPointing() {
         pointing?.cancel()
+        pointed = nil
+    }
+
+    /// Other rows came under the pointer without it moving.
+    func listScrolled() {
+        stopPointing()
         pointerMoved = false
     }
 
@@ -312,74 +439,77 @@ final class ClipboardModel {
 
     /// A click on a row. Pictures open in the reader. Everything else is copied, and the window closes.
     func click(_ id: UUID) {
-        pointing?.cancel()
         guard let item = item(id) else { return }
-        if item.isImage { show(id, hold: true) } else { copyAndClose(id) }
+        guard item.isImage else { return copyAndClose(id) }
+        picked = nil
+        isChoosing = false
+        show(id, hold: true)
     }
 
     /// Copies an item, ticks its row and closes the window. A file that is gone stays in view and says so.
     func copyAndClose(_ id: UUID, plain: Bool = false) {
+        copy(id, plain: plain) { [weak self] in self?.confirm(.row(id), closing: true) }
+    }
+
+    private func copy(_ id: UUID, plain: Bool = false, then finish: @escaping () -> Void) {
         guard let item = item(id) else { return }
         pointing?.cancel()
+        let visit = visit
         Task {
-            let done = switch item {
-            case .image: await reader.copyPicture(id)
-            case .clip: await clips.copy(id, plain: plain, to: pasteboard)
+            let done = item.isImage ? await reader.copyPicture(id) : await clips.copy(id, plain: plain, to: pasteboard)
+            guard visit == self.visit else { return }
+            if done {
+                missing.remove(id)
+                finish()
+            } else if item.clip?.kind == .files {
+                missing.insert(id)
             }
-            guard done else {
-                if !item.isImage { missing.insert(id) }
-                return
-            }
-            confirm(.row(id), for: Self.rowFeedback) { self.closeWindow() }
         }
     }
 
     /// The reader's buttons. The window stays open, and the pane follows the pointer again.
-    func copySelection() {
+    func copySelection() { copySelection(closing: false) }
+
+    private func copySelection(closing: Bool) {
+        guard reader.canCopySelection else { return }
         reader.copy(all: false)
-        workAtCopying = reader.workCount
-        confirm(.selection, for: Self.buttonFeedback)
+        confirm(.selection, closing: closing)
     }
 
     func copyAllText() {
+        guard reader.canCopyAll else { return }
         reader.copy(all: true)
-        workAtCopying = reader.workCount
-        confirm(.allText, for: Self.buttonFeedback)
+        confirm(.allText)
     }
 
     /// The whole picture, or the PDF's file.
     func copyShown() {
         guard let item = item(shown) else { return }
-        Task {
-            if item.isImage {
-                if await reader.copyPicture(item.id) { confirm(.picture, for: Self.buttonFeedback) }
-            } else if await clips.copy(item.id, plain: false, to: pasteboard) {
-                confirm(.file, for: Self.buttonFeedback)
-            } else {
-                missing.insert(item.id)
-            }
+        copy(item.id) { [weak self] in
+            self?.confirm(item.isImage ? .picture : item.clip?.kind == .files ? .file : .row(item.id))
         }
-        workAtCopying = reader.workCount
-        isHeld = false
     }
 
     /// Copies something worked out from an item, such as a file's path or the text of a picture, and closes the window.
     func copyText(_ text: String, from id: UUID) {
         guard !text.isEmpty else { return }
+        pointing?.cancel()
         pasteboard.clearContents()
-        guard pasteboard.setString(text, forType: .string) else { return }
-        confirm(.row(id), for: Self.rowFeedback) { [weak self] in self?.closeWindow() }
+        if pasteboard.setString(text, forType: .string) { confirm(.row(id), closing: true) }
     }
 
-    private func confirm(_ what: Copied, for seconds: Double, then finish: (() -> Void)? = nil) {
+    private func confirm(_ what: Copied, closing: Bool = false) {
         feedback?.cancel()
         copied = what
-        if case .row = what {} else { isHeld = false }
+        if case .row = what {} else {
+            isHeld = false
+            workAtCopying = reader.workCount
+        }
         feedback = Task { [weak self, clock] in
-            try? await clock.sleep(seconds: seconds)
+            try? await clock.sleep(seconds: closing ? Self.rowFeedback : Self.buttonFeedback)
             guard !Task.isCancelled, let self else { return }
             copied = nil
-            finish?()
+            if closing { closeWindow() }
         }
     }
 
@@ -387,97 +517,99 @@ final class ClipboardModel {
 
     /// Returns false for a key the window doesn't use now, which then does what it normally does.
     func press(_ key: Key) -> Bool {
+        returning?.cancel()
+        arrivalsUntil = nil
+        // A text being edited gets every other key.
+        guard editing == nil || key == .escape else { return false }
         switch key {
         case .up, .down:
-            let ids = rows.map(\.id)
-            guard !ids.isEmpty else { return true }
-            let current = chosen.flatMap(ids.firstIndex(of:))
-            let next = switch (key, current) {
-            case (.down, nil): 0
-            case (.down, let index?): min(index + 1, ids.count - 1)
-            case (_, nil): ids.count - 1
-            case (_, let index?): max(index - 1, 0)
-            }
-            chosen = ids[next]
-            isChoosing = true
-            pointing?.cancel()
-            if shown != nil { show(ids[next]) }
-            return true
+            guard !readerHasKeyboard else { return false }
+            choose(key)
         case .enter:
-            if readerHasKeyboard, hasReaderSelection {
-                copySelection()
-                closeSoon()
-                return true
-            }
-            guard let target = item(chosen)?.id ?? (isSearching ? results.first?.id : item(shown)?.id) else { return false }
-            if chosen == nil, target == shown, hasFreshSelection {
-                copySelection()
-                closeSoon()
+            if isSelectionCurrent {
+                copySelection(closing: true)
+            } else if isLookingUp, picked == nil, !isHeld {
+                returnWhenFound()
+            } else if let subject {
+                copyAndClose(subject)
             } else {
-                copyAndClose(target)
+                return false
             }
-            return true
         case .space:
-            guard isChoosing, let chosen else { return false }
+            guard isChoosing, !readerHasKeyboard, let chosen else { return false }
             if shown == chosen { closePane() } else { show(chosen, hold: true) }
-            return true
         case .escape:
             escape()
-            return true
         case .tab:
             guard pane == .reader else { return false }
             readerHasKeyboard.toggle()
-            return true
         case .number(let number):
             guard numberedRows.indices.contains(number - 1) else { return false }
             copyAndClose(numberedRows[number - 1])
-            return true
         case .pin:
-            guard let id = target else { return false }
+            guard let id = subject ?? rowUnderPointer else { return false }
             togglePin(id)
-            return true
         case .delete:
-            guard let id = target else { return false }
+            // While the user types, ⌥⌫ deletes a word.
+            guard query.isEmpty || isChoosing, let id = subject ?? rowUnderPointer else { return false }
             delete(id)
-            return true
         case .copy:
-            if pane == .reader, readerHasKeyboard || hasFreshSelection, hasReaderSelection {
+            if isSelectionCurrent {
                 copySelection()
-                return true
+            } else if let subject, subject == shown {
+                copyShown()
+            } else if let subject {
+                copy(subject) { [weak self] in self?.confirm(.row(subject)) }
+            } else {
+                return false
             }
-            guard let id = item(chosen)?.id ?? item(shown)?.id else { return false }
-            copyAndClose(id)
-            return true
+        }
+        return true
+    }
+
+    /// The item that keys act on: the chosen row, or else the one in the pane.
+    private var subject: UUID? { chosen ?? (isSearching && !isHeld ? nil : item(shown)?.id) }
+    private var rowUnderPointer: UUID? { pointerMoved ? item(pointed)?.id : nil }
+
+    /// The arrow keys go on from the chosen row, or from the one in the pane.
+    private func choose(_ key: Key) {
+        let rows = rows
+        guard !rows.isEmpty else { return }
+        pointing?.cancel()
+        let next = switch ((chosen ?? shown).flatMap { listing.places[$0] }, key) {
+        case (let place?, .down): min(place + 1, rows.count - 1)
+        case (let place?, _): max(place - 1, 0)
+        case (nil, .down): 0
+        case (nil, _): rows.count - 1
+        }
+        picked = rows[next].id
+        isChoosing = true
+        if pane != .closed { show(rows[next].id) }
+    }
+
+    private func returnWhenFound() {
+        returning = Task { [weak self] in
+            for await looking in Observations({ [weak self] in self?.isLookingUp == true }) where !looking {
+                if !Task.isCancelled { _ = self?.press(.enter) }
+                return
+            }
         }
     }
 
     /// Typing goes to the search, so the arrow keys no longer decide what Space does.
     func typed() { isChoosing = false }
 
-    /// The row that ⌥P and ⌥⌫ act on.
-    private var target: UUID? { item(chosen)?.id ?? item(shown)?.id ?? item(pointed)?.id }
-
     /// One step back each time: the selection, the pane, the search, the window.
     func escape() {
         if editing != nil { cancelEditing() }
         else if hasFreshSelection { clearReaderSelection() }
-        else if shown != nil { closePane() }
+        else if pane != .closed { closePane() }
         else if !query.isEmpty { query = "" }
         else { closeWindow() }
     }
 
     func clearReaderSelection() {
-        if reader.isSelectingCells { reader.toggleCellSelection() } else { reader.clearAllFragments() }
-        workAtShowing = reader.workCount
-    }
-
-    private func closeSoon() {
-        feedback?.cancel()
-        feedback = Task { [weak self, clock] in
-            try? await clock.sleep(seconds: Self.rowFeedback)
-            guard !Task.isCancelled else { return }
-            self?.closeWindow()
-        }
+        if reader.isSelectingCells { while reader.removeNewestSelection() {} } else { reader.clearAllFragments() }
     }
 
     // MARK: Pins
@@ -492,11 +624,11 @@ final class ClipboardModel {
         }
     }
 
-    /// Moves a pinned item above another one, or to the end.
+    /// Moves a pinned item above another one, or below the last one on view.
     func movePin(_ id: UUID, above other: UUID?) {
-        let pins = pinnedItems.filter { $0.id != id }
-        guard let item = item(id), item.pin != nil else { return }
-        let position = other.flatMap { other in pins.firstIndex { $0.id == other } } ?? pins.count
+        guard id != other, let item = item(id), item.pin != nil else { return }
+        var pins = pinnedItems.filter { $0.id != id }
+        let position = other.flatMap { other in pins.firstIndex { $0.id == other } } ?? visiblePins.count { $0.id != id }
         let before = position > 0 ? pins[position - 1].pin : nil
         let after = position < pins.count ? pins[position].pin : nil
         let rank = switch (before, after) {
@@ -505,16 +637,19 @@ final class ClipboardModel {
         case (let before?, nil): before + 1
         case (nil, nil): 0.0
         }
-        setPin(rank, for: item)
-        // Halving the gap again and again runs out of numbers in the end. Then every pin gets a whole number.
-        if let before, let after, rank == before || rank == after {
-            for (index, item) in pinnedItems.enumerated() { setPin(Double(index), for: item) }
+        if rank == before || rank == after {
+            // Halving the gap again and again runs out of numbers in the end. Then every pin gets a whole number.
+            pins.insert(item, at: position)
+            for (index, item) in pins.enumerated() { setPin(Double(index), for: item) }
+        } else {
+            setPin(rank, for: item)
         }
     }
 
+    /// Pictures' changes start at once, so they happen in order, and also when Inkpluck quits right after.
     private func setPin(_ pin: Double?, for item: ClipboardItem) {
         switch item {
-        case .image(let entry): Task { await reader.pinImage(entry.id, at: pin) }
+        case .image(let entry): Task.immediate { await reader.pinImage(entry.id, at: pin) }
         case .clip(let clip): clips.setPin(pin, for: clip.id)
         }
     }
@@ -525,14 +660,19 @@ final class ClipboardModel {
     func delete(_ id: UUID) {
         guard let item = item(id) else { return }
         commitDeletion()
-        let order = rows.map(\.id)
-        if shown == id { closePane() }
-        if chosen == id {
-            let index = order.firstIndex(of: id) ?? 0
-            chosen = order.indices.contains(index + 1) ? order[index + 1] : index > 0 ? order[index - 1] : nil
+        arrivalsUntil = nil
+        var next: UUID?
+        if picked == id, let place = listing.places[id] {
+            let rows = rows
+            next = rows.indices.contains(place + 1) ? rows[place + 1].id : place > 0 ? rows[place - 1].id : nil
+            picked = next
         }
-        if pointed == id { pointed = nil }
+        if shown == id {
+            // The open pane follows the chosen row.
+            if let next { show(next) } else { closePane() }
+        }
         deleted = item
+        listScrolled()
         undoEnd = Task { [weak self, clock] in
             try? await clock.sleep(seconds: Self.undoTime)
             guard !Task.isCancelled else { return }
@@ -543,22 +683,24 @@ final class ClipboardModel {
     func undoDelete() {
         undoEnd?.cancel()
         deleted = nil
+        listScrolled()
     }
 
-    /// Removes the hidden item for good. Closing the window and quitting do this too.
+    /// Removes the hidden item for good. Closing the window does this too, and quitting has to.
     func commitDeletion() {
         undoEnd?.cancel()
         guard let item = deleted else { return }
-        switch item {
-        case .image(let entry):
-            // It stays hidden until the history has let go of it.
-            Task {
-                await reader.removeImages([entry.id])
-                if deleted?.id == entry.id { deleted = nil }
+        let isStillDeleted = storedItems.contains { $0.id == item.id && isHidden($0) }
+        deleted = nil
+        guard isStillDeleted else { return }
+        if item.isImage {
+            leaving.insert(item.id)
+            Task.immediate {
+                await reader.removeImages([item.id])
+                leaving.remove(item.id)
             }
-        case .clip(let clip):
-            clips.remove([clip.id])
-            deleted = nil
+        } else {
+            clips.remove([item.id])
         }
     }
 
@@ -573,11 +715,12 @@ final class ClipboardModel {
     func saveEdit(_ text: String) {
         guard let id = editing else { return }
         editing = nil
-        if !text.isEmpty { clips.edit(id, text: text) }
+        guard !text.isEmpty else { return }
+        clips.edit(id, text: text)
+        if isSearching { lookThroughClips() }
     }
 
     func cancelEditing() { editing = nil }
-    private func finishEditing() { editing = nil }
 
     // MARK: Dragging out
 
@@ -589,6 +732,7 @@ final class ClipboardModel {
 
     /// After a successful drop the window closes. Otherwise it stays as it was.
     func dragEnded(dropped: Bool) {
+        guard isDragging else { return }
         isDragging = false
         if dropped { closeWindow() }
     }
@@ -596,34 +740,27 @@ final class ClipboardModel {
     // MARK: Files and links
 
     func openInBrowser(_ id: UUID) {
-        guard let clip = item(id)?.clip, clip.kind == .link, let text = clips.text(of: id), let url = ClipKind.webAddress(text) else { return }
+        guard item(id)?.clip?.kind == .link, let url = clips.text(of: id).flatMap(ClipKind.webAddress) else { return }
         if openAddress(url) { closeWindow() }
     }
 
-    func showInFinder(_ id: UUID) {
-        Task {
-            let urls = await availableFiles(of: id)
-            guard !urls.isEmpty else { missing.insert(id); return }
-            revealFiles(urls)
-            closeWindow()
-        }
-    }
+    func showInFinder(_ id: UUID) { withFiles(of: id) { [revealFiles] in revealFiles($0) } }
+    func openFile(_ id: UUID) { withFiles(of: id) { [openAddress] in for url in $0 { _ = openAddress(url) } } }
 
-    func openFile(_ id: UUID) {
+    /// Finds an item's files, hands them on and closes the window.
+    private func withFiles(of id: UUID, _ act: @escaping ([URL]) -> Void) {
+        let visit = visit
         Task {
-            let urls = await availableFiles(of: id)
-            guard !urls.isEmpty else { missing.insert(id); return }
-            for url in urls { _ = openAddress(url) }
-            closeWindow()
-        }
-    }
-
-    private func availableFiles(of id: UUID) async -> [URL] {
-        await clips.fileStates(of: id).compactMap {
-            switch $0 {
-            case .available(let url, _), .inCloud(let url): url
-            case .missing: nil
+            let urls: [URL] = await clips.fileStates(of: id).compactMap {
+                switch $0 {
+                case .available(let url, _), .inCloud(let url): url
+                case .missing: nil
+                }
             }
+            guard visit == self.visit else { return }
+            guard !urls.isEmpty else { missing.insert(id); return }
+            act(urls)
+            closeWindow()
         }
     }
 
