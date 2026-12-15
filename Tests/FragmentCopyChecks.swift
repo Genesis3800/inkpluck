@@ -187,6 +187,24 @@ struct FragmentCopyChecks {
                     let readiness = ReaderReadiness(steps: .system, clock: SystemReadingClock())
                     readiness.start()
                     try await waitUntil("document reader prepared", timeout: .seconds(600)) { readiness.isReady && !readiness.isPreparing }
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "clips" {
+                    try await ClipChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "pins" {
+                    try await PinChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "window" {
+                    try await WindowChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "model" {
+                    try await ClipboardModelChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "list" {
+                    try await ListChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "reader-pane" {
+                    try await ReaderPaneChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "text-pane" {
+                    try await TextPaneChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "pdf" {
+                    try await PDFChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "preferences" {
+                    try await PreferenceChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "reader" {
                     try await ReaderPipelineChecks.run()
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "ring" {

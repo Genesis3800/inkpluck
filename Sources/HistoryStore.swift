@@ -11,6 +11,8 @@ struct HistoryEntry: Identifiable, Sendable {
     let date: Date
     let thumbnail: CGImage?
     var byteCount: Int64 = 0
+    /// The place among the pinned items, smallest first. Nil when the image isn't pinned.
+    var pin: Double?
 }
 
 struct NumberedHistoryEntry: Identifiable, Sendable {

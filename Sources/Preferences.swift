@@ -1,0 +1,49 @@
+import AppKit
+import Carbon.HIToolbox
+import Observation
+
+/// A key with its modifiers that opens and closes Inkpluck from any app.
+struct Shortcut: Codable, Equatable, Sendable {
+    var keyCode: UInt16
+    /// NSEvent.ModifierFlags, limited to Command, Option, Control and Shift.
+    var modifiers: UInt
+
+    static let standard = Shortcut(keyCode: UInt16(kVK_ANSI_C), modifiers: NSEvent.ModifierFlags([.command, .shift]).rawValue)
+}
+
+/// What the user chose in Settings, other than the image history's own settings, which live beside the images.
+@MainActor
+@Observable
+final class Preferences {
+    /// Apps whose copies are never saved, until the user changes the list.
+    static let usualExcludedApps = ["com.apple.Passwords", "com.apple.keychainaccess", "com.1password.1password"]
+    static let textLimits = 1...1000
+    static let usualTextLimit = 200
+
+    @ObservationIgnored private let defaults: UserDefaults
+
+    /// Nil when the user removed the shortcut.
+    var shortcut: Shortcut? { didSet { defaults.set(shortcut.flatMap { try? JSONEncoder().encode($0) } ?? Data(), forKey: "shortcut") } }
+    /// Resting the pointer on a row opens the side pane.
+    var opensPaneOnHover: Bool { didSet { defaults.set(opensPaneOnHover, forKey: "opensPaneOnHover") } }
+    /// The window opens with the newest copy in the side pane when that copy is a picture.
+    var startsWithNewestPicture: Bool { didSet { defaults.set(startsWithNewestPicture, forKey: "startsWithNewestPicture") } }
+    /// How many texts, links, colours and files to keep. Pinned ones are kept on top of these.
+    var textLimit: Int { didSet { defaults.set(textLimit, forKey: "textLimit") } }
+    /// Bundle identifiers.
+    var excludedApps: [String] { didSet { defaults.set(excludedApps, forKey: "excludedApps") } }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let saved = defaults.data(forKey: "shortcut") {
+            shortcut = try? JSONDecoder().decode(Shortcut.self, from: saved)
+        } else {
+            shortcut = .standard
+        }
+        opensPaneOnHover = defaults.object(forKey: "opensPaneOnHover") as? Bool ?? true
+        startsWithNewestPicture = defaults.object(forKey: "startsWithNewestPicture") as? Bool ?? true
+        let limit = defaults.object(forKey: "textLimit") as? Int ?? Self.usualTextLimit
+        textLimit = min(max(limit, Self.textLimits.lowerBound), Self.textLimits.upperBound)
+        excludedApps = defaults.stringArray(forKey: "excludedApps") ?? Self.usualExcludedApps
+    }
+}

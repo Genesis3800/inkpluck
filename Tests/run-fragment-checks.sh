@@ -104,6 +104,8 @@ fixture=Tests/Fixtures/three-words.png
 start ring "$fixture" "$scratch/ring" ring
 start readings "$fixture" "$scratch/readings" readings
 start zoom "$fixture" "$scratch/zoom" zoom
+# The clipboard window and what it keeps. These never read a picture with the real readers.
+for mode in clips pins window model list reader-pane text-pane pdf preferences; do start "$mode" "$fixture" "$scratch/$mode" "$mode"; done
 run prepare-reader prepare-reader
 if passed prepare-reader; then
     # Appearance doesn't read either, but it would prepare the document reader if that hadn't been done.

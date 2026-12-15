@@ -119,6 +119,13 @@ final class PanelModel {
     /// The open image's removals, newest last.
     @ObservationIgnored private var removals: [Removal] = []
 
+    /// Opens the newest or last image by itself. The clipboard window decides that on its own, so it turns this off.
+    @ObservationIgnored var opensImagesItself = true
+    /// Images were added, removed or changed.
+    @ObservationIgnored var historyChanged: (() -> Void)?
+    /// Counts the user's own selections and edits, so the window can tell them from a saved selection that came back.
+    private(set) var workCount = 0
+
     init(pasteboard: NSPasteboard = .general, historyStore: HistoryStore? = nil, readers: TextReaders = .system,
          preparation: ReaderReadiness.Steps = .system, openAddress: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         self.pasteboard = pasteboard
@@ -395,6 +402,8 @@ final class PanelModel {
     }
 
     private func showHistory() {
+        historyChanged?()
+        guard opensImagesItself || restoringAfterUpdate else { return }
         guard panelVisible || restoringAfterUpdate, !clearingHistory, let history else { return }
         if let copied = newScreenshot {
             show(copied)
@@ -491,6 +500,7 @@ final class PanelModel {
 
     func selectNative(_ text: String, ranges: [NSRange]) {
         guard mode == .transcript, selection != text || nativeRanges != ranges else { return }
+        workCount += 1
         noteBackupInUse()
         savedDraft = nil
         savedImageRanges = nil
@@ -586,6 +596,7 @@ final class PanelModel {
             updated = [SelectedFragment(span, drag: drag)]
         }
         beginTextInteraction()
+        workCount += 1
         clearNotice()
         // Once Clear All can't be undone, neither can the removals before it.
         if canUndoClearFragments { removals.removeAll() }
@@ -726,6 +737,7 @@ final class PanelModel {
 
     func editCopyPreview(_ text: String, replacing range: NSRange? = nil) {
         guard case .idle = phase, hasSelection, !selectionText.utf8.elementsEqual(text.utf8) else { return }
+        workCount += 1
         noteBackupInUse()
         beginTextInteraction()
         clearNotice()
@@ -1398,6 +1410,19 @@ final class PanelModel {
     }
 }
 
+// What the clipboard window needs from the image history and the reader.
+extension PanelModel {
+    /// Puts the saved picture itself on the clipboard. Its row doesn't appear twice, and moves to the top.
+    func copyPicture(_ id: UUID) async -> Bool { false }
+    func savePicture(_ id: UUID, to url: URL) async throws {}
+    /// The original text of an image from its saved reading, or nil while it hasn't been read.
+    func transcript(of id: UUID) async -> String? { nil }
+    func pinImage(_ id: UUID, at pin: Double?) async {}
+    func removeImages(_ ids: Set<UUID>) async {}
+    /// Shows a picture that isn't in history, such as a page of a PDF. Its selections last until Inkpluck quits.
+    func showPage(_ pixels: CGImage, pixelsPerPoint: CGFloat, id: UUID) {}
+}
+
 extension PanelModel {
     var tables: [DocumentTable] { result?.document?.tables ?? [] }
     var selectedTable: DocumentTable? { tables.first { $0.id == tableSelection?.tableID } }
@@ -1451,6 +1476,7 @@ extension PanelModel {
             next.rows = Set(rows)
             next.rowDrags = Dictionary(uniqueKeysWithValues: rows.map { ($0, drag) })
         }
+        workCount += 1
         forgetRemovals(overlapping: rows, replacingAll: !additive || current.tableID != tableID || current.columns != columns)
         clearNotice()
         tableSelection = next
