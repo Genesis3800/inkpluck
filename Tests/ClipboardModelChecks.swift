@@ -47,19 +47,32 @@ private final class StandInClips: ClipHistory {
     override func setPin(_ pin: Double?, for id: UUID) { change(id) { $0.pin = pin } }
     override func remove(_ ids: Set<UUID>) { list.removeAll { ids.contains($0.id) } }
     override func matches(_ normalizedQuery: String) async -> Set<UUID> {
+        let found = Set(list.map(\.id).filter { TranscriptIndex.normalize(texts[$0] ?? "").contains(normalizedQuery) })
         if holdsSearches { await withCheckedContinuation { searches.append((normalizedQuery, $0)) } }
-        return Set(list.lazy.map(\.id).filter { TranscriptIndex.normalize(self.texts[$0] ?? "").contains(normalizedQuery) })
+        return found
     }
     override func fileStates(of id: UUID) async -> [FileState] {
         if holdsCopies { await withCheckedContinuation { copies.append($0) } }
         return gone.contains(id) ? [.missing] : [.available(URL(filePath: "/Harbour/" + (texts[id] ?? "")), byteCount: 12)]
     }
 
+    func answerLastSearch() { searches.removeLast().answer.resume() }
     func answerSearches(for query: String) {
         for search in searches where search.query == query { search.answer.resume() }
         searches.removeAll { $0.query == query }
     }
     func finishCopy() { copies.removeFirst().resume() }
+}
+
+/// Preferences in memory. A named domain would leave a file in the real Preferences folder, even once it has been removed.
+private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
+    private var values: [String: Any] = [:]
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func data(forKey key: String) -> Data? { values[key] as? Data }
+    override func stringArray(forKey key: String) -> [String]? { values[key] as? [String] }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    override func set(_ value: Bool, forKey key: String) { values[key] = value }
+    override func set(_ value: Int, forKey key: String) { values[key] = value }
 }
 
 /// The clipboard window's model over a real picture history in a temporary folder, with stand-in readers, stand-in clips and
@@ -71,8 +84,6 @@ private final class Stage {
     let preferences: Preferences
     let model: ClipboardModel
     let clock = ManualReadingClock()
-    private let defaults: UserDefaults
-    private let domain = "inkpluck-model-checks-" + UUID().uuidString
     private(set) var closings = 0
     var opened: [URL] = []
     var revealed: [URL] = []
@@ -84,8 +95,7 @@ private final class Stage {
     /// Pictures are copied at 1000, 1001 and so on.
     init(_ directory: URL, pictures count: Int = 0, liveText: ReadingStage.LiveText = .working) async throws {
         pictures = try await ReadingStage(directory, images: count, liveText: liveText)
-        guard let defaults = UserDefaults(suiteName: domain) else { throw CheckFailure("No preferences for the check.") }
-        self.defaults = defaults
+        guard let defaults = MemoryDefaults(suiteName: nil) else { throw CheckFailure("No preferences for the check.") }
         preferences = Preferences(defaults: defaults)
         clips = StandInClips(store: ClipStore(directory: directory.appending(path: "clips")))
         model = ClipboardModel(reader: pictures.model, clips: clips, preferences: preferences, pasteboard: pictures.board,
@@ -151,7 +161,6 @@ private final class Stage {
     func finish() async {
         model.closed()
         await pictures.finish()
-        UserDefaults.standard.removePersistentDomain(forName: domain)
     }
 }
 
@@ -346,6 +355,7 @@ enum ClipboardModelChecks {
         try await stage.read(0)
         try check(!model.hasUncopiedWork, "A picture without a selection doesn't hold the pane")
         try stage.select(0..<5)
+        model.stopPointing()
         stage.point(at: other)
         try await stage.pass(5)
         try check(model.shown == picture && model.hasUncopiedWork, "Selected words keep the pane on their picture")
@@ -1015,11 +1025,19 @@ enum ClipboardModelChecks {
         try await stage.settle()
         try check(model.copied == nil && stage.boardText == nil && model.results.map(\.id) == [ferries],
                   "Typing on takes an early Return back")
+        try await type("trip")
+        let trip = stage.clips.copied("Trip", at: 50)
+        try await waitUntil("another look") { stage.clips.searches.filter { $0.query == "trip" }.count == 2 }
+        stage.clips.answerLastSearch()
+        try await waitUntil("new copy found") { model.results.map(\.id) == [trip] }
+        stage.clips.answerSearches(for: "trip")
+        try await stage.settle()
+        try check(model.results.map(\.id) == [trip], "A look through the texts from before a new copy doesn't hide it again")
         try await type("quay")
         model.closed()
         stage.clips.answerSearches(for: "quay")
         try await stage.open()
-        try check(!model.isSearching && model.results.isEmpty && model.rows.count == 2,
+        try check(!model.isSearching && model.results.isEmpty && model.rows.count == 3,
                   "Results that arrive after the window closed change nothing")
         stage.clips.answerSearches(for: "harbour")
         await stage.finish()
