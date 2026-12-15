@@ -19,7 +19,7 @@ enum PinChecks {
     }
 
     nonisolated private static let words = "HARBOUR FERRIES"
-    private static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    nonisolated private static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
 
     private static func makeModel(_ directory: URL, _ board: NSPasteboard) -> PanelModel {
         let readers = TextReaders(document: { pixels in
@@ -182,6 +182,11 @@ enum PinChecks {
         let pins = [(third, 3.0), (ids[0], 4)].map { id, pin in Task.immediate { await reopened.pinImage(id, at: pin) } }
         try check(Set(reopened.historyEntries.compactMap(\.pin)) == [3, 4], "Two pins in a row both show before either is saved")
         for pin in pins { await pin.value }
+        // The list is read again for the removal before the pin is saved.
+        let removal = Task.immediate { await reopened.removeImages([second]) }
+        await reopened.pinImage(ids[0], at: 6)
+        await removal.value
+        try check(reopened.historyEntries.compactMap(\.pin).contains(6), "A pin set during a removal stays in the list")
         let index = directory.appending(path: "index.json")
         try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: index.path)
         await reopened.pinImage(third, at: nil)
@@ -418,13 +423,17 @@ enum PinChecks {
         copyText("private", to: board)
         board.setData(Data(), forType: concealed)
         try check(collector.check().isEmpty && collector.reads == reads, "A private copy isn't even read")
-        collector.whileReading = {
-            board.addTypes([concealed], owner: nil)
-            board.setData(Data(), forType: concealed)
-        }
+        // A password manager may mark its copy private only once the text is asked for.
+        let marked = NSPasteboardItem()
+        let provider = MarkingProvider()
+        marked.setData(try ReadingStage.picture(number: 3), forType: .png)
+        marked.setDataProvider(provider, forTypes: [.string])
         board.clearContents()
-        board.writeObjects([copy(of: item)])
-        try check(collector.check().isEmpty, "A copy marked private while it is read delivers neither its text nor its picture")
+        board.writeObjects([marked])
+        let version = board.changeCount
+        let found = withExtendedLifetime(provider) { collector.check() }
+        try check(found.isEmpty && collector.reads == reads + 1 && board.changeCount == version,
+                  "A copy marked private while it is read delivers neither its text nor its picture")
         collector.whileReading = { copyText("newer", to: board) }
         copyText("older", to: board)
         let overtaken = collector.check()
@@ -444,10 +453,12 @@ enum PinChecks {
         try check(suspended.isEmpty && collector.check() == ["during an update"], "A text copied during an update is delivered afterwards")
     }
 
-    private static func copy(of item: NSPasteboardItem) -> NSPasteboardItem {
-        let copy = NSPasteboardItem()
-        for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
-        return copy
+    private final class MarkingProvider: NSObject, NSPasteboardItemDataProvider {
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            pasteboard?.addTypes([concealed], owner: nil)
+            pasteboard?.setData(Data(), forType: concealed)
+            item.setString("secret", forType: type)
+        }
     }
 
     private static func checkExcludedApps() throws {
@@ -526,15 +537,16 @@ enum PinChecks {
 
         // The user may have deleted that text from the list.
         let restarted = makeModel(directory, board)
-        let again = Connection()
+        app.connect(restarted)
         restarted.startHistory()
-        again.connect(restarted)
         try await waitUntil("restart") { restarted.historySettingsReady }
         try await ReadingChecks.settle(0.5)
-        try check(again.texts.isEmpty, "A text that was collected before quitting isn't collected again at the next launch")
+        try check(app.texts.filter { $0 == "last text" }.count == 1, "A text collected before quitting isn't collected again at the next launch")
+        let again = Connection()
+        again.connect(restarted)
         copyText("new text", to: board)
-        try await waitUntil("new text") { again.texts == ["new text"] }
-        try check(true, "The app can connect its list after the monitor has started")
+        try await waitUntil("new text") { !again.texts.isEmpty }
+        try check(again.texts == ["new text"] && app.texts.last == "last text", "The app can connect its list after the monitor has started")
 
         again.isExcluded = true
         try copyPicture(1, to: board)
