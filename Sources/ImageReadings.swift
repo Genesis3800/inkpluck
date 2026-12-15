@@ -49,6 +49,8 @@ final class ImageReadings {
     private var saves: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     private var watches: [UUID: Watch] = [:]
     private var retained: Set<UUID>?
+    /// Pages of the open PDF. Their readings are never saved and stay in memory until the PDF is closed.
+    private var pages: Set<UUID> = []
     /// Images that have only Live Text's text because the document reader wasn't ready. Read again once it is.
     private var awaitingReader: [UUID] = []
     private var catchingUp: Task<Void, Never>?
@@ -68,6 +70,7 @@ final class ImageReadings {
 
     private final class Job {
         let id: UUID
+        let isPage: Bool
         let attempt: Int
         let order: AttemptOrder
         /// Only the size is kept. The picture belongs to the reading task, so it is freed once the reading ends.
@@ -87,8 +90,9 @@ final class ImageReadings {
         /// Background readers waiting once for a result or a timeout.
         var waiters: [CheckedContinuation<Outcome, Never>] = []
 
-        init(id: UUID, pixels: CGImage, started: Double, priority: TaskPriority, retrying previous: Job?) {
+        init(id: UUID, isPage: Bool, pixels: CGImage, started: Double, priority: TaskPriority, retrying previous: Job?) {
             self.id = id
+            self.isPage = isPage
             attempt = (previous?.attempt ?? 0) + 1
             order = previous?.order ?? AttemptOrder()
             width = pixels.width
@@ -176,9 +180,11 @@ final class ImageReadings {
 
     // MARK: The editor
 
-    /// Starts sending what is known about an image to `handler` until `stopWatching` is called. Reading carries on afterwards.
-    func watch(_ id: UUID, pixels: CGImage, handler: @escaping (Update) -> Void) {
+    /// Starts sending what is known about an image to `handler` until `stopWatching` is called. Reading carries on
+    /// afterwards, except for a page of a PDF.
+    func watch(_ id: UUID, pixels: CGImage, isPage: Bool = false, handler: @escaping (Update) -> Void) {
         stopWatching(id)
+        if isPage { pages.insert(id) }
         let watch = Watch(id: id, pixels: pixels, opened: readers.clock.now, handler: handler)
         watches[id] = watch
         readiness.imageOpened()
@@ -226,6 +232,23 @@ final class ImageReadings {
     func stopWatching(_ id: UUID) {
         guard let watch = watches.removeValue(forKey: id) else { return }
         end(watch)
+        // Pages are read one after another. One that was left must not hold up the page someone is looking at.
+        if pages.contains(id), let job = jobs[id], job.outcome == nil {
+            jobs[id] = nil
+            job.task?.cancel()
+        }
+    }
+
+    /// Whether a page's reading is in memory.
+    func hasReadPage(_ id: UUID) -> Bool { pages.contains(id) && jobs[id]?.outcome != nil }
+
+    /// The PDF was closed. Its readings leave memory.
+    func forgetPages() {
+        for id in pages {
+            stopWatching(id)
+            jobs[id] = nil
+        }
+        pages = []
     }
 
     private func end(_ watch: Watch) {
@@ -413,7 +436,7 @@ final class ImageReadings {
         awaitingReader.removeAll { !ids.contains($0) && watches[$0] == nil }
         readBeforeConfirmation.removeAll { !ids.contains($0) }
         savedIDs.formIntersection(ids)
-        for (id, job) in jobs where !ids.contains(id) && watches[id] == nil && job.outcome != nil { jobs[id] = nil }
+        for (id, job) in jobs where !ids.contains(id) && !job.isPage && watches[id] == nil && job.outcome != nil { jobs[id] = nil }
         if unreadSearchPending {
             unreadSearchPending = false
             findUnreadImages()
@@ -431,7 +454,8 @@ final class ImageReadings {
         if let existing = reusableJob(id) { return existing }
         // The caller found no usable saved reading, or knows it is stale.
         savedIDs.remove(id)
-        let job = Job(id: id, pixels: pixels, started: readers.clock.now, priority: priority, retrying: jobs[id])
+        let job = Job(id: id, isPage: pages.contains(id), pixels: pixels, started: readers.clock.now, priority: priority,
+                      retrying: jobs[id])
         jobs[id] = job
         let read = readers.document, liveText = readers.liveText, store = store, clock = readers.clock
         job.task = Task(priority: priority) { [weak self] in
@@ -474,7 +498,8 @@ final class ImageReadings {
 
     private func finish(_ job: Job, with outcome: Outcome, store: HistoryStore) {
         job.timeout?.cancel()
-        if !firstReadingDone {
+        // The time of a page that was left says nothing, as its reading stopped early.
+        if !firstReadingDone, !job.isPage || jobs[job.id] === job {
             firstReadingDone = true
             readiness.noteFirstUse(seconds: readers.clock.now - job.started)
         }
@@ -503,7 +528,7 @@ final class ImageReadings {
         if case .document = outcome, let watch = watches[job.id], !watch.finished, jobs[job.id] !== job {
             deliver(outcome, to: watch)
         }
-        guard case .document(let reading) = outcome else { return }
+        guard case .document(let reading) = outcome, !job.isPage else { return }
         let id = job.id
         queueSave(for: id) { [weak self] in
             // Save only while the image is still in history. A reading that arrives after the image was deleted is dropped.

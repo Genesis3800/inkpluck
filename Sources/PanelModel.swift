@@ -64,7 +64,11 @@ final class PanelModel {
     private var nativePreview: String?
     private(set) var nativeRanges: [NSRange] = []
     private(set) var mode: ResultViewMode = .verify
+    /// The image on display. A page of a PDF has an identifier too, although it isn't in history.
     private(set) var activeHistoryID: UUID?
+    private(set) var isShowingPage = false
+    /// Selections on pages. Like everything about a page they are never saved, so they last until Inkpluck quits.
+    @ObservationIgnored private var pageDrafts: [UUID: SavedSelection] = [:]
     private var missingDraftID: UUID?
     private(set) var storageConfirmation: StorageConfirmation?
     private(set) var settingsError: String?
@@ -145,7 +149,7 @@ final class PanelModel {
     }
 
     var evictedDraftNotice: String? {
-        guard let id = activeHistoryID, let history,
+        guard !isShowingPage, let id = activeHistoryID, let history,
               missingDraftID == id || (history.isReady && !history.entries.contains { $0.id == id }) else { return nil }
         return "This image has left history. Copy your text to keep it."
     }
@@ -193,6 +197,7 @@ final class PanelModel {
     func finishHistory() async { await history?.finish() }
     func prepareForUpdateRelaunch() throws {
         guard !isChangingHistory, work == nil else { throw UpdateCheckpointError.changingHistory }
+        guard !isShowingPage else { return }
         guard draftNeedsCheckpoint || !fragments.isEmpty || !selection.isEmpty || tableSelection?.rows.isEmpty == false else { return }
         guard let history, let id = activeHistoryID else { throw UpdateCheckpointError.missingImage }
         try history.checkpointForUpdate(currentDraft, for: id)
@@ -394,12 +399,17 @@ final class PanelModel {
             loadProgress = nil
             loadProgressImage = nil
         }
-        guard clearAll || activeHistoryID.map(removed.contains) == true else { return }
+        guard !isShowingPage, clearAll || activeHistoryID.map(removed.contains) == true else { return }
+        clearEditor()
+    }
+
+    private func clearEditor() {
         stopFollowingReading()
         savedDraft = nil
         documentTextAfterLeaving = nil
         tableSelection = nil
         activeHistoryID = nil
+        isShowingPage = false
         draftNeedsCheckpoint = false
         result = nil
         mode = .verify
@@ -571,6 +581,10 @@ final class PanelModel {
         followsCopiesUntil = nil // The user is working on this image.
         previewBeforeJoining = nil
         guard let history, let id = activeHistoryID else { return }
+        if isShowingPage {
+            pageDrafts[id] = currentDraft
+            return
+        }
         // An empty draft can be the user's latest edit, for example after Clear All.
         draftNeedsCheckpoint = !history.save(currentDraft, for: id)
     }
@@ -1053,6 +1067,7 @@ final class PanelModel {
         applyDocumentTextAfterLeaving()
         // Closing the panel ends the wait. A document result that arrives while it is closed replaces Live Text's text.
         backupInUse = false
+        closePages()
     }
 
     private func invalidateWork() {
@@ -1114,12 +1129,13 @@ final class PanelModel {
 
     /// Switches the panel to a decoded image and its saved work in one step. Its text comes from the saved reading at once,
     /// or later from the document reader or, while that isn't ready, Live Text.
-    private func switchTo(_ id: UUID, pixels: CGImage, pixelsPerPoint: Double, saved: TextReading?, from history: ImageHistory) {
+    private func switchTo(_ id: UUID, isPage: Bool = false, pixels: CGImage, pixelsPerPoint: Double, saved: TextReading?,
+                          from history: ImageHistory) {
         stopFollowingReading()
         // The previous image's reading carries on in the background, without a ring.
         displayedProgress = nil
         let image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
-        let draft = history.draft(for: id)
+        let draft = isPage ? pageDrafts[id] ?? SavedSelection() : history.draft(for: id)
         clearedSelection = nil
         removals.removeAll()
         previewBeforeJoining = nil
@@ -1135,9 +1151,10 @@ final class PanelModel {
         restoreNativeText(draft, transcript: "")
         savedDraft = draft
         activeHistoryID = id
+        isShowingPage = isPage
         draftNeedsCheckpoint = false
         missingDraftID = nil
-        history.activate(id)
+        if !isPage { history.activate(id) }
         result = Result(image: image, pixels: pixels, pixelsPerPoint: CGFloat(pixelsPerPoint), analysis: Recognition(transcript: ""),
                         awaitingText: true)
         phase = .idle
@@ -1145,7 +1162,7 @@ final class PanelModel {
             applyDocument(saved, for: id)
         } else {
             watchedID = id
-            history.readings.watch(id, pixels: pixels) { [weak self] update in self?.receive(update, for: id) }
+            history.readings.watch(id, pixels: pixels, isPage: isPage) { [weak self] update in self?.receive(update, for: id) }
         }
     }
 
@@ -1300,7 +1317,7 @@ final class PanelModel {
     private func recoverTables(of reading: TextReading, for id: UUID) {
         tableRecovery?.cancel()
         tableRecovery = nil
-        guard !tableRecoveryTried.contains(id), let selection = tableSelection, let history, let pixels = result?.pixels else { return }
+        guard !isShowingPage, !tableRecoveryTried.contains(id), let selection = tableSelection, let history, let pixels = result?.pixels else { return }
         let missing = selection.referencedTableIDs.subtracting(reading.tables.map(\.id))
         guard !missing.isEmpty else { return }
         tableRecovery = Task(name: "Find saved tables") { [weak self] in
@@ -1457,8 +1474,24 @@ extension PanelModel {
         }
     }
 
-    /// Shows a picture that isn't in history, such as a page of a PDF. Its selections last until Inkpluck quits.
-    func showPage(_ pixels: CGImage, pixelsPerPoint: CGFloat, id: UUID) {}
+    /// Shows a page of a PDF, which isn't in history. Its selections last until Inkpluck quits.
+    func showPage(_ pixels: CGImage, pixelsPerPoint: CGFloat, id: UUID) {
+        guard !finishingUpdate, let history else { return }
+        invalidateWork()
+        clearNotice()
+        // The same estimate as for a picture in history.
+        let megapixels = Double(pixels.width * pixels.height) / 1_000_000
+        startProgress(for: id, estimate: history.readings.hasReadPage(id) ? 0.1 : min(3, 0.2 + megapixels * 0.08))
+        switchTo(id, isPage: true, pixels: pixels, pixelsPerPoint: pixelsPerPoint, saved: nil, from: history)
+    }
+
+    /// The PDF was closed. Its picture and readings leave memory.
+    func closePages() {
+        history?.readings.forgetPages()
+        guard isShowingPage, let activeHistoryID else { return }
+        finishProgress(for: activeHistoryID)
+        clearEditor()
+    }
 }
 
 extension PanelModel {
