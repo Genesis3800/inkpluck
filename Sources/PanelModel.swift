@@ -1386,8 +1386,9 @@ final class PanelModel {
         writeToPasteboard(string, confirmation: all ? "Copied all text." : "Copied selection.")
     }
 
+    /// Part of the text in the copy box, which without a selection holds all of the picture's text.
     func copyPreviewText(_ string: String) {
-        guard case .idle = phase, hasSelection else { return }
+        guard case .idle = phase, result != nil else { return }
         noteBackupInUse()
         writeToPasteboard(string, confirmation: "Copied selection.")
     }
@@ -1525,6 +1526,28 @@ extension PanelModel {
         saveDraft()
     }
 
+    /// A drag in the clipboard window's reader decides by itself between words and cells. The cells stay behind the Table
+    /// switch, so a piece added with ⌘ starts anew when it changes between the two.
+    func selectWords(_ span: FragmentSpan, additive: Bool) {
+        let leavesCells = isSelectingCells
+        if leavesCells { toggleCellSelection() }
+        commitFragment(span, additive: additive && !leavesCells)
+    }
+
+    func selectCells(tableID: String, rows: ClosedRange<Int>, columns: ClosedRange<Int>, additive: Bool) {
+        let leavesWords = !isSelectingCells
+        if leavesWords { toggleCellSelection() }
+        commitCells(tableID: tableID, rows: rows, columns: columns, additive: additive && !leavesWords)
+    }
+
+    /// Chosen by hand, Table brings back the cells selected before, or else selects the whole table.
+    func selectTable() {
+        guard !isSelectingCells else { return }
+        toggleCellSelection()
+        guard let table = selectedTable, previewRowIndices.isEmpty else { return }
+        commitCells(tableID: table.id, rows: 0...(table.rowBounds.count - 1), columns: 0...(table.columnBounds.count - 1), additive: false)
+    }
+
     func commitCells(tableID: String, rows: ClosedRange<Int>, columns: ClosedRange<Int>, additive: Bool) {
         guard case .idle = phase, isSelectingCells, let current = tableSelection,
               let table = tables.first(where: { $0.id == tableID }),
@@ -1571,6 +1594,7 @@ extension PanelModel {
             }
         }
         current.rows.formUnion(rows)
+        workCount += 1
         forgetRemovals(overlapping: rows, replacingAll: current.columns != columns)
         current.columns = columns
         clearNotice()
@@ -1621,6 +1645,8 @@ extension PanelModel {
         guard case .idle = phase, isSelectingCells, let selectedTable,
               selectedColumnRange?.contains(column) == true,
               tableSelection?.rows.contains(row) == true || (row == 0 && includesTableHeaders) else { return }
+        // A field also hands its text over when it merely loses the keyboard.
+        if text != tableCellText(row: row, column: column) { workCount += 1 }
         tableSelection?.setText(text, in: selectedTable, row: row, column: column)
         saveDraft()
     }

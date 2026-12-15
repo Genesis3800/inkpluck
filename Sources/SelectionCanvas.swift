@@ -3,6 +3,15 @@ import Observation
 import SwiftUI
 
 struct SelectionCanvas: NSViewRepresentable {
+    /// What a picture looks like before anyone zooms.
+    enum Opening: Equatable {
+        /// All of it, edge to edge.
+        case whole
+        /// With room around it, and never larger than it was on screen. A picture taller than this many times its width
+        /// would shrink to a strip, so it opens by its width, from the top.
+        case framed(tallerThan: CGFloat)
+    }
+
     let image: NSImage
     var fragmentMap: FragmentMap?
     var fragments: [SelectedFragment] = []
@@ -18,6 +27,10 @@ struct SelectionCanvas: NSViewRepresentable {
     var links: [ImageLink] = []
     var copyLink: (ImageLink) -> Bool = { _ in false }
     var openLink: (ImageLink) -> Bool = { _ in false }
+    /// Where a search's words are, in image pixels.
+    var matches: [CGRect] = []
+    var keyboard: CanvasKeyboard?
+    var opening = Opening.whole
     /// Pixels per point at the size the picture had on screen. The zoom calls that size 100%.
     var pixelsPerPoint: CGFloat = 1
     let zoom: CanvasZoom
@@ -42,6 +55,7 @@ struct SelectionCanvas: NSViewRepresentable {
         view.fragments.unmappedAddition = {}
         view.fragments.unlocatedText = {}
         view.fragments.cellSelection = nil
+        view.fragments.keyboard = nil
         view.linkButtons.copyLink = { _ in false }
         view.linkButtons.openLink = { _ in false }
     }
@@ -55,6 +69,8 @@ final class CanvasZoom {
     fileprivate(set) var percent = 100
     fileprivate(set) var canZoomIn = true
     fileprivate(set) var canZoomOut = true
+    /// The picture is as it was opened, and stays so when the pane changes its size.
+    fileprivate(set) var isFitted = true
     @ObservationIgnored fileprivate weak var view: SelectionScrollView?
     @ObservationIgnored private weak var image: NSImage?
     @ObservationIgnored private var savedViewport: ImageViewport?
@@ -90,6 +106,7 @@ private struct ZoomState: Equatable {
     let percent: Int
     let canZoomIn: Bool
     let canZoomOut: Bool
+    let isFitted: Bool
 }
 
 /// AppKit normally pins small documents to one edge; center the screenshot on each axis that fits.
@@ -115,17 +132,20 @@ final class SelectionScrollView: NSScrollView {
     private weak var controls: CanvasZoom?
     private var fitsImage = true {
         didSet {
-            guard oldValue != fitsImage else { return }
-            // Legacy scrollers reserve space and can trigger each other at an exact-fit scale.
-            hasHorizontalScroller = !fitsImage
-            hasVerticalScroller = !fitsImage
+            if oldValue != fitsImage { updateScrollers() }
         }
     }
+    private var opening = SelectionCanvas.Opening.whole
+    /// The picture is opened by its width and scrolls down.
+    private var opensByWidth = false { didSet { if oldValue != opensByWidth { updateScrollers() } } }
+    /// Around a framed picture, in points.
+    private static let margin: CGFloat = 24
     private var pendingViewport: ImageViewport?
     fileprivate var manualViewport: ImageViewport? {
         fitsImage ? nil : pendingViewport ?? ImageViewport(scale: magnification, origin: contentView.bounds.origin)
     }
     private var lastViewport = CGSize.zero
+    private var shadowScale: CGFloat = 0
     private var lastReported: ZoomState?
     fileprivate var pixelsPerPoint: CGFloat = 1
     /// Between the start and end of a pinch. AppKit lets a pinch go a little past a limit and springs back when it ends.
@@ -183,11 +203,22 @@ final class SelectionScrollView: NSScrollView {
         center.addObserver(self, selector: #selector(windowResignedKey(_:)), name: NSWindow.didResignKeyNotification, object: window)
     }
 
+    /// Legacy scrollers reserve space and can trigger each other at an exact-fit scale.
+    private func updateScrollers() {
+        hasHorizontalScroller = !fitsImage
+        hasVerticalScroller = !fitsImage || opensByWidth
+    }
+
     private static let textHelp = "Drag to select text, or Command-drag to add another selection. Press Delete to remove the latest selection."
     private static let cellHelp = "Drag across cells or resize a corner. Command-drag to add rows in the same columns. " +
         "Press Delete to remove the latest selection."
 
     fileprivate func detachZoom() { controls?.detach(self) }
+
+    /// An image view hides what lies on it from VoiceOver, so the words are found here, beside the picture.
+    override func accessibilityChildren() -> [Any]? {
+        (super.accessibilityChildren() ?? []) + (fragments.isAccessibilityElement() ? [fragments] : [])
+    }
 
     func display(_ canvas: SelectionCanvas) {
         let newImage = screenshot.image !== canvas.image
@@ -198,7 +229,9 @@ final class SelectionScrollView: NSScrollView {
             fitsImage = pendingViewport == nil
             lastViewport = .zero
             lastReported = nil
+            shadowScale = 0
             fragments.cancelGesture()
+            fragments.forgetWords()
             linkButtons.reset()
             screenshot.image = canvas.image
             // One document unit per bitmap pixel keeps zoom, OCR rectangles and hit testing aligned.
@@ -209,13 +242,21 @@ final class SelectionScrollView: NSScrollView {
             pixelsPerPoint = max(0.01, canvas.pixelsPerPoint)
             lastReported = nil
         }
+        if opening != canvas.opening {
+            opening = canvas.opening
+            lastViewport = .zero
+            // A wide scroller's track would cover the glass beside the picture.
+            if opening != .whole { scrollerStyle = .overlay }
+        }
         fragments.map = canvas.fragmentMap
-        let changingTool = (fragments.cellSelection == nil) != (canvas.cellSelection == nil)
+        let selectsCells = canvas.cellSelection?.isActive == true
+        let changingTool = fragments.isSelectingCells != selectsCells
         if changingTool { fragments.cancelGesture() }
         fragments.cellSelection = canvas.cellSelection
-        let highlights = canvas.cellSelection == nil ? canvas.fragments.map { FragmentHighlight(id: $0.id, span: $0.span) } : []
+        fragments.matches = canvas.matches
+        let highlights = selectsCells ? [] : canvas.fragments.map { FragmentHighlight(id: $0.id, span: $0.span) }
         if changingTool {
-            screenshot.setAccessibilityHelp(canvas.cellSelection == nil ? Self.textHelp : Self.cellHelp)
+            screenshot.setAccessibilityHelp(selectsCells ? Self.cellHelp : Self.textHelp)
         }
         if newImage || fragments.highlights != highlights || linkButtons.links != canvas.links {
             fragments.highlights = highlights
@@ -232,6 +273,8 @@ final class SelectionScrollView: NSScrollView {
         fragments.unlocatedText = canvas.unlocatedText
         linkButtons.copyLink = canvas.copyLink
         linkButtons.openLink = canvas.openLink
+        fragments.keyboard = canvas.keyboard
+        canvas.keyboard?.move(to: fragments)
         needsLayout = true
     }
 
@@ -240,39 +283,71 @@ final class SelectionScrollView: NSScrollView {
         guard let image = screenshot.image else { return }
         let viewport = contentView.frame.size
         guard viewport.width > 1, viewport.height > 1 else { return }
-        let fit = min(bounds.width / image.size.width, bounds.height / image.size.height)
-        guard fit.isFinite, fit > 0 else { return }
+        let (rest, smallest) = openingScales(for: image.size)
+        guard rest.isFinite, smallest > 0 else { return }
         let changed = viewport != lastViewport
         lastViewport = viewport
-        // Fit is the smallest zoom and the cap the largest, also for AppKit's own pinch handling. AppKit refuses a smallest
-        // zoom above the largest, even for a moment.
-        let largest = max(fit, CanvasZoom.maxZoomPercent / 100 / pixelsPerPoint)
-        if fit > maxMagnification {
+        opensByWidth = rest > smallest
+        // Seeing all of the picture is the smallest zoom and the cap the largest, also for AppKit's own pinch handling.
+        // AppKit refuses a smallest zoom above the largest, even for a moment.
+        let largest = max(rest, CanvasZoom.maxZoomPercent / 100 / pixelsPerPoint)
+        if smallest > maxMagnification {
             maxMagnification = largest
-            minMagnification = fit
+            minMagnification = smallest
         } else {
-            minMagnification = fit
+            minMagnification = smallest
             maxMagnification = largest
         }
         if let saved = pendingViewport {
             pendingViewport = nil
             setScale(saved.scale)
-            let proposed = CGRect(origin: saved.origin, size: contentView.bounds.size)
-            contentView.scroll(to: contentView.constrainBoundsRect(proposed).origin)
-            reflectScrolledClipView(contentView)
+            scroll(to: saved.origin)
         } else if fitsImage && changed {
-            setScale(fit)
+            setScale(rest)
+            if opensByWidth {
+                scroll(to: CGPoint(x: 0, y: image.size.height))
+                flashScrollers()
+            }
         }
         // AppKit doesn't move the zoom into a changed range itself. A zoom at Fit keeps fitting from then on.
         if !fitsImage && !liveMagnifying {
-            if magnification <= fit * Self.limitTolerance {
-                fitsImage = true
-                setScale(fit)
+            if magnification <= smallest * Self.limitTolerance {
+                fitsImage = !opensByWidth
+                setScale(smallest)
             } else if magnification > maxMagnification {
                 setScale(maxMagnification)
             }
         }
         reportZoom()
+    }
+
+    /// The zoom a picture opens at, and the smallest one. They differ only for a picture that opens by its width.
+    private func openingScales(for size: CGSize) -> (rest: CGFloat, smallest: CGFloat) {
+        guard case .framed(let aspect) = opening else {
+            let fit = min(bounds.width / size.width, bounds.height / size.height)
+            return (fit, fit)
+        }
+        let byWidth = min(1 / pixelsPerPoint, max(1, bounds.width - 2 * Self.margin) / size.width)
+        let all = min(byWidth, max(1, bounds.height - 2 * Self.margin) / size.height)
+        return (size.height > aspect * size.width ? byWidth : all, all)
+    }
+
+    /// A light shadow under a framed picture, the same on screen at every zoom.
+    private func updateShadow() {
+        guard opening != .whole, magnification != shadowScale else { return }
+        shadowScale = magnification
+        screenshot.wantsLayer = true
+        let shadow = NSShadow()
+        shadow.shadowColor = .black.withAlphaComponent(0.28)
+        shadow.shadowBlurRadius = 12 / magnification
+        shadow.shadowOffset = CGSize(width: 0, height: -3 / magnification)
+        screenshot.shadow = shadow
+        screenshot.layer?.shadowPath = CGPath(rect: screenshot.bounds, transform: nil)
+    }
+
+    private func scroll(to origin: CGPoint) {
+        contentView.scroll(to: contentView.constrainBoundsRect(CGRect(origin: origin, size: contentView.bounds.size)).origin)
+        reflectScrolledClipView(contentView)
     }
 
     fileprivate func fitImage() {
@@ -285,7 +360,7 @@ final class SelectionScrollView: NSScrollView {
 
     fileprivate func zoom(to scale: CGFloat) {
         // Zooming out as far as Fit goes back to fitting the picture in the panel.
-        if min(scale, maxMagnification) <= minMagnification * Self.limitTolerance {
+        if !opensByWidth, min(scale, maxMagnification) <= minMagnification * Self.limitTolerance {
             fitImage()
             return
         }
@@ -308,6 +383,7 @@ final class SelectionScrollView: NSScrollView {
         fitsImage = false
         super.magnify(with: event)
         linkButtons.refresh()
+        fragments.viewportChanged()
         reportZoom()
     }
 
@@ -326,7 +402,7 @@ final class SelectionScrollView: NSScrollView {
         liveMagnifying = false
         allowsMagnification = canvasFocused
         // A pinch out to Fit, or past it, goes back to fitting the picture in the panel.
-        if !fitsImage && magnification <= minMagnification * Self.limitTolerance {
+        if !fitsImage && !opensByWidth && magnification <= minMagnification * Self.limitTolerance {
             fitImage()
         } else if magnification >= maxMagnification / Self.limitTolerance {
             setScale(maxMagnification)
@@ -342,15 +418,18 @@ final class SelectionScrollView: NSScrollView {
     override func reflectScrolledClipView(_ clipView: NSClipView) {
         super.reflectScrolledClipView(clipView)
         linkButtons.refresh()
+        fragments.viewportChanged()
         reportZoom()
     }
 
     private func reportZoom() {
+        updateShadow()
         guard let controls else { return }
         let state = ZoomState(percent: Int((magnification * pixelsPerPoint * 100).rounded()),
                               // A largest zoom within the tolerance of Fit counts as Fit.
                               canZoomIn: magnification < maxMagnification / 1.0001 && maxMagnification > minMagnification * Self.limitTolerance,
-                              canZoomOut: magnification > minMagnification * Self.limitTolerance)
+                              canZoomOut: magnification > minMagnification * Self.limitTolerance,
+                              isFitted: fitsImage)
         guard state != lastReported else { return }
         lastReported = state
         // AppKit can report a change from inside updateNSView or layout.
@@ -359,6 +438,7 @@ final class SelectionScrollView: NSScrollView {
             if controls.percent != state.percent { controls.percent = state.percent }
             if controls.canZoomIn != state.canZoomIn { controls.canZoomIn = state.canZoomIn }
             if controls.canZoomOut != state.canZoomOut { controls.canZoomOut = state.canZoomOut }
+            if controls.isFitted != state.isFitted { controls.isFitted = state.isFitted }
         }
     }
 }

@@ -29,6 +29,54 @@ struct CopyPreviewField: View {
     }
 }
 
+/// The text box under the picture: all of the picture's text to read and select from, or the picked words to correct.
+struct ReaderTextBox: View {
+    let reader: PanelModel
+    let actions: ReaderTextActions
+    @Binding var focused: Bool
+
+    var body: some View {
+        let text = reader.boxText
+        let editable = reader.picked == .words && reader.canEditCopyPreview
+        PreviewEditor(text: text, editable: editable, source: PreviewSource(reader), model: reader, actions: actions, focused: $focused)
+            .overlay(alignment: .topLeading) {
+                if reader.picked == .words, text.isEmpty {
+                    Text("Enter text to copy").foregroundStyle(Glass.quietInk).padding(.leading, 12).padding(.top, 9)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .modifier(ReaderBox(isEditing: focused && editable))
+    }
+}
+
+/// What the reader's text box leaves to the pane.
+struct ReaderTextActions {
+    /// ⌘C with nothing selected in the box.
+    let copyAll: () -> Void
+    /// Esc.
+    let stepBack: () -> Void
+    /// Text was dragged from the box into another app.
+    let draggedOut: () -> Void
+}
+
+/// The frame of the text box and of the cells that take its place.
+struct ReaderBox: ViewModifier {
+    var isEditing: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Glass.field)
+            .clipShape(shape)
+            .overlay { shape.strokeBorder(isEditing ? AnyShapeStyle(.tint) : AnyShapeStyle(Glass.fieldLine)).allowsHitTesting(false) }
+            .overlay {
+                if isEditing { shape.inset(by: -1.5).stroke(.tint.opacity(0.24), lineWidth: 3).allowsHitTesting(false) }
+            }
+            .frame(height: 84)
+    }
+}
+
 private struct PreviewSource: Equatable {
     let image: ObjectIdentifier?
     let mode: ResultViewMode
@@ -50,6 +98,8 @@ private struct PreviewEditor: NSViewRepresentable {
     let editable: Bool
     let source: PreviewSource
     let model: PanelModel
+    /// Only the reader's box has them. It also shows all of the picture's text while no words are picked.
+    var actions: ReaderTextActions?
     @Binding var focused: Bool
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -72,6 +122,16 @@ private struct PreviewEditor: NSViewRepresentable {
         view.font = .preferredFont(forTextStyle: .body)
         view.textColor = .textColor
         view.textContainerInset = NSSize(width: 8, height: 6)
+        if actions != nil {
+            // A wide scroller would run into the box's round corners.
+            scroll.scrollerStyle = .overlay
+            scroll.scrollerInsets = NSEdgeInsets(top: 5, left: 0, bottom: 5, right: 2)
+            let lines = NSMutableParagraphStyle()
+            lines.lineSpacing = 3
+            view.defaultParagraphStyle = lines
+            view.typingAttributes[.paragraphStyle] = lines
+            view.textContainerInset = NSSize(width: 12, height: 9)
+        }
         view.textContainer?.lineFragmentPadding = 0
         view.setAccessibilityIdentifier("copyPreviewField")
         view.setAccessibilityLabel("Copy Preview")
@@ -82,11 +142,13 @@ private struct PreviewEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let view = scroll.documentView as? PreviewTextView else { return }
         view.model = model
+        view.actions = actions
         view.focusChanged = { focused = $0 }
         view.synchronize(text, source: source)
         view.isEditable = editable
-        view.isSelectable = editable
-        if !editable, let window = view.window, window.firstResponder === view {
+        view.isSelectable = editable || actions != nil
+        if actions != nil { view.setAccessibilityLabel(editable ? "Selected text" : "All of the text") }
+        if !view.isSelectable, let window = view.window, window.firstResponder === view {
             window.makeFirstResponder(nil)
         }
     }
@@ -94,12 +156,14 @@ private struct PreviewEditor: NSViewRepresentable {
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: ()) {
         guard let view = scroll.documentView as? PreviewTextView else { return }
         view.model = nil
+        view.actions = nil
         view.focusChanged = nil
     }
 }
 
 private final class PreviewTextView: NSTextView {
     weak var model: PanelModel?
+    var actions: ReaderTextActions?
     var source: PreviewSource?
     var focusChanged: ((Bool) -> Void)?
     private let textUndo: UndoManager = {
@@ -137,13 +201,15 @@ private final class PreviewTextView: NSTextView {
         return false
     }
 
+    private func text(of model: PanelModel) -> String { actions == nil ? model.selectionText : model.boxText }
+
     // The current image or selection can change before SwiftUI refreshes this editor.
     private func hasCurrentSource() -> Bool {
         guard let model, model.canEditCopyPreview,
-              source == PreviewSource(model), synchronizedText.utf8.elementsEqual(model.selectionText.utf8) else {
+              source == PreviewSource(model), synchronizedText.utf8.elementsEqual(text(of: model).utf8) else {
             guard let model else { return false }
             // Typing carries on if only the selection behind the same text changed.
-            return synchronize(model.selectionText, source: PreviewSource(model)) && model.canEditCopyPreview
+            return synchronize(text(of: model), source: PreviewSource(model)) && model.canEditCopyPreview
         }
         return true
     }
@@ -202,21 +268,34 @@ private final class PreviewTextView: NSTextView {
     }
 
     override func copy(_ sender: Any?) {
-        guard hasCurrentSource() else { return }
+        guard let model, isEditable ? hasCurrentSource() : string == text(of: model) else { return }
         let ranges = selectedRanges.map(\.rangeValue).filter { $0.length > 0 }
-        if ranges.isEmpty {
-            model?.copy(all: false)
-        } else {
+        if !ranges.isEmpty {
             let text = string as NSString
-            model?.copyPreviewText(ranges.map(text.substring(with:)).joined())
+            model.copyPreviewText(ranges.map(text.substring(with:)).joined())
+        } else if let actions {
+            actions.copyAll()
+        } else {
+            model.copy(all: false)
         }
+    }
+
+    override func doCommand(by selector: Selector) {
+        // Esc would otherwise offer words to complete the one being typed.
+        if selector == #selector(cancelOperation(_:)), let actions { actions.stepBack() } else { super.doCommand(by: selector) }
+    }
+
+    override func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        super.draggingSession(session, endedAt: screenPoint, operation: operation)
+        if !operation.isEmpty, let window, !window.frame.contains(screenPoint) { actions?.draggedOut() }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard let window else { return super.performKeyEquivalent(with: event) }
         let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
         let key = event.charactersIgnoringModifiers?.lowercased()
-        if flags == .command && key == "c" {
+        // In the clipboard window the box answers only for itself: ⌘C elsewhere may mean a row of the list.
+        if flags == .command && key == "c", actions == nil || window.firstResponder === self {
             if let editor = window.firstResponder as? NSTextView {
                 editor.copy(nil)
             } else if model?.canCopySelection == true {

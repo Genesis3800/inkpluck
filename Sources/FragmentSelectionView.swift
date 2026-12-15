@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 struct FragmentHighlight: Equatable {
     let id: UUID
@@ -10,18 +11,41 @@ struct CanvasCellSelection {
     let tableID: String?
     let rows: Set<Int>
     let columns: ClosedRange<Int>?
+    /// Cells are selected now, rather than words.
+    var isActive = true
+    /// A drag across cells selects them and one inside a cell or beside the table selects words, whichever was on before.
+    var followsDrag = false
     let commit: (String, ClosedRange<Int>, ClosedRange<Int>, Bool) -> Void
     let resize: (String, ClosedRange<Int>, ClosedRange<Int>, ClosedRange<Int>) -> Void
+}
+
+/// The keyboard in the picture or its transcript, which the clipboard window moves there with Tab.
+struct CanvasKeyboard {
+    let isHere: Bool
+    /// The picture got or lost the keyboard. The second value says whether it shows where the arrow keys are: not after a click.
+    let changed: (Bool, Bool) -> Void
+    /// Return, Esc and Tab, which the window decides about.
+    let press: (ClipboardModel.Key) -> Bool
+
+    /// Gives a view the keyboard, or takes it away, when the window has decided so.
+    @MainActor func move(to view: NSView) {
+        guard let window = view.window, isHere != (window.firstResponder === view) else { return }
+        window.makeFirstResponder(isHere ? view : nil)
+    }
 }
 
 /// Draws and hit-tests precise character selections in source-image coordinates.
 @MainActor
 final class FragmentSelectionView: NSView {
-    var map: FragmentMap?
+    var map: FragmentMap? {
+        // Within one picture the map only ever arrives.
+        didSet { if (map == nil) != (oldValue == nil) { forgetWords() } }
+    }
     var sourceSize = CGSize.zero
     weak var linkButtons: LinkButtonsView?
     var highlights: [FragmentHighlight] = [] {
         didSet {
+            if highlights.isEmpty { wordPlace?.anchor = nil }
             needsDisplay = true
             linkButtons?.refresh()
         }
@@ -36,14 +60,19 @@ final class FragmentSelectionView: NSView {
     var copyFragments: () -> Void = {}
     /// Called when the screenshot gains or loses keyboard focus.
     var focusChanged: (Bool) -> Void = { _ in }
+    /// Nil in a panel where the arrow keys don't move through the picture.
+    var keyboard: CanvasKeyboard?
+    /// Where a search's words are, in image pixels.
+    var matches: [CGRect] = [] { didSet { if matches != oldValue { needsDisplay = true } } }
     /// Tells VoiceOver what Delete and ⌘Z did, as the footer doesn't change.
     var announce: (String) -> Void = { FragmentSelectionView.postAnnouncement($0) }
     var cellSelection: CanvasCellSelection? {
         didSet {
             // Cancel a drag if its starting selection was replaced.
             guard oldValue?.tableID != cellSelection?.tableID || oldValue?.rows != cellSelection?.rows
-                    || oldValue?.columns != cellSelection?.columns else { return }
+                    || oldValue?.columns != cellSelection?.columns || oldValue?.isActive != cellSelection?.isActive else { return }
             cellDrag = nil
+            if oldValue?.tableID != cellSelection?.tableID { cellPlace = nil }
             needsDisplay = true
             window?.invalidateCursorRects(for: self)
         }
@@ -61,7 +90,7 @@ final class FragmentSelectionView: NSView {
         var pointer = CGPoint.zero
     }
     private var drag: Drag?
-    private typealias Cell = (row: Int, column: Int)
+    typealias Cell = (row: Int, column: Int)
     private struct Handle {
         let rows: ClosedRange<Int>
         let fixed: Cell
@@ -83,6 +112,42 @@ final class FragmentSelectionView: NSView {
         var columns: ClosedRange<Int> { min(anchor.column, end.column)...max(anchor.column, end.column) }
     }
     private var cellDrag: CellDrag?
+
+    /// Where the arrow keys are. A word is an index into `words`.
+    var wordPlace: Place<Int>?
+    var cellPlace: Place<Cell>?
+    private var showsPlace = false { didSet { if showsPlace != oldValue { needsDisplay = true } } }
+    var words: [FragmentSpan] { wordElements.map(\.span) }
+    /// Made when a key or VoiceOver first needs them.
+    private var wordElements: [WordElement] {
+        if let madeElements { return madeElements }
+        let elements = (map?.words ?? []).map { WordElement($0, in: self) }
+        madeElements = elements
+        return elements
+    }
+    private var madeElements: [WordElement]?
+
+    /// The words belong to one picture and one reading of it.
+    func forgetWords() {
+        forgetPlace()
+        madeElements = nil
+    }
+
+    /// The ring around what is on view of the picture follows it.
+    func viewportChanged() { if showsPlace { needsDisplay = true } }
+
+    private func forgetPlace() {
+        wordPlace = nil
+        cellPlace = nil
+    }
+
+    var isSelectingCells: Bool { cellSelection?.isActive == true }
+    /// Whether the drag selects cells. One that may still select words does so until it reaches another cell.
+    private var dragSelectsCells: Bool {
+        guard let cellDrag else { return false }
+        guard case .replace = cellDrag.operation, cellSelection?.followsDrag == true, cellDrag.end == cellDrag.anchor else { return true }
+        return isSelectingCells && drag?.span == nil
+    }
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -114,27 +179,34 @@ final class FragmentSelectionView: NSView {
         let start = convert(event.locationInWindow, from: nil)
         // A click anywhere on the screenshot gives it the keyboard, for Delete, ⌘Z and pinching.
         takeFocusFromClick()
-        if let selection = cellSelection, !imageRect.isEmpty {
-            let adding = event.modifierFlags.contains(.command)
-            if !adding, let handle = handle(at: start), let id = selection.tableID {
-                cellDrag = CellDrag(tableID: id, start: start, anchor: handle.fixed, end: handle.moving, operation: .resize(handle))
-            } else {
-                let point = pixels(at: start)
-                guard let table = selection.tables.first(where: { $0.bounds.contains(point) }) else { return }
-                let cell = table.cell(at: point)
-                cellDrag = CellDrag(tableID: table.id, start: start, anchor: cell, end: cell, operation: adding ? .add : .replace)
-            }
-            needsDisplay = true
-            return
-        }
+        let adding = event.modifierFlags.contains(.command)
+        if beginCellDrag(at: start, adding: adding) { return }
         // A click away from the text only gives the screenshot keyboard focus.
         guard imageRect.contains(start) else { return }
         guard let anchor = map?.caret(at: pixels(at: start), nearest: false) else {
-            if event.modifierFlags.contains(.command), !highlights.isEmpty { unmappedAddition() }
+            if adding, !highlights.isEmpty { unmappedAddition() }
             return
         }
         beginTextInteraction()
-        drag = Drag(start: start, anchor: anchor, appending: event.modifierFlags.contains(.command))
+        drag = Drag(start: start, anchor: anchor, appending: adding)
+    }
+
+    /// Returns false if the drag can select words, perhaps as well as cells.
+    private func beginCellDrag(at start: CGPoint, adding: Bool) -> Bool {
+        guard let selection = cellSelection, !imageRect.isEmpty else { return false }
+        needsDisplay = true
+        if !adding, let handle = handle(at: start), let id = selection.tableID {
+            cellDrag = CellDrag(tableID: id, start: start, anchor: handle.fixed, end: handle.moving, operation: .resize(handle))
+            return true
+        }
+        let point = pixels(at: start)
+        let table = selection.tables.first { $0.bounds.contains(point) }
+        // What is added to selected words is words too.
+        if let table, isSelectingCells || !adding || highlights.isEmpty {
+            let cell = table.cell(at: point)
+            cellDrag = CellDrag(tableID: table.id, start: start, anchor: cell, end: cell, operation: adding && isSelectingCells ? .add : .replace)
+        }
+        return !selection.followsDrag || (cellDrag != nil && adding && isSelectingCells)
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -149,6 +221,11 @@ final class FragmentSelectionView: NSView {
     }
 
     private func updateDrag(with event: NSEvent) {
+        updateCellDrag(with: event)
+        updateTextDrag(with: event)
+    }
+
+    private func updateCellDrag(with event: NSEvent) {
         if let cellDrag, let table = cellSelection?.tables.first(where: { $0.id == cellDrag.tableID }) {
             let point = convert(event.locationInWindow, from: nil)
             var cell: Cell
@@ -169,8 +246,10 @@ final class FragmentSelectionView: NSView {
                 self.cellDrag?.end = cell
                 needsDisplay = true
             }
-            return
         }
+    }
+
+    private func updateTextDrag(with event: NSEvent) {
         guard var current = drag, let map, !imageRect.isEmpty else { return }
         let point = convert(event.locationInWindow, from: nil)
         let end = map.caret(at: pixels(at: point), nearest: true)
@@ -196,7 +275,7 @@ final class FragmentSelectionView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         updateDrag(with: event)
-        if let cellDrag {
+        if dragSelectsCells, let cellDrag {
             cancelGesture()
             switch cellDrag.operation {
             case .resize(let handle): cellSelection?.resize(cellDrag.tableID, handle.rows, cellDrag.rows, cellDrag.columns)
@@ -205,8 +284,9 @@ final class FragmentSelectionView: NSView {
             }
             return
         }
-        guard let current = drag else { return }
+        let current = drag
         cancelGesture()
+        guard let current else { return }
         let selected = current.moved ? current.span : map?.word(at: pixels(at: current.start))
         if let selected {
             commitFragment(selected, current.appending)
@@ -248,6 +328,7 @@ final class FragmentSelectionView: NSView {
             if cellDrag == nil, drag == nil, removeNewestSelection() { announce("Selection removed") }
             return
         }
+        if let keyboard, press(event, in: keyboard) { return }
         super.keyDown(with: event)
     }
 
@@ -255,12 +336,21 @@ final class FragmentSelectionView: NSView {
     /// macOS sends trackpad pinches only to the active app.
     func takeFocusFromClick() {
         window?.makeFirstResponder(self)
+        forgetPlace()
+        if showsPlace {
+            showsPlace = false
+            keyboard?.changed(true, false)
+        }
         NotificationCenter.default.post(name: PanelActivation.screenshotClicked, object: window)
     }
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted { focusChanged(true) }
+        if accepted {
+            showsPlace = keyboard != nil
+            focusChanged(true)
+            keyboard?.changed(true, true)
+        }
         return accepted
     }
 
@@ -268,7 +358,9 @@ final class FragmentSelectionView: NSView {
         let accepted = super.resignFirstResponder()
         if accepted {
             cancelGesture()
+            showsPlace = false
             focusChanged(false)
+            keyboard?.changed(false, false)
         }
         return accepted
     }
@@ -298,8 +390,8 @@ final class FragmentSelectionView: NSView {
         if hasCopyTarget { copyFragments() }
     }
 
-    private var hasCopyTarget: Bool {
-        if let cellSelection { return !cellSelection.rows.isEmpty }
+    var hasCopyTarget: Bool {
+        if isSelectingCells { return cellSelection?.rows.isEmpty == false }
         return !highlights.isEmpty
     }
 
@@ -314,7 +406,7 @@ final class FragmentSelectionView: NSView {
             remove.representedObject = highlight.id
             remove.target = self
         }
-        let item = menu.addItem(withTitle: cellSelection == nil ? "Copy Selection" : "Copy Table",
+        let item = menu.addItem(withTitle: isSelectingCells ? "Copy Table" : "Copy Selection",
                                 action: #selector(copy(_:)), keyEquivalent: "")
         item.target = self
         return menu
@@ -340,6 +432,11 @@ final class FragmentSelectionView: NSView {
         }
     }
 
+    override func isAccessibilityElement() -> Bool { map?.isEmpty == false }
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+    override func accessibilityLabel() -> String? { "Text in the picture" }
+    override func accessibilityChildren() -> [Any]? { wordElements }
+
     // One screen point expressed in the magnified document's coordinates.
     var unit: CGFloat { 1 / max(0.0001, convert(CGSize(width: 1, height: 1), to: nil).width) }
 
@@ -354,7 +451,7 @@ final class FragmentSelectionView: NSView {
         guard !image.isEmpty else { return nil }
         let unit = self.unit
         // Badges are drawn last. When targets overlap, use the frontmost one.
-        for index in highlights.indices.reversed() {
+        for index in highlights.indices.reversed() where highlights.count > 1 {
             if let first = highlights[index].span.boxes.first,
                badgeRect(index + 1, beside: region(for: first, image: image), unit: unit).contains(point) {
                 return highlights[index]
@@ -365,42 +462,65 @@ final class FragmentSelectionView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let rect = imageRect
-        guard !rect.isEmpty else { return }
-        if let cellSelection {
-            drawCells(cellSelection, image: rect)
-            return
+        let image = imageRect
+        guard !image.isEmpty else { return }
+        drawMarks(matches.map { region(for: $0, image: image) }, line: Glass.searchMark, fill: Glass.searchMarkFill, width: 2)
+        if let cellSelection, dragSelectsCells || (isSelectingCells && drag?.moved != true) {
+            drawCells(cellSelection, image: image)
+        } else {
+            drawWords(image: image)
         }
-        let unit = self.unit
+        if showsPlace { drawPlace(image: image) }
+    }
+
+    /// A thicker line where the arrow keys are, or around what is on view of the picture until one of them is pressed.
+    private func drawPlace(image: CGRect) {
+        let boxes = placeBoxes
+        let regions = boxes.isEmpty ? [image.intersection(visibleRect).insetBy(dx: 3.5 * unit, dy: 3.5 * unit)]
+                                    : boxes.map { region(for: $0, image: image) }
+        drawMarks(regions, line: Glass.mark, fill: nil, width: 2.5)
+    }
+
+    private func drawWords(image: CGRect) {
         var visible = highlights.map(\.span)
         if let current = drag, current.moved {
             if !current.appending { visible.removeAll() }
             if let preview = current.span { visible.append(preview) }
         }
-        for span in visible {
-            for box in span.boxes {
-                let region = region(for: box, image: rect)
-                let outline = NSBezierPath(roundedRect: region, xRadius: 2 * unit, yRadius: 2 * unit)
-                outline.lineWidth = unit
-                NSColor.selectedTextBackgroundColor.withAlphaComponent(0.45).setFill()
-                outline.fill()
-                NSColor.controlAccentColor.setStroke()
-                outline.stroke()
-            }
-        }
+        drawMarks(visible.flatMap(\.boxes).map { region(for: $0, image: image) }, line: Glass.mark, fill: Glass.markFill, width: 1.5)
+        guard visible.count > 1 else { return }
         for (index, span) in visible.enumerated() {
-            if let first = span.boxes.first {
-                drawNumber(index + 1, beside: region(for: first, image: rect), unit: unit)
+            if let first = span.boxes.first { drawNumber(index + 1, beside: region(for: first, image: image)) }
+        }
+    }
+
+    /// Fills each region and draws a line around it, with a thin white edge outside the line so it shows on any picture.
+    private func drawMarks(_ regions: [CGRect], line: Color, fill: Color?, width: CGFloat) {
+        let unit = self.unit
+        func outline(_ region: CGRect, _ distance: CGFloat) -> NSBezierPath {
+            NSBezierPath(roundedRect: region.insetBy(dx: -distance * unit, dy: -distance * unit), xRadius: 3 * unit, yRadius: 3 * unit)
+        }
+        NSColor.white.withAlphaComponent(0.9).setStroke()
+        for region in regions {
+            let edge = outline(region, width + 0.5)
+            edge.lineWidth = unit
+            edge.stroke()
+        }
+        NSColor(line).setStroke()
+        for region in regions {
+            if let fill {
+                NSColor(fill).setFill()
+                outline(region, 0).fill()
             }
+            let mark = outline(region, width / 2)
+            mark.lineWidth = width * unit
+            mark.stroke()
         }
     }
 
     private func drawCells(_ selection: CanvasCellSelection, image: CGRect) {
+        let unit = self.unit
         for table in selection.tables {
-            let outline = NSBezierPath(rect: region(for: table.bounds, image: image))
-            outline.lineWidth = unit
-            NSColor.controlAccentColor.withAlphaComponent(0.4).setStroke()
-            outline.stroke()
             var rows = table.id == selection.tableID ? IndexSet(selection.rows.filter(table.rows.indices.contains)) : []
             var columns = selection.columns
             if let gesture = cellDrag {
@@ -428,32 +548,31 @@ final class FragmentSelectionView: NSView {
                         columns = gesture.columns
                     }
                 }
+            } else if selection.rows.isEmpty {
+                // Nothing is selected yet, so show where the tables are.
+                let outline = NSBezierPath(rect: region(for: table.bounds, image: image))
+                outline.lineWidth = unit
+                NSColor(Glass.mark).withAlphaComponent(0.5).setStroke()
+                outline.stroke()
             }
             guard let columns else { continue }
-            for range in rows.rangeView {
-                let rect = region(for: table.bounds(rows: ClosedRange(range), columns: columns), image: image)
-                let shape = NSBezierPath(rect: rect)
-                shape.lineWidth = 2 * unit
-                NSColor.controlAccentColor.withAlphaComponent(0.2).setFill()
-                shape.fill()
-                NSColor.controlAccentColor.setStroke()
-                shape.stroke()
-            }
+            drawMarks(rows.rangeView.map { region(for: table.bounds(rows: ClosedRange($0), columns: columns), image: image) },
+                      line: Glass.mark, fill: Glass.markFill, width: 2)
         }
         if cellDrag == nil {
             for handle in selectionHandles() {
-                let box = NSBezierPath(rect: square(at: handle.center, width: 7 * unit))
-                NSColor.controlAccentColor.setFill()
-                box.fill()
+                let dot = NSBezierPath(ovalIn: square(at: handle.center, width: 7 * unit))
+                NSColor(Glass.mark).setFill()
+                dot.fill()
                 NSColor.white.setStroke()
-                box.lineWidth = unit
-                box.stroke()
+                dot.lineWidth = unit
+                dot.stroke()
             }
         }
     }
 
     private func selectionHandles() -> [Handle] {
-        guard let selection = cellSelection, let columns = selection.columns, !selection.rows.isEmpty,
+        guard isSelectingCells, let selection = cellSelection, let columns = selection.columns, !selection.rows.isEmpty,
               !imageRect.isEmpty, let table = selection.tables.first(where: { $0.id == selection.tableID }) else { return [] }
         let image = imageRect
         let selected = IndexSet(selection.rows.filter(table.rows.indices.contains))
@@ -489,7 +608,7 @@ final class FragmentSelectionView: NSView {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        guard let selection = cellSelection, !imageRect.isEmpty else { return }
+        guard isSelectingCells, let selection = cellSelection, !imageRect.isEmpty else { return }
         for table in selection.tables {
             addCursorRect(region(for: table.bounds, image: imageRect), cursor: .crosshair)
         }
@@ -502,21 +621,25 @@ final class FragmentSelectionView: NSView {
     }
 
     private func badgeRect(_ number: Int, beside region: CGRect, unit: CGFloat) -> CGRect {
-        let height = 16 * unit
+        let height = 18 * unit
         let width = max(height, CGFloat(8 + 7 * String(number).count) * unit)
-        return CGRect(x: max(bounds.minX, region.minX - width - 2 * unit),
+        return CGRect(x: max(bounds.minX, region.minX - width - 4 * unit),
                       y: min(max(bounds.minY, region.midY - height / 2), max(bounds.minY, bounds.maxY - height)),
                       width: width, height: height)
     }
 
-    private func drawNumber(_ number: Int, beside region: CGRect, unit: CGFloat) {
+    private func drawNumber(_ number: Int, beside region: CGRect) {
+        let unit = self.unit
         let badge = badgeRect(number, beside: region, unit: unit)
         let outline = NSBezierPath(roundedRect: badge, xRadius: badge.height / 2, yRadius: badge.height / 2)
-        NSColor.systemBlue.setFill()
+        outline.lineWidth = 3 * unit
+        NSColor.white.setStroke()
+        outline.stroke()
+        NSColor(Glass.mark).setFill()
         outline.fill()
         let label = String(number) as NSString
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10 * unit, weight: .bold),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11 * unit, weight: .bold),
             .foregroundColor: NSColor.white
         ]
         let textSize = label.size(withAttributes: attributes)

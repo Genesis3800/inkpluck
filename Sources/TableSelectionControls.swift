@@ -40,28 +40,74 @@ struct TableModeControl: View {
     }
 }
 
-/// The same range operations as a drag, available to keyboard and VoiceOver users.
+/// Words or Table. Drags in the picture move it by themselves, and it works by hand too.
+struct WordsTableSwitch: View {
+    let model: PanelModel
+
+    var body: some View {
+        HStack(spacing: 0) {
+            part("Words", isOn: !model.isSelectingCells, id: "selectWords") {
+                if model.isSelectingCells { model.toggleCellSelection() }
+            }
+            part("Table", isOn: model.isSelectingCells, id: "selectTable", action: model.selectTable)
+        }
+        .padding(2)
+        .background(Glass.button, in: Capsule())
+        .fixedSize()
+    }
+
+    private func part(_ name: LocalizedStringKey, isOn: Bool, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            // The bolder name sets the width, so the switch keeps its size.
+            Text(name).fontWeight(.semibold).hidden()
+                .overlay { Text(name).fontWeight(isOn ? .semibold : .medium) }
+                .font(.system(size: 12))
+                .foregroundStyle(Glass.ink)
+                .padding(.horizontal, 12)
+                .frame(height: 24)
+                .background {
+                    if isOn {
+                        Capsule().fill(Glass.segment).strokeBorder(Glass.line, lineWidth: 0.5)
+                            .shadow(color: .black.opacity(0.12), radius: 1, y: 1)
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+        .accessibilityIdentifier(id)
+    }
+}
+
+/// How many cells are selected. It opens the same range operations as a drag, for keyboard and VoiceOver users.
 struct TableRangeButton: View {
     let model: PanelModel
     @State private var isOpen = false
+    @State private var hovering = false
+
+    private var size: String {
+        let rows = model.previewRowIndices.count, columns = model.previewColumnIndices.count
+        return (rows == 1 ? "1 row, " : "\(rows) rows, ") + (columns == 1 ? "1 column" : "\(columns) columns")
+    }
 
     var body: some View {
         Button {
             isOpen.toggle()
         } label: {
-            HStack(spacing: 3) {
-                if model.canCopyTable {
-                    Text("\(model.previewRowIndices.count) × \(model.previewColumnIndices.count) cells")
-                        .monospacedDigit()
-                } else {
-                    Text("Choose Cells")
+            Text(model.canCopyTable ? size : "Choose Cells")
+                .font(.system(size: 12))
+                .overlay(alignment: .trailing) {
+                    if hovering || isOpen { Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).offset(x: 12) }
                 }
-                Image(systemName: "chevron.down").font(.caption2)
-            }
+                .foregroundStyle(Glass.quietInk)
+                .frame(height: 26)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
         .accessibilityLabel("Choose Cells")
         .accessibilityIdentifier("chooseTableCells")
+        .accessibilityValue(model.canCopyTable ? size : "")
         .help("Choose a range, or ⌘-drag across the same columns to add cells.")
         .onChange(of: model.result.map { ObjectIdentifier($0.image) }) { isOpen = false }
         .popover(isPresented: $isOpen) {
