@@ -1,0 +1,338 @@
+import SwiftUI
+
+/// One row of the list. A click copies a text, link, colour or file, and opens a picture.
+struct ClipboardRow: View {
+    let item: ClipboardItem
+    let model: ClipboardModel
+    let mouse: ListMouse
+    /// The search, as TranscriptIndex prepares it. Empty when there is none.
+    let query: String
+    /// 1 to 9 on the rows that ⌘1 to ⌘9 copy, while Command is held.
+    let number: Int?
+    /// The files as they are now, once that is known.
+    @State private var files: [FileState] = []
+    /// The match in a long text, when it is further on than the row's title goes.
+    @State private var distantMatch: SearchMatch?
+
+    private var isCopied: Bool { model.copied == .row(item.id) }
+    private var isChosen: Bool { model.chosen == item.id && !model.readerHasKeyboard }
+    /// In the side pane. A chosen row also looks like this while the keyboard is in the picture.
+    private var isOpen: Bool { model.shown == item.id || model.chosen == item.id }
+    private var isHovered: Bool { mouse.hovered == item.id }
+    /// Solid accent, with white text.
+    private var isSolid: Bool { isCopied || isChosen }
+    private var isMissing: Bool { model.missing.contains(item.id) || (!files.isEmpty && files.allSatisfy { $0 == .missing }) }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if isCopied {
+                RowSymbol(name: "checkmark", weight: .semibold)
+                Text("Copied")
+                Spacer(minLength: 0)
+            } else {
+                RowLabel(item: item, match: match, isMissing: isMissing, isInCloud: isInCloud, isSolid: isSolid)
+                    .allowsHitTesting(false)
+                Spacer(minLength: 0)
+                trailing
+            }
+        }
+        .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(Glass.ink))
+        .padding(.leading, 10).padding(.trailing, 6)
+        .frame(height: item.isImage ? PanelMetrics.pictureRowHeight : PanelMetrics.rowHeight)
+        .background { RowMouse(id: item.id, mouse: mouse, buttonsWidth: CGFloat(buttons.count) * Self.buttonSize + 6) }
+        .background(back, in: RoundedRectangle(cornerRadius: PanelMetrics.rowRadius))
+        .overlay(alignment: mouse.pinGap?.isBelow == true ? .bottom : .top) {
+            if mouse.pinGap?.row == item.id {
+                Capsule().fill(.tint).frame(height: 2).padding(.horizontal, 8).allowsHitTesting(false)
+            }
+        }
+        .task(id: model.isOpen) { await checkFiles() }
+        .task(id: query) { await findDistantMatch() }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spokenLabel)
+        .accessibilityValue(spokenState)
+        .accessibilityAddTraits(isChosen || isOpen ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { model.click(item.id) }
+        .accessibilityActions {
+            Button("Show in Side Pane") { model.show(item.id, hold: true) }
+            ForEach(RowAction.groups(for: item, in: model).flatMap(\.self), id: \.name) { Button($0.name, action: $0.run) }
+        }
+    }
+
+    private var back: AnyShapeStyle {
+        if isSolid { return AnyShapeStyle(Color.accentColor.mix(with: .black, by: 0.06)) }
+        if isOpen { return AnyShapeStyle(Glass.openRow) }
+        return isHovered ? AnyShapeStyle(Glass.rowHover) : AnyShapeStyle(.clear)
+    }
+
+    // MARK: The right side
+
+    private static let buttonSize: CGFloat = 26
+
+    @ViewBuilder private var trailing: some View {
+        if let number {
+            Text(verbatim: "⌘\(number)")
+                .font(.system(size: 11)).padding(.trailing, 6).allowsHitTesting(false)
+                .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(Glass.quietInk))
+        } else {
+            let showsButtons = isHovered || isChosen
+            // A size gives way to the row's buttons.
+            if let note, !showsButtons || isMissing || isChosen {
+                Text(verbatim: note)
+                    .font(.system(size: 12)).fixedSize().allowsHitTesting(false)
+                    .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(Glass.quietInk))
+            }
+            if showsButtons {
+                HStack(spacing: 0) {
+                    ForEach(buttons, id: \.name) { button in
+                        SymbolButton(symbol: button.symbol, name: LocalizedStringKey(button.name), size: Self.buttonSize,
+                                     action: button.run)
+                    }
+                }
+            } else if item.pin != nil {
+                Image(systemName: "pin.fill")
+                    .font(.system(size: 11)).foregroundStyle(Glass.quietInk)
+                    .frame(width: Self.buttonSize).allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var buttons: [(symbol: String, name: String, run: () -> Void)] {
+        if isMissing { return [("trash", "Remove", { model.delete(item.id) })] }
+        let pin = (item.pin == nil ? "pin" : "pin.fill", item.pin == nil ? "Pin" : "Unpin", { model.togglePin(item.id) })
+        return switch item.clip?.kind {
+        case .link: [("arrow.up.right", "Open in Browser", { model.openInBrowser(item.id) }), pin]
+        case .files: [("folder", "Show in Finder", { model.showInFinder(item.id) }), pin]
+        case .text, .color, nil: [pin]
+        }
+    }
+
+    private var note: String? {
+        if isMissing { return "File missing" }
+        guard let files = item.clip?.files, !files.isEmpty else { return nil }
+        let sizes = files.compactMap(\.byteCount)
+        return sizes.count == files.count ? sizes.reduce(0, +).formatted(.byteCount(style: .file)) : nil
+    }
+
+    // MARK: Files and matches
+
+    private var isInCloud: Bool { files.contains { if case .inCloud = $0 { true } else { false } } }
+
+    private func checkFiles() async {
+        guard model.isOpen, item.clip?.kind == .files else { return }
+        files = await model.clips.fileStates(of: item.id)
+    }
+
+    private var match: SearchMatch? {
+        guard !query.isEmpty else { return nil }
+        switch item {
+        case .image(let entry): return model.transcript(of: entry.id).flatMap { SearchMatch(query, in: $0, room: 14) }
+        case .clip(let clip): return SearchMatch(query, in: clip.title, room: 24) ?? distantMatch
+        }
+    }
+
+    private func findDistantMatch() async {
+        distantMatch = nil
+        guard !query.isEmpty else { return }
+        switch item {
+        case .image(let entry):
+            await model.loadTranscript(of: entry.id)
+        case .clip(let clip):
+            guard SearchMatch(query, in: clip.title, room: 24) == nil, let text = model.clips.text(of: clip.id) else { return }
+            let found = await SearchMatch.find(query, in: text, room: 24)
+            if !Task.isCancelled { distantMatch = found }
+        }
+    }
+
+    // MARK: VoiceOver
+
+    private var spokenLabel: String {
+        switch item {
+        case .image(let entry): "Picture, copied \(entry.date.formatted(date: .abbreviated, time: .shortened))"
+        case .clip(let clip):
+            switch clip.kind {
+            case .text: clip.title
+            case .link: "Link, \(clip.title)"
+            case .color: "Colour, \(clip.title)"
+            case .files: clip.files.count == 1 && clip.files[0].isFolder ? "Folder, \(clip.title)" : "File, \(clip.title)"
+            }
+        }
+    }
+
+    private var spokenState: String {
+        // A picture's row says nothing else about what was found in it.
+        let found = item.isImage ? match.map { $0.before + $0.words + $0.after } : nil
+        return [isCopied ? "Copied" : nil, found, note, item.pin == nil ? nil : "Pinned"]
+            .compactMap(\.self).joined(separator: ", ")
+    }
+}
+
+/// What a row shows of its item: a picture, or a title with a symbol. The card under the pointer shows the same during a drag.
+struct RowLabel: View {
+    let item: ClipboardItem
+    var match: SearchMatch?
+    var isMissing = false
+    var isInCloud = false
+    var isSolid = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            switch item {
+            case .image(let entry):
+                RowPicture(image: entry.thumbnail)
+                if let match { text(match).lineLimit(2).lineSpacing(1) }
+            case .clip(let clip):
+                lead(of: clip)
+                Group {
+                    if let match { text(match) } else { Text(verbatim: clip.title) }
+                }
+                .lineLimit(1)
+                .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(isMissing ? Glass.quietInk : Glass.ink))
+            }
+        }
+        .font(.system(size: 13))
+    }
+
+    @ViewBuilder private func lead(of clip: Clip) -> some View {
+        switch clip.kind {
+        case .text: EmptyView()
+        case .link: symbol("link")
+        case .color: RowSwatch(text: clip.title)
+        case .files: symbol(fileSymbol(of: clip))
+        }
+    }
+
+    private func symbol(_ name: String) -> some View {
+        RowSymbol(name: name).foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(Glass.quietInk))
+    }
+
+    private func fileSymbol(of clip: Clip) -> String {
+        if isMissing { return "questionmark.square.dashed" }
+        if isInCloud { return "icloud.and.arrow.down" }
+        if clip.files.count > 1 { return "document.on.document" }
+        return clip.files.first?.isFolder == true ? "folder" : "document"
+    }
+
+    private func text(_ match: SearchMatch) -> Text {
+        let words = Text(verbatim: match.words).bold()
+        let marked = isSolid ? words.underline() : words.foregroundStyle(Glass.match)
+        return Text("\(Text(verbatim: match.before))\(marked)\(Text(verbatim: match.after))")
+    }
+}
+
+private struct RowSymbol: View {
+    let name: String
+    var weight = Font.Weight.regular
+
+    var body: some View {
+        Image(systemName: name).font(.system(size: 13, weight: weight)).frame(width: 18).accessibilityHidden(true)
+    }
+}
+
+private struct RowSwatch: View {
+    let text: String
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 5)
+        let color = ClipKind.color(text).map { Color(.sRGB, red: $0.red, green: $0.green, blue: $0.blue, opacity: $0.opacity) }
+        shape.fill(color ?? .clear)
+            .overlay { shape.strokeBorder(Glass.fieldLine, lineWidth: 0.5) }
+            .frame(width: 16, height: 16)
+            .frame(width: 18)
+    }
+}
+
+/// A picture in its own proportions, at most 100 by 56 points. A very long one shows its start, so it never becomes a sliver.
+private struct RowPicture: View {
+    let image: CGImage?
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7)
+        Group {
+            if let image {
+                Image(decorative: image, scale: 1).resizable().interpolation(.high).scaledToFill()
+                    .frame(width: size(of: image).width, height: size(of: image).height, alignment: .topLeading)
+            } else {
+                Image(systemName: "photo").foregroundStyle(Glass.quietInk).frame(width: 75, height: 56).background(Glass.button)
+            }
+        }
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(Glass.line, lineWidth: 0.5) }
+        .accessibilityHidden(true)
+    }
+
+    private func size(of image: CGImage) -> CGSize {
+        let width = CGFloat(image.width), height = CGFloat(image.height)
+        let scale = min(100 / width, 56 / height)
+        return CGSize(width: max(width * scale, 28), height: max(height * scale, 28))
+    }
+}
+
+/// Where a search's words are in a text, with as much of the text around them as a row shows.
+struct SearchMatch: Equatable, Sendable {
+    let before: String
+    let words: String
+    let after: String
+
+    /// Finds what TranscriptIndex finds: capitals, line breaks and the way an accent is written make no difference.
+    /// `room` is how many characters of the row can come before the words. A text that starts further back loses its start.
+    init?(_ query: String, in text: String, room: Int) {
+        let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard let range = line.range(of: query, options: .caseInsensitive) else { return nil }
+        var start = line.startIndex
+        if let nearby = line.index(range.lowerBound, offsetBy: -room, limitedBy: line.startIndex), nearby > line.startIndex {
+            let lead = line[line.index(nearby, offsetBy: room / 2)..<range.lowerBound]
+            start = lead.firstIndex(of: " ").map(line.index(after:)) ?? lead.startIndex
+        }
+        before = (start > line.startIndex ? "…" : "") + line[start..<range.lowerBound]
+        words = String(line[range])
+        after = String(line[range.upperBound...].prefix(200))
+    }
+
+    /// The same for a text that may be long.
+    @concurrent
+    static func find(_ query: String, in text: String, room: Int) async -> SearchMatch? {
+        SearchMatch(query, in: text, room: room)
+    }
+}
+
+/// Something a row's menu offers. VoiceOver offers the same.
+struct RowAction {
+    let name: String
+    /// Only shown in the menu. The search field sees the keys themselves.
+    var key = ""
+    var modifiers: NSEvent.ModifierFlags = []
+    let run: () -> Void
+
+    @MainActor
+    static func groups(for item: ClipboardItem, in model: ClipboardModel) -> [[RowAction]] {
+        let id = item.id
+        func copy(_ name: String) -> RowAction { RowAction(name: name, key: "\r") { model.copyAndClose(id) } }
+        let own: [RowAction] = switch item {
+        case .image(let entry):
+            [copy("Copy Image"),
+             RowAction(name: "Copy All Text") {
+                 Task {
+                     // A picture without text, or one that hasn't been read yet, says so in the side pane.
+                     if let text = await model.reader.transcript(of: id), !text.isEmpty { model.copyText(text, from: id) }
+                     else { model.show(id, hold: true) }
+                 }
+             },
+             RowAction(name: "Save Image…", key: "s", modifiers: .command) { PictureFile.save(entry, in: model) }]
+        case .clip(let clip):
+            switch clip.kind {
+            case .link:
+                [copy("Copy Link"), RowAction(name: "Open in Browser") { model.openInBrowser(id) }]
+            case .files:
+                [copy("Copy File"), RowAction(name: "Open") { model.openFile(id) },
+                 RowAction(name: "Show in Finder") { model.showInFinder(id) },
+                 RowAction(name: "Copy Path") { model.copyText(clip.files.map(\.path).joined(separator: "\n"), from: id) }]
+            case .text, .color:
+                [copy("Copy"), RowAction(name: "Copy as Plain Text") { model.copyAndClose(id, plain: true) },
+                 RowAction(name: "Edit…") { model.edit(id) }]
+            }
+        }
+        return [own, [RowAction(name: item.pin == nil ? "Pin" : "Unpin", key: "p", modifiers: .option) { model.togglePin(id) },
+                      RowAction(name: "Delete", key: "\u{8}", modifiers: .option) { model.delete(id) }]]
+    }
+}

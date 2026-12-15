@@ -1,6 +1,694 @@
 import AppKit
 import SwiftUI
 
+/// The list with a real window and real events, which are sent only to that window.
+@MainActor
 enum ListChecks {
-    @MainActor static func run(directory: URL) async throws {}
+    static func run(directory: URL) async throws {
+        try checkMatches()
+        try checkKeyPlaces()
+        try checkTrail()
+        try await checkClicks(directory.appending(path: "clicks"))
+        try await checkPointing(directory.appending(path: "pointing"))
+        try await checkTyping(directory.appending(path: "typing"))
+        try await checkSearch(directory.appending(path: "search"))
+        try await checkDragging(directory.appending(path: "dragging"))
+        try await checkMovingPins(directory.appending(path: "pins"))
+        try await checkStates(directory.appending(path: "states"))
+        try await checkLongList(directory.appending(path: "long"))
+    }
+
+    // MARK: Without a window
+
+    private static func checkMatches() throws {
+        func found(_ query: String, in text: String, room: Int = 24) -> SearchMatch? {
+            SearchMatch(TranscriptIndex.normalize(query), in: text, room: room)
+        }
+        let plain = found("fERRies", in: "Harbour Ferries Old Quay")
+        try check(plain?.before == "Harbour " && plain?.words == "Ferries" && plain?.after == " Old Quay",
+                  "A match ignores capitals and keeps the text's own")
+        try check(found("quay to", in: "Old Quay\n   to Skerry")?.words == "Quay to" && found("cafe\u{301}", in: "Un café ici")?.words == "café"
+                      && found("STRASSE", in: "Die Straße")?.words == "Straße",
+                  "A match goes across a line break and doesn't care how an accent or a ß is written")
+        let late = found("ferries", in: String(repeating: "Finished pieces stay along the long wall. ", count: 50) + "Two ferries are out.")
+        try check(late?.before.hasPrefix("…") == true && late?.before.hasSuffix("Two ") == true && late?.after == " are out."
+                      && late.map { $0.before.count <= 24 } == true,
+                  "A text whose match is far from its start begins with … shortly before the match")
+        // Pieces that only make sense together, in every order, as text and as query.
+        let odd = ["e", "\u{301}", "\u{200d}", "👩", "👩‍👩‍👧", "🇬🇧", "🇬", "\u{1112}", "\u{1161}", "ﬁ", "İ", "\u{202e}", "\r\n", " ", "ß", "\u{0}"]
+        var matches = 0
+        for a in odd {
+            for b in odd {
+                for c in odd {
+                    let text = a + b + c + a, line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                    for query in [a, b + c, c] where !TranscriptIndex.normalize(query).isEmpty {
+                        guard let match = found(query, in: text, room: 1) else { continue }
+                        matches += 1
+                        let whole = (match.before + match.words + match.after).unicodeScalars
+                        guard whole.first == "…" || whole.elementsEqual(line.unicodeScalars) else {
+                            throw CheckFailure("A match lost part of \(text.debugDescription).")
+                        }
+                    }
+                }
+            }
+        }
+        try check(matches > 1000, "Odd Unicode never breaks a match")
+    }
+
+    private static func checkKeyPlaces() throws {
+        func key(_ code: UInt16, _ flags: NSEvent.ModifierFlags = [], _ characters: String = "") throws -> ClipboardModel.Key? {
+            ClipboardModel.Key(try event(code, flags, characters))
+        }
+        try check(try key(35, .option, "π") == .pin && key(18, .command, "&") == .number(1) && key(25, .command, "ç") == .number(9),
+                  "Option-P and Command-1 to 9 are known by their place, whatever they type")
+        try check(try key(125) == .down && key(125, .option) == nil && key(126, .shift) == nil && key(48, .shift) == nil
+                      && key(0, .command, "a") == nil,
+                  "Arrows with modifiers, Shift-Tab and Command-A are left to the search field")
+    }
+
+    private static func checkTrail() throws {
+        var trail = PointerTrail()
+        let first = trail.add(CGPoint(x: 100, y: 100), at: 1), same = trail.add(CGPoint(x: 100, y: 100), at: 1.02)
+        let moved = trail.add(CGPoint(x: 110, y: 103), at: 1.04)
+        try check(!first && !same && moved && trail.isHeading(to: .trailing) && !trail.isHeading(to: .leading),
+                  "Moving sideways towards the side pane is told from moving away from it")
+        _ = trail.add(CGPoint(x: 111, y: 160), at: 1.06)
+        try check(!trail.isHeading(to: .trailing), "Moving down the list isn't moving towards the pane")
+        _ = trail.add(CGPoint(x: 112, y: 160), at: 3)
+        try check(!trail.isHeading(to: .trailing), "Where the pointer was seconds ago doesn't count")
+    }
+
+    // MARK: The mouse
+
+    private static func checkClicks(_ directory: URL) async throws {
+        let stage = try await Stage(directory, pictures: 1)
+        defer { stage.close() }
+        let model = stage.model
+        let text = try stage.row("Can we move")
+        try stage.click(text, wobble: 3)
+        try await waitUntil("the copy") { model.copied != nil }
+        try check(stage.board.string(forType: .string) == Stage.message && stage.closings == 0,
+                  "A click on a text copies all of it, also when the hand moves a little")
+        try await stage.settle()
+        try check(stage.values.contains("Copied"), "Its row says Copied")
+        try await stage.clock.pass(ClipboardModel.rowFeedback)
+        try check(stage.closings == 1, "Then the window closes")
+
+        let picture = try stage.pictureRow()
+        try stage.click(picture)
+        try check(model.shown == picture.id && model.isHeld && stage.closings == 1,
+                  "A click on a picture opens it in the pane and keeps it there")
+        model.closePane()
+
+        var lifted = 0
+        stage.mouse.beginDrag = { _, _, _, _ in lifted += 1 }
+        let version = stage.board.changeCount
+        try stage.press(text, dragging: 6)
+        try await waitUntil("the item to lift off") { lifted == 1 }
+        try await stage.settle()
+        try check(stage.board.changeCount == version && model.copied == nil && model.isDragging,
+                  "Moving more than 4 points lifts the item, and isn't a click")
+        stage.mouse.drag?.ended(dropped: false)
+
+        func titles(_ row: RowMouseView) throws -> [String] {
+            guard let menu = row.menu(for: try stage.event(.rightMouseDown, row)) else { throw CheckFailure("No menu.") }
+            return menu.items.map { $0.isSeparatorItem ? "-" : $0.title }
+        }
+        try check(try titles(text) == ["Copy", "Copy as Plain Text", "Edit…", "-", "Pin", "Delete"]
+                      && titles(picture) == ["Copy Image", "Copy All Text", "Save Image…", "-", "Pin", "Delete"]
+                      && titles(stage.row("Studio lease.pdf")) == ["Copy File", "Open", "Show in Finder", "Copy Path", "-", "Pin", "Delete"]
+                      && titles(stage.row("harbourferries")) == ["Copy Link", "Open in Browser", "-", "Pin", "Delete"],
+                  "A right-click offers what fits a text, a picture, a file and a link")
+        let menu = text.menu(for: try stage.event(.rightMouseDown, text))
+        menu?.performActionForItem(at: 4)
+        try await waitUntil("the pin") { model.pinnedItems.map(\.id) == [text.id] }
+        try await stage.settle()
+        try check(try titles(stage.row("Can we move")).contains("Unpin"),
+                  "Choosing Pin in the menu pins the item, and the menu then offers Unpin")
+
+        // The row's own button lies above the part of the row that a click copies from.
+        let pinned = try stage.row("Can we move")
+        try stage.move(to: pinned, x: 100)
+        try stage.move(to: pinned, x: 104)
+        try await stage.settle()
+        let button = CGPoint(x: pinned.bounds.maxX - 19, y: pinned.bounds.midY)
+        let label = CGPoint(x: 60, y: pinned.bounds.midY)
+        try check(stage.view(at: pinned.convert(button, to: nil)) !== pinned && stage.view(at: pinned.convert(label, to: nil)) === pinned,
+                  "Under the pointer a row gets its own buttons, and the rest of it still takes the click")
+        try PanelZoomChecks.click(in: stage.panel, at: pinned.convert(button, to: nil))
+        try await waitUntil("unpinning") { model.pinnedItems.isEmpty }
+        try check(stage.board.changeCount == version, "The pin button unpins without copying")
+    }
+
+    private static func checkPointing(_ directory: URL) async throws {
+        let stage = try await Stage(directory)
+        defer { stage.close() }
+        let model = stage.model
+        let first = try stage.row("Can we move"), second = try stage.row("harbourferries"), third = try stage.row("Studio lease.pdf")
+        try stage.move(to: first, x: 100)
+        try await stage.clock.pass(2)
+        try check(model.shown == nil && stage.mouse.hovered == first.id,
+                  "A pointer that already lies on a row when the window opens opens nothing")
+        try stage.move(to: first, x: 103)
+        try await stage.settle()
+        try await stage.clock.pass(ClipboardModel.openingDelay)
+        try check(model.shown == first.id, "Once it has moved, resting on the row opens the pane")
+
+        // The pane is on the right. The way there leads across another row.
+        try stage.move(to: second, x: 110)
+        try stage.move(to: second, x: 150)
+        try await stage.settle()
+        try await stage.clock.pass(ClipboardModel.changingDelay)
+        try check(model.shown == first.id, "Rows crossed on the way to the pane don't change it")
+        try await Task.sleep(for: .milliseconds(350))
+        try await stage.clock.pass(ClipboardModel.changingDelay)
+        try check(model.shown == second.id, "A row the pointer stops on does")
+
+        // Long enough later that the sideways movement is forgotten.
+        try await Task.sleep(for: .milliseconds(150))
+        try stage.move(to: third, x: 152)
+        try await stage.settle()
+        try stage.move(to: third, x: third.bounds.maxX - 19)
+        try await stage.clock.pass(ClipboardModel.changingDelay)
+        try check(model.shown == second.id && stage.mouse.hovered == third.id, "On a row's own buttons nothing opens")
+        try await Task.sleep(for: .milliseconds(150))
+        try stage.move(to: third, x: 120)
+        try await stage.settle()
+        third.mouseExited(with: try stage.event(.mouseMoved, third))
+        try await stage.clock.pass(ClipboardModel.changingDelay)
+        try check(model.shown == second.id && stage.mouse.hovered == nil, "Leaving the rows in time keeps the pane as it is")
+    }
+
+    // MARK: The keyboard
+
+    private static func checkTyping(_ directory: URL) async throws {
+        let stage = try await Stage(directory)
+        defer { stage.close() }
+        let model = stage.model, panel = stage.panel
+        guard let editor = panel.firstResponder as? NSTextView, editor.isFieldEditor else {
+            throw CheckFailure("The search field isn't ready to type in.")
+        }
+        try check(true, "The search has the keyboard when the window opens")
+        editor.insertText("zzz", replacementRange: editor.selectedRange())
+        try await stage.settle()
+        editor.insertText("ferries", replacementRange: NSRange(location: 0, length: 3))
+        try await waitUntil("results") { model.results.count == 2 }
+        try await stage.settle()
+        try check(model.query == "ferries" && panel.firstResponder === editor && editor.selectedRange() == NSRange(location: 7, length: 0),
+                  "Typing searches, and the same field keeps the keyboard when the results come and go")
+        try stage.key(49, " ")
+        try check(model.query == "ferries " && model.shown == nil, "Space types a space while a search is typed")
+
+        try stage.key(125)
+        try check(model.chosen == model.results.first?.id && editor.string == "ferries ",
+                  "The down arrow chooses the first result")
+        try stage.key(49, " ")
+        try check(model.shown == model.chosen && editor.string == "ferries ", "Space then shows it in the pane")
+        try stage.key(53, "\u{1b}")
+        try await stage.settle()
+        try check(model.shown == nil && model.query == "ferries " && panel.firstResponder === editor, "Esc closes the pane first")
+        try stage.key(53, "\u{1b}")
+        try await stage.settle()
+        try check(model.query.isEmpty && editor.string.isEmpty && stage.closings == 0, "Then it clears the search")
+
+        // Another view has the keyboard, as after a click in the picture.
+        let other = NSTextView()
+        stage.host.addSubview(other)
+        guard let id = model.recentItems.first?.id else { throw CheckFailure("No items.") }
+        model.show(id, hold: true)
+        try await stage.settle()
+        panel.makeFirstResponder(other)
+        model.escape()
+        try await stage.settle()
+        try check((panel.firstResponder as? NSTextView)?.isFieldEditor == true,
+                  "Closing the pane gives the keyboard back to the search")
+        other.removeFromSuperview()
+
+        guard let field = stage.field, let editor = field.currentEditor() as? NSTextView else { throw CheckFailure("No search field.") }
+        try stage.key(35, "π", .option)
+        try check(editor.string.isEmpty, "Option-P never types its letter")
+        model.query = "kiln room"
+        try await stage.settle()
+        editor.setSelectedRange(NSRange(location: 9, length: 0))
+        try stage.key(51, "\u{7f}", .option)
+        try await stage.settle()
+        try check(model.query == "kiln " && model.deleted == nil, "Option-Delete removes a word while a search is typed")
+        model.query = "ferries"
+        try await waitUntil("results again") { model.results.count == 2 }
+        try stage.key(125)
+        let chosen = model.chosen
+        try stage.key(51, "\u{7f}", .option)
+        try check(model.deleted?.id == chosen && model.query == "ferries", "Once a row is chosen it deletes that row")
+        model.undoDelete()
+
+        model.query = ""
+        try await stage.settle()
+        editor.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        let composing = editor.hasMarkedText()
+        try stage.key(125)
+        try check(composing && model.chosen == nil, "An input method that is composing text keeps the arrow keys")
+        editor.unmarkText()
+        model.query = ""
+        try await stage.settle()
+
+        let newest = try stage.row("Can we move"), plain = stage.drawing(of: newest)
+        try stage.key(55, "", .command, type: .flagsChanged)
+        try await stage.settle()
+        let numbered = stage.drawing(of: newest)
+        try stage.key(55, "", type: .flagsChanged)
+        try await stage.settle()
+        try check(numbered != plain && stage.drawing(of: newest) == plain,
+                  "The row shows its number while Command is held, and only then")
+        _ = field.performKeyEquivalent(with: try event(18, .command, "&"))
+        try await waitUntil("Command-1") { model.copied == .row(model.recentItems[0].id) }
+        try check(stage.board.string(forType: .string) == Stage.message, "Command-1 copies the newest item")
+        try await stage.clock.pass(ClipboardModel.rowFeedback)
+
+        model.query = "ferries"
+        try await stage.settle()
+        let version = stage.board.changeCount
+        model.show(id)
+        try await stage.settle()
+        // With text selected, Command-C would write to the Mac's own clipboard, which checks never touch.
+        editor.setSelectedRange(NSRange(location: 4, length: 0))
+        _ = field.performKeyEquivalent(with: try event(8, .command, "c"))
+        try await waitUntil("Command-C") { stage.board.changeCount != version }
+        try check(stage.board.string(forType: .string) == Stage.message,
+                  "Command-C copies the item in the pane when no search text is selected")
+        try check(field.performKeyEquivalent(with: try event(0, .command, "a")) && editor.selectedRange() == NSRange(location: 0, length: 7),
+                  "Command-A selects the search's text without an Edit menu")
+    }
+
+    private static func checkSearch(_ directory: URL) async throws {
+        let stage = try await Stage(directory, pictures: 1)
+        defer { stage.close() }
+        let model = stage.model
+        try await waitUntil("the picture's text in the index") { model.reader.historySearch?.indexedCount == 1 }
+        model.query = "skerry"
+        try await waitUntil("the picture as a result") { model.results.count == 1 }
+        try await waitUntil("the words around the match") {
+            stage.host.layoutSubtreeIfNeeded()
+            return stage.values.contains { $0.hasPrefix("…") && $0.contains("Skerry Island") }
+        }
+        try check(true, "A picture's row shows the words around the match")
+        try check(stage.spoken.contains("All") && stage.spoken.contains("Images"),
+                  "The results can be limited to texts or images")
+        model.filter = .text
+        try await stage.settle()
+        try check(stage.spoken.contains("No text matches “skerry”"), "Without a match among the texts the list says so")
+        try await stage.press("Search Everything")
+        try check(model.filter == .all && model.results.count == 1, "Search Everything brings the picture back")
+        model.query = "glaze"
+        try await waitUntil("no results") { model.results.isEmpty && model.reader.historySearch?.isSearching == false }
+        try await stage.settle()
+        try check(stage.spoken.contains("No matches for “glaze”") && !stage.spoken.contains("Images"),
+                  "Without any match the tabs go too")
+    }
+
+    // MARK: Dragging
+
+    private static func checkDragging(_ directory: URL) async throws {
+        let stage = try await Stage(directory, pictures: 1)
+        defer { stage.close() }
+        let model = stage.model
+        let drop = NSPasteboard.withUniqueName()
+        defer { drop.releaseGlobally() }
+        func dropped(_ row: RowMouseView) async throws -> NSPasteboard {
+            guard let item = model.item(row.id) else { throw CheckFailure("No item.") }
+            let contents = await DragContents(item, in: model)
+            drop.clearContents()
+            guard drop.writeObjects(contents.writers) else { throw CheckFailure("Nothing to drag.") }
+            return drop
+        }
+        try check(try await dropped(stage.row("Can we move")).string(forType: .string) == Stage.message,
+                  "A dragged text is the whole text")
+        let link = try await dropped(stage.row("harbourferries"))
+        try check(link.string(forType: .string) == "harbourferries.example/bookings"
+                      && link.string(forType: .URL) == "https://harbourferries.example/bookings", "A dragged link is a text and an address")
+        let file = try await dropped(stage.row("Studio lease.pdf")).readObjects(forClasses: [NSURL.self]) as? [URL]
+        try check(file?.map(\.lastPathComponent) == ["Studio lease.pdf"], "A dragged file is the file itself")
+        let picture = try stage.pictureRow()
+        let image = try await dropped(picture)
+        let url = (image.readObjects(forClasses: [NSURL.self]) as? [URL])?.first
+        let name = PictureFile.name(for: model.item(picture.id)?.date ?? .now)
+        try check(url?.lastPathComponent == name && url.flatMap { NSImage(contentsOf: $0) } != nil
+                      && image.data(forType: .png).flatMap { NSImage(data: $0) } != nil,
+                  "A dragged picture is a PNG file with a readable name, and a PNG")
+        var parts = DateComponents(year: 2026, month: 12, day: 16, hour: 9, minute: 5)
+        parts.calendar = Calendar(identifier: .gregorian)
+        try check(parts.date.map(PictureFile.name) == "Screenshot 2026-12-16 at 09.05.png",
+                  "The name is the one macOS gives a screenshot")
+
+        var lifted: (items: [NSDraggingItem], drag: ItemDrag)?
+        stage.mouse.beginDrag = { _, items, _, drag in lifted = (items, drag) }
+        let text = try stage.row("Can we move")
+        model.show(text.id)
+        try stage.press(text, dragging: 12)
+        try await waitUntil("the item to lift off") { lifted != nil }
+        guard let drag = lifted?.drag, let card = lifted?.items.first?.draggingFrame else { throw CheckFailure("No drag.") }
+        try check(model.isDragging && model.shown == nil && card.width > 200 && card.width < 360,
+                  "Lifting an item closes the pane and shows its card")
+        let frame = stage.panel.frame
+        drag.moved(to: CGPoint(x: frame.midX, y: frame.midY))
+        drag.moved(to: CGPoint(x: frame.minX - 5, y: frame.midY))
+        drag.moved(to: CGPoint(x: frame.minX - 50, y: frame.midY))
+        drag.moved(to: CGPoint(x: frame.midX, y: frame.midY))
+        try check(stage.outside == [true, false], "The window is told once when the item leaves it, and once when it comes back")
+        drag.moved(to: CGPoint(x: frame.minX - 5, y: frame.midY))
+        drag.ended(dropped: false)
+        try check(stage.outside == [true, false, true, false] && stage.closings == 0 && !model.isDragging,
+                  "A refused item leaves the window open and no longer faded")
+        guard let textItem = model.item(text.id) else { throw CheckFailure("No text.") }
+        stage.mouse.drag = ItemDrag(textItem, files: [], mouse: stage.mouse, window: stage.panel)
+        stage.mouse.drag?.ended(dropped: true)
+        try check(stage.closings == 1, "A successful drop closes the window")
+
+        lifted = nil
+        try stage.press(picture, dragging: 12, releasing: true)
+        try await stage.settle()
+        try await Task.sleep(for: .milliseconds(300))
+        try check(lifted == nil && !model.isDragging, "An item whose button is let go before it is ready stays in its row")
+    }
+
+    private static func checkMovingPins(_ directory: URL) async throws {
+        let stage = try await Stage(directory)
+        defer { stage.close() }
+        let model = stage.model, mouse = stage.mouse
+        let names = ["Can we move", "harbourferries", "Studio lease.pdf", "Booking"]
+        var ids: [UUID] = []
+        for name in names { ids.append(try stage.row(name).id) }
+        for (index, id) in ids.enumerated() { stage.clips.setPin(Double(index), for: id) }
+        try await waitUntil("four pins") { model.pinnedItems.map(\.id) == ids }
+        try await stage.settle()
+        try check(stage.spoken.contains("Show all 4 pinned") && stage.rows.filter { model.item($0.id)?.pin != nil }.count == 3,
+                  "Only three of four pins are on view")
+
+        func frame(_ index: Int) throws -> NSRect {
+            let row = try stage.row(names[index])
+            return stage.panel.convertToScreen(row.convert(row.bounds, to: nil))
+        }
+        func drag(_ index: Int, to point: NSPoint) throws {
+            guard let item = model.item(try stage.row(names[index]).id) else { throw CheckFailure("No pin.") }
+            let drag = ItemDrag(item, files: [], mouse: mouse, window: stage.panel)
+            mouse.drag = drag
+            drag.moved(to: point)
+        }
+        let x = try frame(0).midX
+        try drag(0, to: CGPoint(x: x, y: try frame(0).midY - 4))
+        try check(mouse.pinGap == nil, "A pin held over its own place shows no line")
+        try drag(0, to: CGPoint(x: x, y: try frame(1).minY - 2))
+        try check(mouse.pinGap == PinGap(row: ids[2], isBelow: false, above: ids[2]),
+                  "Between two pins the line shows where it would go")
+        mouse.drag?.ended(dropped: false)
+        try await waitUntil("the new order") { model.pinnedItems.map(\.id) == [ids[1], ids[0], ids[2], ids[3]] }
+        try check(mouse.pinGap == nil && stage.closings == 0, "Letting go moves the pin there")
+
+        try await stage.settle()
+        try drag(1, to: CGPoint(x: x, y: try frame(2).minY + 1))
+        try check(mouse.pinGap == PinGap(row: ids[2], isBelow: true, above: ids[3]),
+                  "Below the last pin on view it goes above the hidden ones")
+        mouse.drag?.ended(dropped: false)
+        try await waitUntil("the second order") { model.pinnedItems.map(\.id) == [ids[0], ids[2], ids[1], ids[3]] }
+
+        try await stage.settle()
+        try drag(0, to: CGPoint(x: x, y: stage.panel.frame.minY + 60))
+        try check(mouse.pinGap == nil, "Far below the pins nothing would move")
+        try drag(0, to: CGPoint(x: stage.panel.frame.maxX + 40, y: try frame(1).minY))
+        try check(mouse.pinGap == nil && stage.outside.last == true, "Outside the window the pin goes to another app instead")
+        mouse.drag?.ended(dropped: false)
+        try check(model.pinnedItems.map(\.id) == [ids[0], ids[2], ids[1], ids[3]], "Then the pins keep their order")
+    }
+
+    // MARK: What the list says
+
+    private static func checkStates(_ directory: URL) async throws {
+        let empty = try await Stage(directory.appending(path: "empty"), filled: false)
+        defer { empty.close() }
+        try check(empty.spoken.contains("Nothing copied yet"), "An empty list says what to do")
+        empty.model.setPaused(true)
+        try await waitUntil("pausing") { empty.model.isPaused }
+        try await empty.settle()
+        try check(empty.spoken.contains("Paused, not saving copies"), "While Inkpluck is paused the bottom bar says so")
+        try await empty.press("Resume")
+        try await waitUntil("resuming") { !empty.model.isPaused }
+
+        let stage = try await Stage(directory.appending(path: "filled"))
+        defer { stage.close() }
+        let file = try stage.row("Studio lease.pdf")
+        try FileManager.default.removeItem(at: stage.file)
+        stage.model.closed()
+        try await stage.settle()
+        stage.model.opened()
+        try await waitUntil("the missing file") {
+            stage.host.layoutSubtreeIfNeeded()
+            return stage.values.contains("File missing")
+        }
+        try check(true, "A file that is gone says File missing without being clicked")
+        stage.model.delete(file.id)
+        try await stage.settle()
+        try check(stage.spoken.contains("Deleted") && !stage.rows.contains { $0.id == file.id }, "Deleting a row offers it back")
+        try await stage.press("Undo")
+        try await stage.settle()
+        try check(!stage.spoken.contains("Deleted") && stage.rows.contains { $0.id == file.id }, "Undo brings it back")
+
+        // Without a history Inkpluck can't see the clipboard either.
+        let blocked = try await Stage(directory.appending(path: "blocked"), hasPictures: false)
+        defer { blocked.close() }
+        try check(blocked.spoken.contains("Inkpluck can’t see what you copy") && blocked.spoken.contains("Open Settings")
+                      && !blocked.rows.isEmpty,
+                  "When macOS blocks Inkpluck the saved items stay in view, with a line below them")
+        let alone = try await Stage(directory.appending(path: "alone"), filled: false, hasPictures: false)
+        defer { alone.close() }
+        try check(alone.spoken.contains("Open Settings, find Paste from Other Apps, and choose Allow for Inkpluck."),
+                  "With an empty list it explains what to allow")
+    }
+
+    private static func checkLongList(_ directory: URL) async throws {
+        let stage = try await Stage(directory)
+        defer { stage.close() }
+        let model = stage.model
+        for number in 1...700 {
+            let date = Date().addingTimeInterval(-Double(10_000 + number))
+            stage.clips.add(.text("Finished piece \(number) on the long wall"), at: date, limit: 1000)
+        }
+        try await waitUntil("700 more items") { model.recentItems.count > 700 }
+        try await stage.settle()
+        try check(stage.rows.count < 80, "Of 700 items only the rows near the window exist")
+        try stage.key(126)
+        try await waitUntil("the last row") { stage.rows.contains { $0.id == model.chosen && !$0.visibleRect.isEmpty } }
+        try check(model.chosen == model.recentItems.last?.id, "Choosing the last row scrolls it into view")
+        // The rows under the search bar can be neither seen nor clicked.
+        let top = CGPoint(x: 60, y: stage.host.bounds.height - 4)
+        let covered = stage.rows.contains { $0.convert($0.bounds, to: nil).contains(top) }
+        try check(covered && !(stage.view(at: top) is RowMouseView), "A row under the search bar doesn't take its clicks")
+        model.closed()
+        try await stage.settle()
+        model.opened()
+        try await stage.settle()
+        guard let first = model.rows.first?.id, let row = stage.rows.first(where: { $0.id == first }) else {
+            throw CheckFailure("The first row isn't there.")
+        }
+        try check(abs(stage.host.bounds.height - row.convert(row.bounds, to: nil).maxY - 52) < 1,
+                  "The list is back at its top when the window opens again")
+    }
+
+    static func event(_ code: UInt16, _ flags: NSEvent.ModifierFlags, _ characters: String, window: Int = 0,
+                      type: NSEvent.EventType = .keyDown) throws -> NSEvent {
+        guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: window, context: nil, characters: characters,
+                                           charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) else {
+            throw CheckFailure("No key event.")
+        }
+        return event
+    }
+}
+
+/// The list in a window of its own, with a few copied items and everything kept in a folder of its own.
+@MainActor
+private final class Stage {
+    static let message = "Can we move Thursday’s review to 3:30?\nThe room is free until five, and Sam can only join after three."
+
+    let board = NSPasteboard.withUniqueName()
+    let clock = ManualReadingClock()
+    let model: ClipboardModel
+    let clips: ClipHistory
+    let panel: NSPanel
+    let host: NSView
+    let file: URL
+    private(set) var closings = 0
+    /// What the window was told about dragged items.
+    private final class Drags { var outside: [Bool] = [] }
+    private let drags = Drags()
+    var outside: [Bool] { drags.outside }
+    private let preparation = PreparationStandIn(remembered: ReadingStage.build)
+    private let suite = "ListChecks-\(UUID().uuidString)"
+
+    init(_ directory: URL, pictures: Int = 0, filled: Bool = true, hasPictures: Bool = true) async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        file = directory.appending(path: "Studio lease.pdf")
+        try Data(count: 1_200_000).write(to: file)
+        let store = HistoryStore(directory: directory.appending(path: "history"))
+        for number in 0..<pictures {
+            let pixels = try await ImageImport.decode(.bytes(Self.picture(number)))
+            _ = try await store.insert(pixels, at: Date().addingTimeInterval(-100))
+        }
+        let words = "From 4 January 2027\nHarbour Ferries\nOld Quay to Skerry Island"
+        let readers = TextReaders(document: { Self.reading(words, $0) }, liveText: nil, clock: SystemReadingClock())
+        let reader = PanelModel(pasteboard: board, historyStore: hasPictures ? store : nil, readers: readers,
+                                preparation: preparation.steps)
+        clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips")))
+        guard let defaults = UserDefaults(suiteName: suite) else { throw CheckFailure("No defaults.") }
+        let preferences = Preferences(defaults: defaults)
+        preferences.startsWithNewestPicture = false
+        model = ClipboardModel(reader: reader, clips: clips, preferences: preferences, pasteboard: board, clock: clock)
+        panel = GestureTestPanel(contentRect: CGRect(x: -16000, y: 100, width: PanelMetrics.listWidth, height: PanelMetrics.height),
+                                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let clips = clips
+        clips.start()
+        try await waitUntil("the saved clips") { clips.isReady }
+        if filled {
+            let copies: [ClipCapture] = [.text(Self.message), .text("harbourferries.example/bookings"), .files([file]), .text("#0A2EC4"),
+                                         .text("Two ferries are out of service until noon"), .text("Booking reference QK7F 2291")]
+            for (index, copy) in copies.enumerated() { clips.add(copy, at: Date().addingTimeInterval(-Double(index + 1)), limit: 200) }
+            try await waitUntil("the copied items") { clips.clips.count == copies.count }
+        }
+        let drags = drags
+        host = NSHostingView(rootView: ListPane(model: model).environment(\.windowDrag, WindowDrag { drags.outside.append($0) })
+            .environment(\.accessibilityEnabled, true))
+        model.closeWindow = { [weak self] in self?.closings += 1 }
+        panel.isReleasedWhenClosed = false
+        panel.contentView = host
+        panel.orderBack(nil)
+        model.opened()
+        if hasPictures { try await waitUntil("the history") { reader.historySettingsReady && reader.historyEntries.count == pictures } }
+        try await settle()
+    }
+
+    func close() {
+        model.closed()
+        panel.orderOut(nil)
+        panel.contentView = nil
+        preparation.releaseAll()
+        board.releaseGlobally()
+        UserDefaults().removePersistentDomain(forName: suite)
+    }
+
+    func settle() async throws {
+        host.layoutSubtreeIfNeeded()
+        try await ReadingChecks.settle()
+        host.layoutSubtreeIfNeeded()
+    }
+
+    // MARK: What is there
+
+    /// SwiftUI keeps some rows that are gone, hidden, for later.
+    var rows: [RowMouseView] { views(in: host).filter { !$0.isHiddenOrHasHiddenAncestor } }
+    var field: SearchTextField? { views(in: host).first }
+    /// What the rows share. There is none without rows.
+    var mouse: ListMouse { rows[0].mouse }
+
+    private func views<T: NSView>(in view: NSView) -> [T] {
+        ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { views(in: $0) }
+    }
+
+    func row(_ title: String) throws -> RowMouseView {
+        host.layoutSubtreeIfNeeded()
+        guard let row = rows.first(where: { model.item($0.id)?.clip?.title.hasPrefix(title) == true }) else {
+            throw CheckFailure("No row \(title).")
+        }
+        return row
+    }
+
+    func pictureRow() throws -> RowMouseView {
+        guard let row = rows.first(where: { model.item($0.id)?.isImage == true }) else { throw CheckFailure("No picture row.") }
+        return row
+    }
+
+    func drawing(of row: RowMouseView) -> Data? {
+        let frame = row.convert(row.bounds, to: host)
+        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: frame) else { return nil }
+        host.cacheDisplay(in: frame, to: bitmap)
+        return bitmap.tiffRepresentation
+    }
+
+    func view(at point: CGPoint) -> NSView? { host.hitTest(host.superview?.convert(point, from: nil) ?? point) }
+
+    private var elements: [AnyObject] {
+        func all(_ element: AnyObject) -> [AnyObject] { [element] + (element.accessibilityChildren?() ?? []).flatMap { all($0 as AnyObject) } }
+        guard let list: NSScrollView = views(in: host).first(where: { $0.className.contains("HostingScrollView") }) else { return all(host) }
+        // SwiftUI scroll areas expose their contents by location rather than as accessibility children.
+        let area = panel.convertToScreen(list.convert(list.bounds, to: nil))
+        return all(host) + stride(from: area.maxY - 60, to: area.minY, by: -12).compactMap {
+            host.accessibilityHitTest(CGPoint(x: area.midX, y: $0)) as AnyObject?
+        }
+    }
+    /// What VoiceOver finds: texts and the names of buttons.
+    var spoken: [String] {
+        elements.compactMap { element in
+            let value: String? = element.accessibilityRole?() == .staticText ? element.accessibilityValue?() : nil
+            return value ?? element.accessibilityLabel?()
+        }
+    }
+    var values: [String] {
+        elements.compactMap { element in
+            let value: String? = element.accessibilityValue?()
+            return value
+        }
+    }
+
+    func press(_ name: String) async throws {
+        host.layoutSubtreeIfNeeded()
+        let button = elements.first { $0.accessibilityRole?() == .button && $0.accessibilityLabel?() == name }
+        guard button?.accessibilityPerformPress?() == true else { throw CheckFailure("Could not press \(name).") }
+        try await settle()
+    }
+
+    // MARK: Events for this window
+
+    func event(_ type: NSEvent.EventType, _ row: RowMouseView, x: CGFloat = 100, by distance: CGFloat = 0) throws -> NSEvent {
+        let point = row.convert(CGPoint(x: x, y: row.bounds.midY + distance), to: nil)
+        guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else {
+            throw CheckFailure("No mouse event.")
+        }
+        return event
+    }
+
+    func click(_ row: RowMouseView, wobble: CGFloat = 0) throws {
+        panel.sendEvent(try event(.leftMouseDown, row))
+        if wobble > 0 { panel.sendEvent(try event(.leftMouseDragged, row, by: wobble)) }
+        panel.sendEvent(try event(.leftMouseUp, row, by: wobble))
+    }
+
+    func press(_ row: RowMouseView, dragging distance: CGFloat, releasing: Bool = false) throws {
+        panel.sendEvent(try event(.leftMouseDown, row))
+        panel.sendEvent(try event(.leftMouseDragged, row, by: distance))
+        if releasing { panel.sendEvent(try event(.leftMouseUp, row, by: distance)) }
+    }
+
+    /// macOS tells a view itself that the pointer is over it.
+    func move(to row: RowMouseView, x: CGFloat) throws { row.mouseMoved(with: try event(.mouseMoved, row, x: x)) }
+
+    func key(_ code: UInt16, _ characters: String = "", _ flags: NSEvent.ModifierFlags = [], type: NSEvent.EventType = .keyDown) throws {
+        panel.sendEvent(try ListChecks.event(code, flags, characters, window: panel.windowNumber, type: type))
+    }
+
+    // MARK: Samples
+
+    private static func picture(_ number: Int) throws -> Data {
+        let view = Text("Harbour Ferries \(number)").font(.system(size: 40)).frame(width: 400, height: 240).background(.white)
+        guard let image = ImageRenderer(content: view).cgImage,
+              let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw CheckFailure("No picture.") }
+        return png
+    }
+
+    nonisolated private static func reading(_ text: String, _ pixels: CGImage) -> TextReading {
+        let width = CGFloat(pixels.width) / 2 / CGFloat(text.count)
+        let boxes = text.enumerated().map { letter in
+            letter.element.isWhitespace ? CGRect.null : CGRect(x: 20 + CGFloat(letter.offset) * width, y: 40, width: width, height: 30)
+        }
+        let line = TextReading.Line(text: text, boxes: boxes, bounds: CGRect(x: 20, y: 40, width: CGFloat(text.count) * width, height: 30),
+                                    direction: CGVector(dx: 1, dy: 0), wraps: false, paragraph: 0, selectable: true, start: 0)
+        return TextReading(size: CGSize(width: pixels.width, height: pixels.height), text: text, lines: [line], tables: [], links: [])
+    }
 }
