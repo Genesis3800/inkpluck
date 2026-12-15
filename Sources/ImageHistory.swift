@@ -80,6 +80,9 @@ final class ImageHistory {
         case capture(Capture)
         case copyImage(UUID, allowingSourceRemoval: Bool, entries: [HistoryEntry], limit: Int, isPaused: Bool, clipboardVersion: Int,
                        CheckedContinuation<CopyImageResult, any Error>)
+        case copyPicture(UUID, clipboardVersion: Int, CheckedContinuation<Bool, any Error>)
+        case pin(UUID, Double?, CheckedContinuation<Void, any Error>)
+        case ignore(HistoryClipboardVersion)
         case drain(@Sendable () -> Void)
         case change(HistoryChangePlan, HistoryClipboardVersion, clipboardWasDelivered: Bool, HistoryMoment, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case pause(Bool, HistoryClipboardVersion, UUID, CheckedContinuation<Void, any Error>)
@@ -88,7 +91,9 @@ final class ImageHistory {
 
     private enum Update: Sendable {
         case inserted(HistoryStore.Insertion)
-        case copyFinished(CopyImageResult, CheckedContinuation<CopyImageResult, any Error>)
+        case pinned(UUID, Double?, evicted: Set<UUID>)
+        /// Answers a request once the list shows what it changed.
+        case finished(@Sendable () -> Void)
         case initial(HistoryStore.Snapshot)
         case changed(HistoryChangePlan, HistoryStore.Snapshot, HistoryChangeOutcome, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case changeFailed(HistoryChangePlan, HistoryStore.Snapshot?, any Error, CheckedContinuation<HistoryChangeOutcome, any Error>)
@@ -111,7 +116,9 @@ final class ImageHistory {
         readings.onSaved = { [weak self] id, size in self?.recordSize(size, for: id) }
     }
 
-    func start(restoringAfterUpdate: Bool = false, entriesChanged: @escaping () -> Void) {
+    func start(restoringAfterUpdate: Bool = false, captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
+               onClip: @escaping (ClipCapture, Date) -> Void = { _, _ in }, isExcluded: @escaping () -> Bool = { false },
+               entriesChanged: @escaping () -> Void) {
         guard writer == nil else { return }
         let (stream, input) = AsyncStream<Command>.makeStream()
         let (updates, output) = AsyncStream<Update>.makeStream()
@@ -159,8 +166,30 @@ final class ImageHistory {
                         } else if case .copied(let insertion, _) = result {
                             output.yield(.inserted(insertion))
                         }
-                        output.yield(.copyFinished(response, completion))
+                        output.yield(.finished { completion.resume(returning: response) })
                     } catch { completion.resume(throwing: error) }
+                case .copyPicture(let id, let version, let completion):
+                    do {
+                        guard let png = try store.original(id),
+                              await Self.writeImage(png, to: boardName, ifVersion: version) == .written else {
+                            completion.resume(returning: false)
+                            continue
+                        }
+                        // The picture is on the clipboard, also if its new place can't be saved.
+                        if let entry = try? store.promote(id) { output.yield(.inserted(HistoryStore.Insertion(entry: entry))) }
+                        output.yield(.finished { completion.resume(returning: true) })
+                    } catch { completion.resume(throwing: error) }
+                case .pin(let id, let pin, let completion):
+                    do {
+                        output.yield(.pinned(id, pin, evicted: try store.setPin(pin, for: id)))
+                        output.yield(.finished { completion.resume() })
+                    } catch {
+                        // The list already shows the pin.
+                        if let current = try? await store.snapshot() { output.yield(.initial(current)) }
+                        output.yield(.finished { completion.resume(throwing: error) })
+                    }
+                case .ignore(let clipboard):
+                    try? store.ignore(clipboard)
                 case .change(let plan, let clipboard, let delivered, let date, let completion):
                     do {
                         let outcome = try store.apply(plan, clipboard: clipboard, clipboardWasDelivered: delivered, requestedAt: date)
@@ -197,8 +226,14 @@ final class ImageHistory {
                     updateReaderAndSearchEntries()
                     entriesChanged()
                     await search.refreshStorageUsage()
-                case .copyFinished(let outcome, let completion):
-                    completion.resume(returning: outcome)
+                case .pinned(let id, let pin, let evicted):
+                    // The list may have been read again before the pin was saved.
+                    showPin(pin, for: id)
+                    removeEntries(evicted)
+                    updateReaderAndSearchEntries()
+                    entriesChanged()
+                case .finished(let answer):
+                    answer()
                 case .changed(let plan, let index, let outcome, let completion):
                     publish(index, after: plan, outcome: outcome)
                     search.reloadIndex()
@@ -251,7 +286,8 @@ final class ImageHistory {
                                          submittedAt: .now)))
         }, onCopy: { [weak self] skipped in
             self?.skippedFromLastCopy = skipped
-        }, onAccessChange: { [weak self] access in self?.access = access })
+        }, onAccessChange: { [weak self] access in self?.access = access },
+           captureClip: captureClip, onClip: onClip, isExcluded: isExcluded)
         // Read the small preference record before the monitor's first synchronous check.
         // This also permits a launch immediately followed by Quit to flush a new clipboard image.
         do {
@@ -338,16 +374,19 @@ final class ImageHistory {
         guard let currentSize = try? store.currentSize(for: entry.id) else { return }
         updateSize(currentSize, for: entry.id)
         if let existing = entries.first(where: { $0.id == entry.id }), existing.date >= entry.date { return }
-        let retainedCount = entries.count > HistorySettings.imageLimits.upperBound ? entries.count : limit
+        let retainedCount = unpinnedCount > HistorySettings.imageLimits.upperBound ? unpinnedCount : limit
         entries.removeAll { $0.id == entry.id }
         entries.append(entry)
         entries.sort { HistoryStore.isNewer(($0.date, $0.id), than: ($1.date, $1.id)) }
         // Another copy may have freed a slot or raised the limit. Overflow then
         // means the sidebar is stale, not that its oldest row was evicted.
-        if entries.count > retainedCount, let indexed = try? store.indexedImageIDs() {
+        if unpinnedCount > retainedCount, let indexed = try? store.indexedImageIDs() {
             removeEntries(Set(entries.lazy.map(\.id)).subtracting(indexed))
         }
     }
+
+    /// How many images the limit counts.
+    var unpinnedCount: Int { entries.count { $0.pin == nil } }
 
     private func removeEntries(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
@@ -359,7 +398,9 @@ final class ImageHistory {
         }
     }
 
-    func plan(_ change: HistoryChange) -> HistoryChangePlan { change.plan(for: entries.map(\.id)) }
+    func plan(_ change: HistoryChange) -> HistoryChangePlan {
+        change.plan(for: entries.map(\.id), pinned: Set(entries.filter { $0.pin != nil }.map(\.id)))
+    }
 
     func apply(_ plan: HistoryChangePlan) async throws -> HistoryChangeOutcome {
         storageChangesInFlight += 1
@@ -371,7 +412,7 @@ final class ImageHistory {
         // from an owner that has claimed the pasteboard but not advertised its images yet.
         if case .clearCustom = plan.change { monitor?.checkNow() }
         let version = HistoryClipboardVersion(pasteboard)
-        let delivered = monitor?.deliveredVersion == version.version
+        let delivered = monitor?.settled?.version == version.version
         return try await send { .change(plan, version, clipboardWasDelivered: delivered, .now, $0) }
     }
 
@@ -430,6 +471,11 @@ final class ImageHistory {
             monitor.checkNow()
             monitor.stop()
             quitting.request()
+            // The next launch finds the same copy on the clipboard. A text that was deleted, or a copy from an excluded app,
+            // would come in then. Pictures are looked at again, as files still waiting to be read are skipped now.
+            if let settled = monitor.settled, !settled.hasPictures, settled.version == pasteboard.changeCount {
+                commands?.yield(.ignore(HistoryClipboardVersion(pasteboard, version: settled.version)))
+            }
             self.monitor = nil
             commands?.finish()
             commands = nil
@@ -476,6 +522,23 @@ final class ImageHistory {
         }
     }
 
+    /// Puts the saved picture on the clipboard and moves it to the top. Returns false if it has left history, or if something
+    /// else was copied meanwhile.
+    func copyPicture(_ id: UUID) async throws -> Bool {
+        monitor?.checkNow()
+        return try await send { .copyPicture(id, clipboardVersion: pasteboard.changeCount, $0) }
+    }
+
+    func setPin(_ pin: Double?, for id: UUID) async throws {
+        // At once, so that the next pin gets a place of its own.
+        showPin(pin, for: id)
+        try await send { .pin(id, pin, $0) }
+    }
+
+    private func showPin(_ pin: Double?, for id: UUID) {
+        if let position = entries.firstIndex(where: { $0.id == id }) { entries[position].pin = pin }
+    }
+
     /// Queues a command for the writer, or throws CancellationError once the writer has stopped.
     private func send<Value>(function: String = #function,
                              _ command: (CheckedContinuation<Value, any Error>) -> Command) async throws -> Value {
@@ -490,6 +553,8 @@ final class ImageHistory {
     func pixelsPerPoint(for id: UUID) async -> Double { await store.pixelsPerPoint(for: id) }
 
     func image(for id: UUID) async throws -> CGImage { try await store.image(for: id) }
+    func savePicture(_ id: UUID, to url: URL) async throws { try await store.saveOriginal(id, to: url) }
+    func transcript(of id: UUID) async -> String? { await store.transcript(of: id) }
     func readingEstimate(for id: UUID) -> Double { store.readingEstimate(for: id) }
 
     func draft(for id: UUID) -> SavedSelection {

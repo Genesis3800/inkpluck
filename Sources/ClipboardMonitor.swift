@@ -17,10 +17,17 @@ final class ClipboardMonitor {
     private let onImage: (Int, ImageImport.Input) -> Void
     private let onCopy: (_ skipped: Int) -> Void
     private let onAccessChange: (NSPasteboard.AccessBehavior) -> Void
+    /// Reads a copied text or files.
+    private let captureClip: (NSPasteboard) -> ClipCapture?
+    private let onClip: (ClipCapture, Date) -> Void
+    /// Whether the app in front is one whose copies are never saved.
+    private let isExcluded: () -> Bool
     private var polling: Task<Void, Never>?
     private var previousAccess: NSPasteboard.AccessBehavior?
+    private var seenVersion: Int?
     private var examinedVersion: Int?
-    private(set) var deliveredVersion: Int?
+    /// The copy that was delivered, or left out because of the app it came from. It is never read again.
+    private(set) var settled: (version: Int, hasPictures: Bool)?
     private var checking = false
     var paused = false
     var suspendedForUpdate = false
@@ -31,17 +38,23 @@ final class ClipboardMonitor {
         pasteboard: NSPasteboard,
         onImage: @escaping (Int, ImageImport.Input) -> Void,
         onCopy: @escaping (_ skipped: Int) -> Void,
-        onAccessChange: @escaping (NSPasteboard.AccessBehavior) -> Void
+        onAccessChange: @escaping (NSPasteboard.AccessBehavior) -> Void,
+        captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
+        onClip: @escaping (ClipCapture, Date) -> Void = { _, _ in },
+        isExcluded: @escaping () -> Bool = { false }
     ) {
         self.pasteboard = pasteboard
         self.onImage = onImage
         self.onCopy = onCopy
         self.onAccessChange = onAccessChange
+        self.captureClip = captureClip
+        self.onClip = onClip
+        self.isExcluded = isExcluded
     }
 
     func start() {
         guard polling == nil else { return }
-        polling = Task(name: "Watch for copied images") { [weak self] in
+        polling = Task(name: "Watch for copies") { [weak self] in
             while self != nil {
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
                 guard !Task.isCancelled else { return }
@@ -57,9 +70,16 @@ final class ClipboardMonitor {
     }
 
     func checkNow() {
-        guard !checking, !suspendedForUpdate else { return }
+        guard !checking else { return }
         checking = true
         defer { checking = false }
+        let version = pasteboard.changeCount
+        if version != seenVersion {
+            seenVersion = version
+            // The app that copied is still in front. It may not be once the copy can be read.
+            if isExcluded() { settled = (version, hasPictures: false) }
+        }
+        guard !suspendedForUpdate else { return }
         let access = pasteboard.accessBehavior
         if access != previousAccess {
             previousAccess = access
@@ -69,15 +89,20 @@ final class ClipboardMonitor {
         // A first programmatic read of an image establishes the app's entry in System Settings.
         // Once the user has chosen Ask, background polling must not repeatedly prompt.
         guard !paused, access == .alwaysAllow || access == .default else { return }
-        let version = pasteboard.changeCount
-        guard version != examinedVersion, version != deliveredVersion else { return }
+        guard version != examinedVersion, version != settled?.version else { return }
         if let ignoredVersion, ignoredVersion == HistoryClipboardVersion(pasteboard, version: version) { return }
         // An owner may have cleared the pasteboard but not yet advertised its new representations.
         guard pasteboard.types?.isEmpty == false else { return }
         examinedVersion = version
+        guard !ImageImport.isPrivate(pasteboard) else { return }
         let (inputs, skipped) = ImageImport.historyInputs(from: pasteboard, limit: min(Self.batchLimit, historyLimit))
-        guard !inputs.isEmpty, pasteboard.changeCount == version else { return }
-        deliveredVersion = version
+        let clip = captureClip(pasteboard)
+        guard clip != nil || !inputs.isEmpty else { return }
+        // Reading can take a moment. A newer copy waits for the next check, and one marked private meanwhile isn't saved.
+        guard pasteboard.changeCount == version, !ImageImport.isPrivate(pasteboard) else { return }
+        settled = (version, hasPictures: !inputs.isEmpty)
+        if let clip { onClip(clip, Date()) }
+        guard !inputs.isEmpty else { return }
         onCopy(skipped)
         // History puts new captures at the top. Deliver the first copied item last.
         for input in inputs.reversed() { onImage(version, input) }

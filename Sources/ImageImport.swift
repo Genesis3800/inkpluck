@@ -39,7 +39,7 @@ enum ImageImport {
 
     /// A copy marked private or temporary is never saved, also when the mark arrives while its images are read.
     @MainActor
-    private static func isPrivate(_ pasteboard: NSPasteboard) -> Bool {
+    static func isPrivate(_ pasteboard: NSPasteboard) -> Bool {
         (pasteboard.types ?? []).contains { excludedTypes.contains($0.rawValue) } ||
             containsPrivateItem(pasteboard.pasteboardItems ?? [])
     }

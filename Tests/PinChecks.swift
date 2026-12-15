@@ -1,6 +1,583 @@
 import AppKit
-import SwiftUI
 
+/// The picture side of the list: pins and limits, copying, deleting, and the monitor that collects pictures, texts and files.
+/// Stand-in readers answer at once.
+@MainActor
 enum PinChecks {
-    @MainActor static func run(directory: URL) async throws {}
+    static func run(directory: URL) async throws {
+        try await checkLimits(directory.appending(path: "limits"))
+        try await checkLargestLimit(directory.appending(path: "largest"))
+        try await checkTwoStores(directory.appending(path: "two-stores"))
+        try await checkOldFormat(directory.appending(path: "old-format"))
+        try await checkCopyPicture(directory.appending(path: "copy"))
+        try await checkSavingAndText(directory.appending(path: "save"))
+        try await checkRemoval(directory.appending(path: "remove"))
+        try checkMonitor(directory.appending(path: "files"))
+        try checkExcludedApps()
+        try await checkPausesAndRestarts(directory.appending(path: "collect"))
+        try await checkOwnCopies(directory.appending(path: "own"))
+    }
+
+    nonisolated private static let words = "HARBOUR FERRIES"
+    private static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+
+    private static func makeModel(_ directory: URL, _ board: NSPasteboard) -> PanelModel {
+        let readers = TextReaders(document: { pixels in
+            TextReading(size: CGSize(width: pixels.width, height: pixels.height), text: words, lines: [], tables: [], links: [])
+        }, liveText: nil, clock: SystemReadingClock())
+        let prepared = ReaderReadiness.Steps(losesText: { false }, discardPreparation: {}, currentBuild: { ReadingStage.build },
+                                             rememberedBuild: { ReadingStage.build }, remember: { _ in })
+        return PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), readers: readers, preparation: prepared)
+    }
+
+    private static func started(_ directory: URL, _ board: NSPasteboard) async throws -> PanelModel {
+        let model = makeModel(directory, board)
+        model.startHistory()
+        try await waitUntil("history ready") { model.historySettingsReady }
+        return model
+    }
+
+    /// Saves pictures with different pixels, oldest first.
+    private static func seed(_ count: Int, in directory: URL) async throws -> [UUID] {
+        let store = HistoryStore(directory: directory)
+        var ids: [UUID] = []
+        for number in 0..<count {
+            let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: number)))
+            guard let entry = try await store.insert(pixels, at: Date(timeIntervalSinceReferenceDate: Double(1_000 + number))) else {
+                throw CheckFailure("Could not save a picture.")
+            }
+            ids.append(entry.id)
+        }
+        return ids
+    }
+
+    private static func copyPicture(_ number: Int, to board: NSPasteboard) throws {
+        board.clearContents()
+        guard board.setData(try ReadingStage.picture(number: number), forType: .png) else { throw CheckFailure("Could not copy a picture.") }
+    }
+
+    private static func copyText(_ text: String, to board: NSPasteboard) {
+        board.clearContents()
+        board.setString(text, forType: .string)
+    }
+
+    /// Copies a picture that isn't in history and returns its ID there.
+    private static func collect(_ number: Int, in model: PanelModel, from board: NSPasteboard) async throws -> UUID {
+        let known = Set(model.historyEntries.map(\.id))
+        try copyPicture(number, to: board)
+        try await waitUntil("picture \(number)") { model.historyEntries.first.map { !known.contains($0.id) } == true }
+        return model.historyEntries[0].id
+    }
+
+    private static func texts(_ board: NSPasteboard) -> ClipCapture? { board.string(forType: .string).map { .text($0) } }
+
+    private static func png(_ id: UUID, in directory: URL) throws -> Data {
+        try Data(contentsOf: directory.appending(path: "entry-\(id)/image.png"))
+    }
+
+    private static func isOnDisk(_ id: UUID, in directory: URL) -> Bool {
+        FileManager.default.fileExists(atPath: directory.appending(path: "entry-\(id)").path)
+    }
+
+    // MARK: Pins
+
+    private static func checkLimits(_ directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let ids = try await seed(4, in: directory)
+        let store = HistoryStore(directory: directory)
+        let model = try await started(directory, board)
+        func checkList(_ condition: Bool, _ message: String) async throws {
+            let saved = try await store.snapshot().entries
+            let agrees = saved.elementsEqual(model.historyEntries) { $0.id == $1.id && $0.pin == $1.pin && $0.date == $1.date }
+            try check(condition && agrees, message)
+        }
+        await model.requestImageLimit(4)
+        await model.pinImage(ids[0], at: 2.5)
+        try await checkList(model.historyEntries.map(\.pin) == [nil, nil, nil, 2.5], "A pin is shown and saved with its place")
+
+        let fourth = try await collect(4, in: model, from: board)
+        try await checkList(model.historyEntries.map(\.id) == [fourth, ids[3], ids[2], ids[1], ids[0]],
+                  "A pinned picture doesn't use up the limit, so a new copy removes nothing")
+        let fifth = try await collect(5, in: model, from: board)
+        try await checkList(model.historyEntries.map(\.id) == [fifth, fourth, ids[3], ids[2], ids[0]],
+                  "At the limit a new copy removes the oldest picture that isn't pinned, though the pinned one is older")
+
+        await model.requestImageLimit(2)
+        try check(model.storageConfirmation?.plan.affectedIDs == [ids[2], ids[3]], "Lowering the limit offers to remove only unpinned pictures")
+        await model.confirmStorageChange()
+        try await checkList(model.historyEntries.map(\.id) == [fifth, fourth, ids[0]] && model.imageLimit == 2,
+                  "Lowering the limit keeps the pinned picture on top of the new limit")
+
+        await model.requestImageLimit(1)
+        try HistoryStore(directory: directory).setPin(3, for: fourth)
+        await model.confirmStorageChange()
+        try check(model.storageConfirmation == nil && model.imageLimit == 1 && model.historyEntries.map(\.id) == [fifth, fourth, ids[0]],
+                  "A picture pinned while a lower limit waits for confirmation is kept")
+
+        try copyPicture(0, to: board)
+        try await waitUntil("pinned picture copied again") { model.historyEntries.first?.id == ids[0] }
+        try await checkList(model.historyEntries.map(\.pin) == [2.5, nil, 3], "Copying a pinned picture again keeps its pin")
+
+        try check(!(await model.copyImage(ids[0])), "Duplicating a pinned picture at a limit of one asks nothing, as the original stays")
+        let copy = model.historyEntries[0]
+        try await checkList(copy.pin == nil && Set(model.historyEntries.map(\.id)) == [copy.id, ids[0], fourth],
+                  "The duplicate isn't pinned and takes the place of the unpinned picture")
+        try check(await model.copyImage(copy.id), "Duplicating the only unpinned picture at a limit of one asks first")
+
+        await model.pinImage(ids[0], at: nil)
+        try await checkList(model.historyEntries.count == 3, "Unpinning alone removes nothing")
+        let sixth = try await collect(6, in: model, from: board)
+        try await checkList(model.historyEntries.map(\.id) == [sixth, fourth], "An unpinned picture counts again at the next copy")
+
+        await model.requestClearHistory()
+        try check(model.storageConfirmation?.removedCount == 2, "Clear History counts pinned pictures too")
+        await model.confirmStorageChange()
+        try check(model.historyEntries.isEmpty && !isOnDisk(fourth, in: directory), "Clear History removes pinned pictures")
+        await model.finishHistory()
+    }
+
+    private static func checkLargestLimit(_ directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: 0)))
+        let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 501, limit: 499)
+        let store = HistoryStore(directory: directory)
+        try store.setPin(1, for: ids[0])
+        try store.setPin(2, for: ids[1])
+        let model = try await started(directory, board)
+        try check(!model.needsHistoryTrim, "Pinned pictures on top of the largest limit need no trim")
+        _ = try await collect(1, in: model, from: board)
+        let replaced = try await store.snapshot()
+        try check(model.historyEntries.count == 501 && !model.historyEntries.contains { $0.id == ids[2] } &&
+                  replaced.entries.map(\.id) == model.historyEntries.map(\.id),
+                  "At the largest limit a copy still replaces the oldest unpinned picture")
+        await model.pinImage(ids[0], at: nil)
+        try check(!model.needsHistoryTrim && model.historyEntries.count == 500, "Unpinning at the largest limit leaves no picture too many")
+        _ = try await collect(2, in: model, from: board)
+        try check(model.historyEntries.count == 500, "New copies are still collected after unpinning at the largest limit")
+        await model.finishHistory()
+    }
+
+    private static func checkTwoStores(_ directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let ids = try await seed(2, in: directory)
+        let model = try await started(directory, board)
+        await model.requestImageLimit(2)
+        // Another running copy pins the oldest picture. This one hasn't heard of it.
+        let other = HistoryStore(directory: directory)
+        try other.setPin(5, for: ids[0])
+        let second = try await collect(2, in: model, from: board)
+        let third = try await collect(3, in: model, from: board)
+        let saved = try await other.snapshot()
+        try check(model.historyEntries.map(\.id) == [third, second, ids[0]] && saved.entries.map(\.id) == [third, second, ids[0]],
+                  "A picture that another running copy pinned is kept on disk and in the list")
+        _ = await model.copyImage(third)
+        try check(model.historyEntries.first { $0.id == ids[0] }?.pin == 5, "A list that missed a pin catches up at the next change")
+        await model.finishHistory()
+
+        let reopened = try await started(directory, board)
+        try check(reopened.historyEntries.compactMap(\.pin) == [5], "Pins survive a restart")
+        let pins = [(third, 3.0), (ids[0], 4)].map { id, pin in Task.immediate { await reopened.pinImage(id, at: pin) } }
+        try check(Set(reopened.historyEntries.compactMap(\.pin)) == [3, 4], "Two pins in a row both show before either is saved")
+        for pin in pins { await pin.value }
+        let index = directory.appending(path: "index.json")
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: index.path)
+        await reopened.pinImage(third, at: nil)
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: index.path)
+        try check(reopened.historyEntries.first { $0.id == third }?.pin == 3 && reopened.notice?.hasPrefix("Couldn’t unpin this image.") == true,
+                  "A pin that can't be removed on disk stays in the list too, with a message")
+        await reopened.finishHistory()
+    }
+
+    /// The index as Inkpluck 1.0.0 reads and writes it.
+    private struct OldIndex: Codable {
+        struct Record: Codable {
+            let id: UUID
+            var date: Date
+            let fingerprint: String
+        }
+        var entries: [Record]
+        var activeID: UUID?
+        var preferences: HistorySettings?
+    }
+
+    private static func checkOldFormat(_ directory: URL) async throws {
+        let ids = try await seed(3, in: directory)
+        let index = directory.appending(path: "index.json")
+        let before = try JSONDecoder().decode(OldIndex.self, from: Data(contentsOf: index))
+        let store = HistoryStore(directory: directory)
+        try store.setPin(-1, for: ids[1])
+        let records = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any]
+        let keys = (records?["entries"] as? [[String: Any]])?.map { Set($0.keys) }
+        let old: Set = ["id", "date", "fingerprint"]
+        try check(keys == [old, old.union(["pin"]), old], "Only a pinned picture's record differs from the old format")
+
+        // 1.0.0 opens the index, and writes it again without the pin.
+        let opened = try JSONDecoder().decode(OldIndex.self, from: Data(contentsOf: index))
+        try check(opened.entries.map(\.id) == before.entries.map(\.id) &&
+                  opened.entries.map(\.fingerprint) == before.entries.map(\.fingerprint),
+                  "Inkpluck 1.0.0 can read an index with a pin")
+        try JSONEncoder().encode(opened).write(to: index, options: .atomic)
+        let returned = try await store.snapshot()
+        try check(returned.entries.map(\.id) == ids.reversed() && returned.entries.allSatisfy { $0.pin == nil },
+                  "An index rewritten by 1.0.0 keeps every picture and has lost only the pin")
+        try store.setPin(4, for: ids[0])
+        try check((try await store.snapshot()).entries.map(\.pin) == [nil, nil, 4], "Pictures from an old index can be pinned")
+    }
+
+    // MARK: Copying, saving and deleting
+
+    private static func checkCopyPicture(_ directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let ids = try await seed(3, in: directory)
+        let store = HistoryStore(directory: directory)
+        let model = try await started(directory, board)
+        await model.pinImage(ids[0], at: 1)
+        let start = Date()
+        let original = try png(ids[0], in: directory)
+        try check(await model.copyPicture(ids[0]), "Copying a saved picture succeeds")
+        try check(board.data(forType: .png) == original && board.types?.contains(ImageImport.historyCopyType) == true,
+                  "The clipboard holds the saved PNG itself, marked as Inkpluck's own copy")
+        let moved = model.historyEntries[0]
+        let saved = try await store.snapshot()
+        try check(moved.id == ids[0] && moved.pin == 1 && moved.date >= start && moved.date <= Date() &&
+                  model.historyEntries.map(\.id) == [ids[0], ids[2], ids[1]] &&
+                  saved.entries.map(\.id) == model.historyEntries.map(\.id) && saved.entries[0].date == moved.date,
+                  "A copied picture moves to the top with the current date, on disk too, and keeps its pin")
+
+        // A picture saved before the clock was set back.
+        let future = Date(timeIntervalSinceNow: 3_600)
+        _ = try await store.insert(ImageImport.decode(.bytes(ReadingStage.picture(number: 1))), at: future)
+        let onTop = await model.copyPicture(ids[2])
+        let order = try await store.snapshot().entries.map(\.id)
+        try check(onTop && order == [ids[2], ids[1], ids[0]], "A copied picture goes above one whose date is in the future")
+
+        let overtaken = Task.immediate { await model.copyPicture(ids[1]) }
+        copyText("newer text", to: board)
+        let version = board.changeCount
+        let overwritten = await overtaken.value
+        let unchanged = try await store.snapshot().entries.map(\.id)
+        try check(!overwritten && board.changeCount == version && board.string(forType: .string) == "newer text" && unchanged == order,
+                  "Something copied meanwhile stays on the clipboard, and the picture keeps its place")
+
+        // Quitting right after a copy.
+        let last = Task.immediate { await model.copyPicture(ids[1]) }
+        await model.finishHistory()
+        let finished = await last.value
+        let newest = try await store.snapshot().entries[0]
+        try check(finished && board.data(forType: .png) == png(ids[1], in: directory) && newest.id == ids[1],
+                  "Quitting right after still copies the picture and saves its place")
+
+        let restarted = try await started(directory, board)
+        try await ReadingChecks.settle(0.5)
+        try check(restarted.historyEntries.count == 3 && restarted.historyEntries.first?.id == ids[1],
+                  "A picture copied from history never gets a second entry, also after a restart")
+        await restarted.removeImages([ids[1]])
+        let untouched = board.changeCount
+        let copiedGone = await restarted.copyPicture(ids[1])
+        try check(!copiedGone && board.changeCount == untouched, "A picture that is gone can't be copied")
+        await restarted.finishHistory()
+    }
+
+    private static func checkSavingAndText(_ directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let ids = try await seed(2, in: directory)
+        let store = HistoryStore(directory: directory)
+        // An earlier build left only a search row for this one.
+        _ = try store.saveTranscript("Studio   Lease", for: ids[0])
+        let model = try await started(directory, board)
+        try await waitUntil("saved reading") { if case .reading? = try? store.savedReading(for: ids[1]) { true } else { false } }
+        let texts = (await model.transcript(of: ids[1]), await model.transcript(of: ids[0]), await model.transcript(of: UUID()))
+        try check(texts.0 == words, "A picture's text comes from its saved reading, as printed")
+        try check(texts.1 == "studio lease", "Without a saved reading the text comes from the search index")
+        try check(texts.2 == nil, "A picture that was never read has no text")
+
+        let target = directory.deletingLastPathComponent().appending(path: "saved.png")
+        try Data("older file".utf8).write(to: target)
+        try await model.savePicture(ids[0], to: target)
+        try check(try Data(contentsOf: target) == png(ids[0], in: directory), "Save Image writes the saved PNG over the file that was there")
+        await model.removeImages([ids[0]])
+        var refused = false
+        do { try await model.savePicture(ids[0], to: target) } catch { refused = true }
+        try check(refused && FileManager.default.fileExists(atPath: target.path), "Saving a picture that is gone fails and leaves the file alone")
+        await model.finishHistory()
+    }
+
+    private static func checkRemoval(_ directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var ids = try await seed(5, in: directory)
+        let model = try await started(directory, board)
+        model.opensImagesItself = false
+        ids.append(try await collect(5, in: model, from: board))
+        await model.pinImage(ids[0], at: 1)
+        model.opened()
+        model.selectHistory(ids[0])
+        try await waitUntil("open picture") { model.activeHistoryID == ids[0] && model.result != nil }
+
+        // Two removals at once: neither waits for a confirmation or drops the other.
+        let removals = [ids[0], ids[1]].map { id in Task.immediate { await model.removeImages([id]) } }
+        for removal in removals { await removal.value }
+        try check(Set(model.historyEntries.map(\.id)) == Set(ids[2...]) && model.storageConfirmation == nil &&
+                  !isOnDisk(ids[0], in: directory) && !isOnDisk(ids[1], in: directory),
+                  "Deleting removes a picture and its files without asking, pinned or not, also two in a row")
+        try check(model.result == nil && model.activeHistoryID == nil, "A deleted picture closes in the reader")
+
+        let gone = HistoryChange.clearCustom(1...1).plan(for: [ids[2]])
+        _ = try HistoryStore(directory: directory).apply(gone, clipboard: HistoryClipboardVersion(board), requestedAt: .now)
+        await model.removeImages([ids[2], ids[3]])
+        try check(Set(model.historyEntries.map(\.id)) == [ids[4], ids[5]] && !isOnDisk(ids[3], in: directory) && model.notice == nil,
+                  "Deleting two pictures still removes one after another running copy removed the other")
+
+        // The picture on the clipboard is deleted, and Inkpluck quits before the writer gets to it.
+        let removal = Task.immediate { await model.removeImages([ids[5]]) }
+        await model.finishHistory()
+        await removal.value
+        try check(!isOnDisk(ids[5], in: directory), "Quitting right after deleting still removes the picture")
+        let restarted = try await started(directory, board)
+        try await ReadingChecks.settle(0.5)
+        try check(restarted.historyEntries.map(\.id) == [ids[4]],
+                  "A deleted picture that is still on the clipboard doesn't come back at the next launch")
+        await restarted.finishHistory()
+    }
+
+    // MARK: The clipboard monitor
+
+    /// What a monitor delivered from its own clipboard.
+    @MainActor
+    private final class Collector {
+        let board = NSPasteboard.withUniqueName()
+        var events: [String] = []
+        var reads = 0
+        var isExcluded = false
+        var whileReading: () -> Void = {}
+        private(set) var monitor: ClipboardMonitor!
+
+        init() {
+            monitor = ClipboardMonitor(pasteboard: board, onImage: { [unowned self] _, _ in events.append("picture") }, onCopy: { _ in },
+                                       onAccessChange: { _ in }, captureClip: { [unowned self] board in
+                reads += 1
+                defer { whileReading() }
+                let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+                return files.isEmpty ? texts(board) : .files(files)
+            }, onClip: { [unowned self] clip, _ in
+                switch clip {
+                case .text(let text, _, _): events.append(text)
+                case .files(let files): events.append("\(files.count) files")
+                }
+            }, isExcluded: { [unowned self] in isExcluded })
+        }
+
+        /// Checks the clipboard now and returns what that delivered.
+        func check() -> [String] {
+            defer { events = [] }
+            monitor.checkNow()
+            return events
+        }
+    }
+
+    private static func checkMonitor(_ directory: URL) throws {
+        let collector = Collector()
+        let board = collector.board
+        defer { board.releaseGlobally() }
+        copyText("Harbour Ferries", to: board)
+        let delivered = collector.check()
+        try check(delivered == ["Harbour Ferries"] && collector.check().isEmpty && collector.reads == 1,
+                  "A copied text is delivered once and read once, however often the clipboard is checked")
+        switch board.accessBehavior {
+        case .default, .alwaysAllow: collector.monitor.requestAccess()
+        default: throw CheckFailure("macOS restricts this check's own clipboard.")
+        }
+        try check(collector.events.isEmpty, "Looking at the clipboard anew after a change of access doesn't deliver the same text twice")
+
+        try copyPicture(1, to: board)
+        try check(collector.check() == ["picture"], "A copied picture is delivered without a clip")
+        let item = NSPasteboardItem()
+        item.setString("caption", forType: .string)
+        item.setData(try ReadingStage.picture(number: 2), forType: .png)
+        board.clearContents()
+        board.writeObjects([item])
+        try check(collector.check() == ["caption", "picture"],
+                  "One copy can deliver a text and a picture, the picture last so that it is the newest")
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let files = try (1...2).map { number in
+            let url = directory.appending(path: "photo-\(number).png")
+            try ReadingStage.picture(number: number).write(to: url)
+            return url
+        }
+        board.clearContents()
+        board.writeObjects(files as [NSURL])
+        try check(collector.check() == ["2 files", "picture", "picture"], "Copied picture files are delivered as files and as pictures")
+
+        let reads = collector.reads
+        copyText("private", to: board)
+        board.setData(Data(), forType: concealed)
+        try check(collector.check().isEmpty && collector.reads == reads, "A private copy isn't even read")
+        collector.whileReading = {
+            board.addTypes([concealed], owner: nil)
+            board.setData(Data(), forType: concealed)
+        }
+        board.clearContents()
+        board.writeObjects([copy(of: item)])
+        try check(collector.check().isEmpty, "A copy marked private while it is read delivers neither its text nor its picture")
+        collector.whileReading = { copyText("newer", to: board) }
+        copyText("older", to: board)
+        let overtaken = collector.check()
+        collector.whileReading = {}
+        try check(overtaken.isEmpty && collector.check() == ["newer"], "A text replaced while it is read isn't delivered, and the newer one is")
+
+        collector.monitor.paused = true
+        copyText("while paused", to: board)
+        try check(collector.check().isEmpty, "A paused monitor delivers no text")
+        collector.monitor.paused = false
+        collector.monitor.ignoredVersion = HistoryClipboardVersion(board)
+        try check(collector.check().isEmpty, "An ignored copy delivers no text")
+        collector.monitor.suspendedForUpdate = true
+        copyText("during an update", to: board)
+        let suspended = collector.check()
+        collector.monitor.suspendedForUpdate = false
+        try check(suspended.isEmpty && collector.check() == ["during an update"], "A text copied during an update is delivered afterwards")
+    }
+
+    private static func copy(of item: NSPasteboardItem) -> NSPasteboardItem {
+        let copy = NSPasteboardItem()
+        for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
+        return copy
+    }
+
+    private static func checkExcludedApps() throws {
+        let collector = Collector()
+        let board = collector.board
+        defer { board.releaseGlobally() }
+        // The app claims the clipboard first and puts the copy on it once the user is in another app.
+        collector.isExcluded = true
+        board.clearContents()
+        let claimed = collector.check()
+        collector.isExcluded = false
+        board.setString("secret", forType: .string)
+        board.setData(try ReadingStage.picture(number: 1), forType: .png)
+        try check(claimed.isEmpty && collector.check().isEmpty && collector.reads == 0,
+                  "A copy made while an excluded app is in front is never read, also after switching to another app")
+        collector.monitor.requestAccess()
+        try check(collector.events.isEmpty && collector.reads == 0, "A change of access doesn't bring back a copy from an excluded app")
+        copyText("ordinary", to: board)
+        try check(collector.check() == ["ordinary"], "The next copy from another app is delivered")
+
+        collector.monitor.suspendedForUpdate = true
+        collector.isExcluded = true
+        copyText("secret during an update", to: board)
+        let suspended = collector.check()
+        collector.isExcluded = false
+        collector.monitor.suspendedForUpdate = false
+        try check(suspended.isEmpty && collector.check().isEmpty, "A copy from an excluded app during an update stays out afterwards")
+    }
+
+    /// The app's connections, with the texts that arrived.
+    @MainActor
+    private final class Connection {
+        private(set) var texts: [String] = []
+        private(set) var dates: [Date] = []
+        var isExcluded = false
+
+        func connect(_ model: PanelModel) {
+            model.captureClip = { PinChecks.texts($0) }
+            model.onClip = { [unowned self] clip, date in
+                if case .text(let text, _, _) = clip { texts.append(text) }
+                dates.append(date)
+            }
+            model.isExcluded = { [unowned self] in isExcluded }
+        }
+    }
+
+    private static func checkPausesAndRestarts(_ directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let app = Connection()
+        copyText("before launch", to: board)
+        let model = makeModel(directory, board)
+        app.connect(model)
+        model.startHistory()
+        try check(app.texts == ["before launch"], "A text copied before the first launch is collected at once")
+        try await waitUntil("history ready") { model.historySettingsReady }
+        await model.setAutomaticCollection(false)
+        copyText("while paused", to: board)
+        try await ReadingChecks.settle(0.5)
+        await model.setAutomaticCollection(true)
+        try await ReadingChecks.settle(0.5)
+        copyText("after resuming", to: board)
+        try await waitUntil("text after resuming") { app.texts.last == "after resuming" }
+        try check(app.texts == ["before launch", "after resuming"] && app.dates[1].timeIntervalSinceNow > -5,
+                  "Texts copied while paused stay out after resuming")
+
+        let picture = try await collect(0, in: model, from: board)
+        copyText("cleared", to: board)
+        await model.requestClearHistory()
+        await model.confirmStorageChange()
+        try await ReadingChecks.settle(0.5)
+        try check(model.historyEntries.isEmpty && !isOnDisk(picture, in: directory), "Clearing removes the picture")
+        copyText("last text", to: board)
+        try await waitUntil("text after clearing") { app.texts.last == "last text" }
+        await model.finishHistory()
+
+        // The user may have deleted that text from the list.
+        let restarted = makeModel(directory, board)
+        let again = Connection()
+        restarted.startHistory()
+        again.connect(restarted)
+        try await waitUntil("restart") { restarted.historySettingsReady }
+        try await ReadingChecks.settle(0.5)
+        try check(again.texts.isEmpty, "A text that was collected before quitting isn't collected again at the next launch")
+        copyText("new text", to: board)
+        try await waitUntil("new text") { again.texts == ["new text"] }
+        try check(true, "The app can connect its list after the monitor has started")
+
+        again.isExcluded = true
+        try copyPicture(1, to: board)
+        try await ReadingChecks.settle(0.5)
+        await restarted.finishHistory()
+        let third = try await started(directory, board)
+        try await ReadingChecks.settle(0.5)
+        try check(restarted.historyEntries.isEmpty && third.historyEntries.isEmpty,
+                  "A picture copied in an excluded app isn't saved, also not at the next launch")
+
+        let installing = Connection()
+        installing.connect(third)
+        try await third.finishEditingForUpdate()
+        copyText("while installing", to: board)
+        try await ReadingChecks.settle(0.5)
+        let during = installing.texts
+        third.resumeAfterFailedUpdate()
+        try check(during.isEmpty && installing.texts == ["while installing"], "A text copied while an update installs waits until that is over")
+        await third.finishHistory()
+    }
+
+    private static func checkOwnCopies(_ directory: URL) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let ids = try await seed(2, in: directory)
+        let app = Connection()
+        let model = makeModel(directory, board)
+        app.connect(model)
+        model.opensImagesItself = false
+        model.startHistory()
+        try await waitUntil("history ready") { model.historySettingsReady }
+        model.opened()
+        model.selectHistory(ids[0])
+        try await waitUntil("picture's text") { model.activeHistoryID == ids[0] && model.canCopyAll }
+        model.copy(all: true)
+        try await waitUntil("text from the reader") { !app.texts.isEmpty }
+        try check(app.texts == [words] && model.historyEntries.map(\.id) == [ids[1], ids[0]],
+                  "Text copied from the reader is collected like any other")
+        try check(await model.copyPicture(ids[0]), "The picture is copied too")
+        let date = model.historyEntries[0].date
+        try await ReadingChecks.settle(0.5)
+        try check(app.texts == [words] && model.historyEntries.map(\.id) == [ids[0], ids[1]] && model.historyEntries[0].date == date,
+                  "A picture copied from history comes back neither as a text nor as a picture")
+        await model.finishHistory()
+    }
 }

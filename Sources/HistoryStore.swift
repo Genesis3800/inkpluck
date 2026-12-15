@@ -3,6 +3,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
+import SQLite3
 import Synchronization
 import UniformTypeIdentifiers
 
@@ -111,7 +112,8 @@ struct SavedSelection: Codable, Sendable {
 enum HistoryChange: Equatable, Sendable {
     case limit(Int), clearCustom(ClosedRange<Int>), clear
 
-    func plan(for orderedIDs: [UUID]) -> HistoryChangePlan {
+    /// A limit leaves pinned images alone. Clearing doesn't.
+    func plan(for orderedIDs: [UUID], pinned: Set<UUID> = []) -> HistoryChangePlan {
         switch self {
         case .clear: return HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs))
         case .clearCustom(let numbers):
@@ -119,7 +121,9 @@ enum HistoryChange: Equatable, Sendable {
                 return HistoryChangePlan(change: self, affectedIDs: [])
             }
             return HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs[(numbers.lowerBound - 1)..<numbers.upperBound]))
-        case .limit(let limit): return HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs.dropFirst(max(0, limit))))
+        case .limit(let limit):
+            let counted = orderedIDs.filter { !pinned.contains($0) }
+            return HistoryChangePlan(change: self, affectedIDs: Set(counted.dropFirst(max(0, limit))))
         }
     }
 }
@@ -182,6 +186,8 @@ final class HistoryStore: Sendable {
         let id: UUID
         var date: Date
         let fingerprint: String
+        /// Added after 1.0.0, which ignores it and leaves it out when it rewrites the index.
+        var pin: Double?
     }
 
     private struct Index: Codable {
@@ -190,6 +196,13 @@ final class HistoryStore: Sendable {
         var preferences: HistorySettings?
         var pendingRemoval: RemovalIntent?
         var settings: HistorySettings { preferences ?? HistorySettings() }
+        /// The images that the limit counts, newest first. Pinned ones are kept on top of these.
+        var unpinned: [Record] { entries.filter { $0.pin == nil } }
+        /// Puts an image at the top, also after the clock was set back.
+        var nextDate: Date {
+            let newest = entries.first?.date ?? .distantPast
+            return max(Date(), Date(timeIntervalSinceReferenceDate: newest.timeIntervalSinceReferenceDate.nextUp))
+        }
 
         mutating func sortByRecency() {
             entries.sort { HistoryStore.isNewer(($0.date, $0.id), than: ($1.date, $1.id)) }
@@ -287,7 +300,8 @@ final class HistoryStore: Sendable {
             func readDraftSizes() throws -> [HistoryEntry] {
                 try zip(index.entries, loaded).map { record, image in
                     let bytes = try image.imageBytes + fileSize(atPath: image.draftPath) + fileSize(atPath: image.readingPath)
-                    return HistoryEntry(id: record.id, date: record.date, thumbnail: image.preview, byteCount: bytes)
+                    return HistoryEntry(id: record.id, date: record.date, thumbnail: image.preview, byteCount: bytes,
+                                        pin: record.pin)
                 }
             }
             var entries = try readDraftSizes()
@@ -348,7 +362,7 @@ final class HistoryStore: Sendable {
             var index = try readIndex()
             guard accepts(index.settings, automaticClipboard, submittedAt) else { return (false, nil as HistoryEntry?) }
             let existing = try existingEntry(fingerprint, promotingTo: promotionDate, index: &index)
-            return (existing != nil || index.entries.count <= HistorySettings.imageLimits.upperBound, existing)
+            return (existing != nil || index.unpinned.count <= HistorySettings.imageLimits.upperBound, existing)
         }
         guard duplicate.0 else { return nil }
         if let existing = duplicate.1 { return Insertion(entry: existing) }
@@ -372,11 +386,11 @@ final class HistoryStore: Sendable {
                 return Insertion(entry: duplicate)
             }
             // An oversized archive from an earlier build stays intact until the user approves a trim.
-            guard index.entries.count <= HistorySettings.imageLimits.upperBound else { return nil }
+            guard index.unpinned.count <= HistorySettings.imageLimits.upperBound else { return nil }
             let record = Record(id: UUID(), date: date, fingerprint: fingerprint)
             index.entries.append(record)
             index.sortByRecency()
-            let evicted = Set(index.entries.dropFirst(index.settings.limit).map(\.id))
+            let evicted = Set(index.unpinned.dropFirst(index.settings.limit).map(\.id))
             if evicted.contains(record.id) { return nil }
             return try install(staged, record: record, thumbnail: thumbnail, in: &index, evicting: evicted)
         }
@@ -391,13 +405,12 @@ final class HistoryStore: Sendable {
         }
         func plan(in index: Index) throws -> Plan {
             guard let source = index.entries.first(where: { $0.id == id }) else { return .blocked(.missing) }
-            let limit = index.settings.limit
-            guard index.entries.count <= limit else {
+            guard index.unpinned.count <= HistorySettings.imageLimits.upperBound else {
                 throw CocoaError(.validationNumberTooLarge, userInfo: [
                     NSLocalizedDescriptionKey: "Review your image limit in Storage before making a copy."
                 ])
             }
-            let evicted = Set(index.entries.dropFirst(limit - 1).map(\.id))
+            let evicted = Set(index.unpinned.dropFirst(index.settings.limit - 1).map(\.id))
             if evicted.contains(id), !allowingSourceRemoval { return .blocked(.requiresConfirmation) }
             return .ready(source, evicting: evicted)
         }
@@ -436,10 +449,7 @@ final class HistoryStore: Sendable {
             switch try plan(in: index) {
             case .blocked(let outcome): return outcome
             case .ready(let source, let evicted):
-                // A clock adjustment or equal timestamps must still put the explicit copy at #1.
-                let newest = index.entries[0].date.timeIntervalSinceReferenceDate.nextUp
-                let date = max(Date(), Date(timeIntervalSinceReferenceDate: newest))
-                let record = Record(id: UUID(), date: date, fingerprint: source.fingerprint)
+                let record = Record(id: UUID(), date: index.nextDate, fingerprint: source.fingerprint)
                 index.entries.insert(record, at: 0)
             index.activeID = record.id
                 let insertion = try install(staged, record: record, thumbnail: thumbnail, in: &index, evicting: evicted)
@@ -496,6 +506,51 @@ final class HistoryStore: Sendable {
     func image(for id: UUID) async throws -> CGImage {
         try Task.checkCancellation()
         return try Self.readImage(imageURL(id))
+    }
+
+    /// The saved PNG itself, or nil if the image has left history.
+    func original(_ id: UUID) throws -> Data? {
+        guard try withIndexLock({ try contains(id) }) else { return nil }
+        return try Data(contentsOf: imageURL(id), options: .mappedIfSafe)
+    }
+
+    @concurrent
+    func saveOriginal(_ id: UUID, to url: URL) async throws {
+        guard let png = try original(id) else { throw CocoaError(.fileNoSuchFile) }
+        try png.write(to: url, options: .atomic)
+    }
+
+    /// Moves an image to the top, as if it had just been copied. Nil if it has left history.
+    func promote(_ id: UUID) throws -> HistoryEntry? {
+        try withIndexLock {
+            var index = try readIndex()
+            guard let position = index.entries.firstIndex(where: { $0.id == id }) else { return nil }
+            return try entry(at: position, promotingTo: index.nextDate, index: &index)
+        }
+    }
+
+    /// Pins an image at a place among the pinned items, or unpins it. Returns the images that had to go.
+    @discardableResult
+    func setPin(_ pin: Double?, for id: UUID) throws -> Set<UUID> {
+        try withIndexLock {
+            var index = try readIndex()
+            guard let position = index.entries.firstIndex(where: { $0.id == id && $0.pin != pin }) else { return [] }
+            index.entries[position].pin = pin
+            // The next capture makes room for an unpinned image. Past the largest limit it would wait for an approved trim
+            // instead, so there the oldest image goes now.
+            let counted = index.unpinned
+            let isOver = pin == nil && counted.count == HistorySettings.imageLimits.upperBound + 1
+            let evicted = Set(counted.suffix(isOver ? 1 : 0).map(\.id))
+            try commit(&index, removing: evicted, settings: index.settings, clearing: false)
+            return evicted
+        }
+    }
+
+    /// The image's text from its saved reading. Until it has one, the text that the search found, in lower case and on one line.
+    @concurrent
+    func transcript(of id: UUID) async -> String? {
+        if case .reading(let reading)? = try? savedReading(for: id) { return reading.text }
+        return transcripts.text(of: id)
     }
 
     func indexedTranscriptIDs() throws -> Set<UUID> {
@@ -641,7 +696,7 @@ final class HistoryStore: Sendable {
         try withIndexLock {
             let index = try readIndex()
             return index.settings.limit == limit && index.settings.isPaused == isPaused
-                && index.entries.elementsEqual(entries) { $0.id == $1.id && $0.date == $1.date }
+                && index.entries.elementsEqual(entries) { $0.id == $1.id && $0.date == $1.date && $0.pin == $1.pin }
         }
     }
 
@@ -699,11 +754,22 @@ final class HistoryStore: Sendable {
     }
 
     func setPaused(_ paused: Bool, clipboard: HistoryClipboardVersion) throws -> HistorySettings {
+        try changeSettings {
+            $0.isPaused = paused
+            $0.ignoredClipboard = clipboard
+        }
+    }
+
+    /// This copy isn't collected at the next launch.
+    func ignore(_ clipboard: HistoryClipboardVersion) throws {
+        _ = try changeSettings { $0.ignoredClipboard = clipboard }
+    }
+
+    private func changeSettings(_ change: (inout HistorySettings) -> Void) throws -> HistorySettings {
         try withIndexLock {
             var index = try readIndex()
             var settings = index.settings
-            settings.isPaused = paused
-            settings.ignoredClipboard = clipboard
+            change(&settings)
             index.preferences = settings
             try writeIndex(index)
             return settings
@@ -726,7 +792,8 @@ final class HistoryStore: Sendable {
                 // membership only; applying those numbers to the latest order could delete replacements.
                 guard plan.affectedIDs.isSubset(of: Set(orderedIDs)) else { return .targetsMissing }
             } else {
-                let current = plan.change.plan(for: orderedIDs)
+                let pinned = Set(index.entries.filter { $0.pin != nil }.map(\.id))
+                let current = plan.change.plan(for: orderedIDs, pinned: pinned)
                 guard current == plan else { return .stale(current) }
             }
             var settings = index.settings
@@ -1039,6 +1106,10 @@ final class HistoryStore: Sendable {
 
     private func existingEntry(_ fingerprint: String, promotingTo date: Date?, index: inout Index) throws -> HistoryEntry? {
         guard let position = index.entries.firstIndex(where: { $0.fingerprint == fingerprint }) else { return nil }
+        return try entry(at: position, promotingTo: date, index: &index)
+    }
+
+    private func entry(at position: Int, promotingTo date: Date?, index: inout Index) throws -> HistoryEntry {
         var record = index.entries[position]
         let thumbnail = try storedThumbnail(for: record.id)
         if let date, date > record.date {
@@ -1047,7 +1118,8 @@ final class HistoryStore: Sendable {
             index.sortByRecency()
             try writeIndex(index)
         }
-        return HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: try byteCount(for: record.id))
+        return HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: try byteCount(for: record.id),
+                            pin: record.pin)
     }
 
     // Separate app launches and store instances can share the directory. Only short filesystem
@@ -1106,6 +1178,24 @@ final class HistoryStore: Sendable {
             hash.update(data: Data(bytesNoCopy: buffer, count: stride * image.height, deallocator: .none))
         }
         return Data(hash.finalize()).base64EncodedString()
+    }
+}
+
+extension TranscriptIndex {
+    /// One image's text as the search keeps it.
+    func text(of id: UUID) -> String? {
+        try? withFileLock(directory.appending(path: ".search-lock")) { _ in
+            var database, statement: OpaquePointer?
+            defer {
+                sqlite3_finalize(statement)
+                sqlite3_close(database)
+            }
+            let query = "SELECT body FROM transcript WHERE id = '\(id)'"
+            guard sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
+                  sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK,
+                  sqlite3_step(statement) == SQLITE_ROW, let body = sqlite3_column_text(statement, 0) else { return nil }
+            return String(cString: body)
+        }
     }
 }
 

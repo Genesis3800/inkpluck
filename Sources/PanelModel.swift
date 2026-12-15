@@ -123,6 +123,11 @@ final class PanelModel {
     @ObservationIgnored var opensImagesItself = true
     /// Images were added, removed or changed.
     @ObservationIgnored var historyChanged: (() -> Void)?
+    /// Reads a copied text or files, and receives what it read. The app connects these to the clipboard window's list.
+    @ObservationIgnored var captureClip: (NSPasteboard) -> ClipCapture? = { _ in nil }
+    @ObservationIgnored var onClip: (ClipCapture, Date) -> Void = { _, _ in }
+    /// Whether the app in front is one whose copies are never saved.
+    @ObservationIgnored var isExcluded: () -> Bool = { false }
     /// Counts the user's own selections and edits, so the window can tell them from a saved selection that came back.
     private(set) var workCount = 0
 
@@ -158,7 +163,7 @@ final class PanelModel {
             return NumberedHistoryEntry(number: offset + 1, entry: entry)
         }
     }
-    var needsHistoryTrim: Bool { historyEntries.count > HistorySettings.imageLimits.upperBound }
+    var needsHistoryTrim: Bool { (history?.unpinnedCount ?? 0) > HistorySettings.imageLimits.upperBound }
     var historyNotice: String? {
         if let notice = history?.notice { return notice }
         if let skipped = history?.skippedFromLastCopy, skipped > 0 {
@@ -175,7 +180,10 @@ final class PanelModel {
             self.restoringAfterUpdate = true
             keepsEditorOnOpen = true
         }
-        history?.start(restoringAfterUpdate: restoringAfterUpdate) { [weak self] in
+        history?.start(restoringAfterUpdate: restoringAfterUpdate,
+                       captureClip: { [weak self] in self?.captureClip($0) },
+                       onClip: { [weak self] in self?.onClip($0, $1) },
+                       isExcluded: { [weak self] in self?.isExcluded() ?? false }) { [weak self] in
             guard let self, let history else { return }
             if newestSeen == nil, history.isReady { newestSeen = history.entries.first?.date ?? .distantPast }
             showHistory()
@@ -1413,12 +1421,42 @@ final class PanelModel {
 // What the clipboard window needs from the image history and the reader.
 extension PanelModel {
     /// Puts the saved picture itself on the clipboard. Its row doesn't appear twice, and moves to the top.
-    func copyPicture(_ id: UUID) async -> Bool { false }
-    func savePicture(_ id: UUID, to url: URL) async throws {}
-    /// The original text of an image from its saved reading, or nil while it hasn't been read.
-    func transcript(of id: UUID) async -> String? { nil }
-    func pinImage(_ id: UUID, at pin: Double?) async {}
-    func removeImages(_ ids: Set<UUID>) async {}
+    func copyPicture(_ id: UUID) async -> Bool {
+        guard let history else { return false }
+        do {
+            return try await history.copyPicture(id)
+        } catch {
+            notice = "Couldn’t copy this image. \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func savePicture(_ id: UUID, to url: URL) async throws { try await history?.savePicture(id, to: url) }
+
+    /// The text of an image from its saved reading or, until it has one, as the search keeps it: in lower case and on one line.
+    func transcript(of id: UUID) async -> String? { await history?.transcript(of: id) }
+
+    func pinImage(_ id: UUID, at pin: Double?) async {
+        do { try await history?.setPin(pin, for: id) }
+        catch { notice = "Couldn’t \(pin == nil ? "unpin" : "pin") this image. \(error.localizedDescription)" }
+    }
+
+    /// Removes images without asking. A removal that has started also happens if Inkpluck quits right after.
+    func removeImages(_ ids: Set<UUID>) async {
+        guard let history else { return }
+        var remaining = ids
+        do {
+            while !remaining.isEmpty {
+                let plan = HistoryChangePlan(change: .clearCustom(1...remaining.count), affectedIDs: remaining)
+                guard try await history.apply(plan) == .targetsMissing else { return }
+                // Another running copy removed some of them.
+                remaining.formIntersection(historyEntries.map(\.id))
+            }
+        } catch {
+            notice = "Couldn’t delete from history. \(error.localizedDescription)"
+        }
+    }
+
     /// Shows a picture that isn't in history, such as a page of a PDF. Its selections last until Inkpluck quits.
     func showPage(_ pixels: CGImage, pixelsPerPoint: CGFloat, id: UUID) {}
 }
