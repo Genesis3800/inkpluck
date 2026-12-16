@@ -127,10 +127,18 @@ def main():
     permissions = plistlib.loads(signed.stdout) if signed.stdout else {}
     if permissions.get("com.apple.security.cs.disable-library-validation", False) is not args.non_notarized:
         sys.exit("The library validation entitlement does not match the selected signing mode.")
-    for key in ("com.apple.security.app-sandbox", "com.apple.security.files.user-selected.read-write",
-                "com.apple.security.files.bookmarks.app-scope"):
+    required = {"com.apple.security.app-sandbox", "com.apple.security.files.user-selected.read-write",
+                "com.apple.security.files.bookmarks.app-scope"}
+    for key in required:
         if permissions.get(key) is not True:
             sys.exit(f"Missing signed entitlement: {key}")
+    # The checks around this one decide about the first four. Signing with a Developer ID adds the last two.
+    extra = permissions.keys() - required - {
+        "com.apple.security.cs.disable-library-validation", "com.apple.security.get-task-allow",
+        "com.apple.security.network.client", "com.apple.security.temporary-exception.mach-lookup.global-name",
+        "com.apple.application-identifier", "com.apple.developer.team-identifier"}
+    if extra:
+        sys.exit(f"Unexpected signed entitlements: {', '.join(sorted(extra))}")
     if permissions.get("com.apple.security.get-task-allow", False) is not False:
         sys.exit("The release grants debugger access.")
     if permissions.get("com.apple.security.network.client", False) is not False:
