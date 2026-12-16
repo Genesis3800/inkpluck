@@ -147,21 +147,24 @@ enum ReaderPictures {
     }
 }
 
-/// The reader pane in a window far off the screen, with pictures that have been read before.
+/// The reader pane in a window far off the screen, or all of the clipboard window, with pictures that have been read before.
 @MainActor
 final class ReaderStage {
     let board = NSPasteboard.forChecks()
     let reader: PanelModel
     let model: ClipboardModel
-    let panel: GestureTestPanel
+    let panel: NSPanel
     let host: NSHostingView<AnyView>
+    /// Keys that nothing in the window has used, which would sound the alert.
+    let unusedKeys = KeyCounter()
     let readings = HeldReader<TextReading>()
     let clock = ManualReadingClock()
     private(set) var ids: [UUID] = []
     private let preparation = PreparationStandIn(remembered: ReadingStage.build)
 
-    /// A picture whose reading is missing waits for `readings`.
-    init(_ directory: URL, _ pictures: [DrawnPicture], unread: Set<Int> = [], liveText: String? = nil, width: CGFloat = PanelMetrics.readerPaneWidth) async throws {
+    /// A picture whose reading is missing waits for `readings`. With a layout, this is all of the clipboard window.
+    init(_ directory: URL, _ pictures: [DrawnPicture], unread: Set<Int> = [], liveText: String? = nil, width: CGFloat = PanelMetrics.readerPaneWidth,
+         layout: PanelLayout? = nil) async throws {
         let store = HistoryStore(directory: directory)
         for (index, picture) in pictures.enumerated() {
             guard let entry = try await store.insert(picture.pixels, at: Date().addingTimeInterval(Double(index - pictures.count)),
@@ -178,13 +181,22 @@ final class ReaderStage {
         let preferences = Preferences(defaults: MemoryDefaults())
         preferences.startsWithNewestPicture = false
         model = ClipboardModel(reader: reader, clips: ClipHistory(store: ClipStore(directory: directory.appending(path: "clips"))),
-                               preferences: preferences, pasteboard: board)
-        panel = GestureTestPanel(contentRect: CGRect(x: -16000, y: -16000, width: width, height: PanelMetrics.height),
-                                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isReleasedWhenClosed = false
-        host = NSHostingView(rootView: AnyView(ReaderPane(model: model).environment(\.accessibilityEnabled, true)))
+                               preferences: preferences, pasteboard: board, clock: clock)
+        let view: AnyView
+        if let layout {
+            panel = ClipboardPanel(model: model)
+            panel.setFrame(layout.window, display: false)
+            view = AnyView(ClipboardView(model: model, layout: layout))
+        } else {
+            panel = GestureTestPanel(contentRect: CGRect(x: -16000, y: -16000, width: width, height: PanelMetrics.height),
+                                     styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            view = AnyView(ReaderPane(model: model))
+        }
+        host = NSHostingView(rootView: AnyView(view.environment(\.accessibilityEnabled, true)))
         host.sizingOptions = []
         panel.contentView = host
+        panel.nextResponder = unusedKeys
         panel.orderBack(nil)
         model.opened()
         try await waitUntil("history") { reader.historySettingsReady && reader.historyEntries.count == pictures.count }
@@ -226,16 +238,16 @@ final class ReaderStage {
 
     func click(_ point: CGPoint) async throws { try await drag(from: point, to: point) }
 
-    private func event(_ code: Int, _ characters: String, _ modifiers: NSEvent.ModifierFlags) throws -> NSEvent {
+    private func event(_ code: Int, _ characters: String, _ modifiers: NSEvent.ModifierFlags, isRepeat: Bool = false) throws -> NSEvent {
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
                                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
-                                           characters: characters, charactersIgnoringModifiers: characters, isARepeat: false,
+                                           characters: characters, charactersIgnoringModifiers: characters, isARepeat: isRepeat,
                                            keyCode: UInt16(code)) else { throw CheckFailure("No key event.") }
         return event
     }
 
-    func key(_ code: Int, _ modifiers: NSEvent.ModifierFlags = []) async throws {
-        panel.sendEvent(try event(code, "", modifiers))
+    func key(_ code: Int, _ modifiers: NSEvent.ModifierFlags = [], _ characters: String = "", isRepeat: Bool = false) async throws {
+        panel.sendEvent(try event(code, characters, modifiers, isRepeat: isRepeat))
         try await settle(0.03)
     }
 
@@ -294,6 +306,12 @@ final class ReaderStage {
         await reader.finishHistory()
         board.releaseGlobally()
     }
+}
+
+/// Comes after the window, in the place where AppKit would sound the alert.
+final class KeyCounter: NSResponder {
+    private(set) var count = 0
+    override func keyDown(with event: NSEvent) { count += 1 }
 }
 
 @MainActor
@@ -555,7 +573,8 @@ enum ReaderPaneChecks {
         try await stage.key(kVK_Return)
         try check(stage.board.string(forType: .string) == "Island" && reader.notice == "Copied selection.",
                   "Return copies the word the arrow keys are at when nothing is selected")
-        try await waitUntil("the window closing after Return") { closed == 1 }
+        try await stage.clock.pass(ClipboardModel.rowFeedback)
+        try check(closed == 1, "Then the window closes")
         await stage.finish()
     }
 
@@ -604,9 +623,9 @@ enum ReaderPaneChecks {
         try check(board.string(forType: .string) == picture.reading.text, "⌘C with nothing selected in it copies all of the text")
         box.insertText("x", replacementRange: NSRange(location: 0, length: 0))
         try check(box.string == picture.reading.text && reader.picked == .nothing, "Typing in it changes nothing")
-        let passedOn = stage.panel.unhandledKeys
+        let passedOn = stage.unusedKeys.count
         try await stage.key(kVK_ANSI_H)
-        try check(stage.panel.firstResponder === box && stage.panel.unhandledKeys == passedOn + 1, "It leaves what is typed to the window, for the search")
+        try check(stage.panel.firstResponder === box && stage.unusedKeys.count == passedOn + 1, "It leaves what is typed to the window, for the search")
 
         // What a drag out of the box carries.
         let dragged = NSPasteboard.forChecks()

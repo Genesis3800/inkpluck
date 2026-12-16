@@ -24,6 +24,12 @@ enum WindowChecks {
         CGRect(x: x - 21, y: visible.maxY, width: 42, height: 29)
     }
 
+    /// The window's place far off the screen, with the pane on one side or the other.
+    static func layout(_ side: PanelLayout.Side) -> PanelLayout {
+        let visible = macBook.offsetBy(dx: -16000, dy: -16000)
+        return PanelLayout(icon: icon(at: visible.minX + (side == .left ? 1167 : 200), over: visible), visible: visible)
+    }
+
     private static func checkPlaces() throws {
         func layout(_ x: CGFloat) -> PanelLayout { PanelLayout(icon: icon(at: x, over: macBook), visible: macBook) }
         let usual = layout(1167)
@@ -139,10 +145,7 @@ enum WindowChecks {
                   && panel.collectionBehavior.isSuperset(of: [.canJoinAllSpaces, .fullScreenAuxiliary]),
                   "The window takes the keyboard without activating Inkpluck, on every space and over full-screen apps")
 
-        // Off screen, with the pane on either side.
-        let visible = CGRect(x: -16000, y: -16000, width: 1352, height: 849)
-        let layouts = [PanelLayout(icon: icon(at: visible.minX + 1167, over: visible), visible: visible),
-                       PanelLayout(icon: icon(at: visible.minX + 200, over: visible), visible: visible)]
+        let layouts = [layout(.left), layout(.right)]
         panel.open(layouts[0])
         try check(model.isOpen && panel.isVisible && panel.frame == layouts[0].window,
                   "Opening tells the model and gives the window its place")

@@ -243,6 +243,8 @@ struct FragmentCopyChecks {
                     try await WindowChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "model" {
                     try await ClipboardModelChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
+                } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "whole" {
+                    try await WholeWindowChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "list" {
                     try await ListChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "reader-pane" {

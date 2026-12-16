@@ -253,13 +253,13 @@ enum ListChecks {
         model.query = ""
         try await stage.settle()
 
-        let newest = try stage.row("Can we move"), plain = stage.drawing(of: newest)
+        let newest = try stage.row("Can we move"), plain = stage.host.drawing(of: newest)
         try stage.key(55, "", .command, type: .flagsChanged)
         try await stage.settle()
-        let numbered = stage.drawing(of: newest)
+        let numbered = stage.host.drawing(of: newest)
         try stage.key(55, "", type: .flagsChanged)
         try await stage.settle()
-        try check(numbered != plain && stage.drawing(of: newest) == plain,
+        try check(numbered != plain && stage.host.drawing(of: newest) == plain,
                   "The row shows its number while Command is held, and only then")
         _ = field.performKeyEquivalent(with: try event(18, .command, "&"))
         try await waitUntil("Command-1") { model.copied == .row(model.recentItems[0].id) }
@@ -523,6 +523,16 @@ enum ListChecks {
     }
 }
 
+extension NSView {
+    /// What a part of this view looks like now.
+    func drawing(of part: NSView) -> Data? {
+        let frame = part.convert(part.bounds, to: self)
+        guard let bitmap = bitmapImageRepForCachingDisplay(in: frame) else { return nil }
+        cacheDisplay(in: frame, to: bitmap)
+        return bitmap.tiffRepresentation
+    }
+}
+
 /// The list in a window of its own, with a few copied items and everything kept in a folder of its own.
 @MainActor
 private final class Stage {
@@ -614,13 +624,6 @@ private final class Stage {
     func pictureRow() throws -> RowMouseView {
         guard let row = rows.first(where: { model.item($0.id)?.isImage == true }) else { throw CheckFailure("No picture row.") }
         return row
-    }
-
-    func drawing(of row: RowMouseView) -> Data? {
-        let frame = row.convert(row.bounds, to: host)
-        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: frame) else { return nil }
-        host.cacheDisplay(in: frame, to: bitmap)
-        return bitmap.tiffRepresentation
     }
 
     func view(at point: CGPoint) -> NSView? { host.hitTest(host.superview?.convert(point, from: nil) ?? point) }

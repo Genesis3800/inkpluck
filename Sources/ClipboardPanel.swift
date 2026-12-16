@@ -13,6 +13,8 @@ final class ClipboardPanel: NSPanel {
     private var icon: CGRect?
     /// Where typing goes. The field says so itself.
     weak var searchField: NSTextField?
+    /// What ⌘S does. Checks replace it, as it asks on the user's screen where to save.
+    var savePicture: @MainActor (HistoryEntry, ClipboardModel) -> Void = PictureFile.save
 
     init(model: ClipboardModel, actions: WindowActions = WindowActions()) {
         self.model = model
@@ -109,7 +111,7 @@ final class ClipboardPanel: NSPanel {
             return true
         case "s":
             guard let picture = model.subjectPicture else { return false }
-            PictureFile.save(picture, in: model)
+            savePicture(picture, model)
             return true
         default: return false
         }
