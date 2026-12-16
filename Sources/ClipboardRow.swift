@@ -140,7 +140,8 @@ struct ClipboardRow: View {
         case .image(let entry):
             await model.loadTranscript(of: entry.id)
         case .clip(let clip):
-            guard SearchMatch(query, in: clip.rowTitle, room: 24) == nil, let text = model.clips.text(of: clip.id) else { return }
+            // The next letter may have been typed already.
+            guard !Task.isCancelled, SearchMatch(query, in: clip.rowTitle, room: 24) == nil, let text = model.clips.text(of: clip.id) else { return }
             let found = await SearchMatch.find(query, in: text, room: 24)
             if !Task.isCancelled { distantMatch = found }
         }
@@ -285,9 +286,10 @@ struct SearchMatch: Equatable, Sendable {
     /// `room` is how many characters of the row can come before the words. A text that starts further back loses its start.
     init?(_ query: String, in text: String, room: Int) {
         let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        // Foundation passes over a match that ends before a vowel sign or a tone mark, as while typing a word in Hindi or Thai.
-        guard let range = line.range(of: query, options: .caseInsensitive)
-                ?? TranscriptIndex.ranges(of: query, in: line, limit: 1).first.flatMap({ Range($0, in: line) }) else { return nil }
+        // Foundation takes twenty times as long in a long text. It also passes over a match that ends before a vowel sign or a
+        // tone mark, as while typing a word in Hindi or Thai.
+        guard let range = TranscriptIndex.ranges(of: query, in: line, limit: 1).first.flatMap({ Range($0, in: line) })
+                ?? line.range(of: query, options: .caseInsensitive) else { return nil }
         var start = line.startIndex
         if let nearby = line.index(range.lowerBound, offsetBy: -room, limitedBy: line.startIndex), nearby > line.startIndex {
             let lead = line[line.index(nearby, offsetBy: room / 2)..<range.lowerBound]
@@ -301,7 +303,7 @@ struct SearchMatch: Equatable, Sendable {
     /// The same for a text that may be long.
     @concurrent
     static func find(_ query: String, in text: String, room: Int) async -> SearchMatch? {
-        SearchMatch(query, in: text, room: room)
+        Task.isCancelled ? nil : SearchMatch(query, in: text, room: room)
     }
 }
 

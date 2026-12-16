@@ -1,6 +1,12 @@
 import AppKit
 import SwiftUI
 
+extension HistoryStore {
+    func saveTranscript(_ original: String, for id: UUID) throws -> Bool {
+        try saveNormalizedTranscript(TranscriptIndex.normalize(original), for: id) != .removed
+    }
+}
+
 @MainActor
 enum SearchChecks {
     static func run(fixture: URL, directory: URL) async throws {

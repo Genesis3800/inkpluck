@@ -483,10 +483,6 @@ final class HistoryStore: Sendable {
         try transcripts.matches(normalizedQuery)
     }
 
-    func saveTranscript(_ original: String, for id: UUID) throws -> Bool {
-        try saveNormalizedTranscript(TranscriptIndex.normalize(original), for: id) != .removed
-    }
-
     func saveNormalizedTranscript(_ normalized: String, for id: UUID, replacing: Bool = false) throws -> TranscriptIndex.WriteResult {
         guard try withIndexLock({ try contains(id) }) else { return .removed }
         // Release the editor's history lock before SQLite I/O. Verify membership again via the

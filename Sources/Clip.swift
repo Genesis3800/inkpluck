@@ -19,8 +19,9 @@ struct Clip: Identifiable, Codable, Equatable, Sendable {
 
     /// The start of a text on one line. Empty when there is nothing to see in it.
     static func title(of text: String) -> String {
-        // More than enough for a row, also when most of it is spaces, without going through all of a long text.
-        let start = text.drop(while: \.isWhitespace).prefix(3000)
+        // More than enough for a row, also when most of it is spaces, without going through all of a long text. Counted in
+        // scalars, as a single character can have any number of accents.
+        let start = String(text.unicodeScalars.drop { $0.properties.isWhitespace }.prefix(3000))
         var line = start.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         // An object replacement character stands for a picture in the text.
         line.unicodeScalars.removeAll { $0.properties.generalCategory == .control || $0 == "\u{FFFC}" }
