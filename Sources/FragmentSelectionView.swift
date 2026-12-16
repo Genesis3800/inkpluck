@@ -6,15 +6,14 @@ struct FragmentHighlight: Equatable {
     let span: FragmentSpan
 }
 
+/// A drag across cells selects them and one inside a cell or beside the table selects words, whichever was on before.
 struct CanvasCellSelection {
     let tables: [DocumentTable]
     let tableID: String?
     let rows: Set<Int>
     let columns: ClosedRange<Int>?
     /// Cells are selected now, rather than words.
-    var isActive = true
-    /// A drag across cells selects them and one inside a cell or beside the table selects words, whichever was on before.
-    var followsDrag = false
+    let isActive: Bool
     let commit: (String, ClosedRange<Int>, ClosedRange<Int>, Bool) -> Void
     let resize: (String, ClosedRange<Int>, ClosedRange<Int>, ClosedRange<Int>) -> Void
 }
@@ -60,7 +59,7 @@ final class FragmentSelectionView: NSView {
     var copyFragments: () -> Void = {}
     /// Called when the screenshot gains or loses keyboard focus.
     var focusChanged: (Bool) -> Void = { _ in }
-    /// Nil in a panel where the arrow keys don't move through the picture.
+    /// Nil while the reader stands on its own. The arrow keys then don't move through the picture.
     var keyboard: CanvasKeyboard?
     /// Where a search's words are, in image pixels.
     var matches: [CGRect] = [] { didSet { if matches != oldValue { needsDisplay = true } } }
@@ -145,7 +144,7 @@ final class FragmentSelectionView: NSView {
     /// Whether the drag selects cells. One that may still select words does so until it reaches another cell.
     private var dragSelectsCells: Bool {
         guard let cellDrag else { return false }
-        guard case .replace = cellDrag.operation, cellSelection?.followsDrag == true, cellDrag.end == cellDrag.anchor else { return true }
+        guard case .replace = cellDrag.operation, cellDrag.end == cellDrag.anchor else { return true }
         return isSelectingCells && drag?.span == nil
     }
 
@@ -206,7 +205,7 @@ final class FragmentSelectionView: NSView {
             let cell = table.cell(at: point)
             cellDrag = CellDrag(tableID: table.id, start: start, anchor: cell, end: cell, operation: adding && isSelectingCells ? .add : .replace)
         }
-        return !selection.followsDrag || (cellDrag != nil && adding && isSelectingCells)
+        return cellDrag != nil && adding && isSelectingCells
     }
 
     override func rightMouseDown(with event: NSEvent) {

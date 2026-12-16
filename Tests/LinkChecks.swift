@@ -120,7 +120,8 @@ enum LinkChecks {
 
     private static func stage(_ size: CGSize, _ links: [ImageLink], zoom: CanvasZoom = CanvasZoom(), copy: @escaping (ImageLink) -> Bool = { _ in false }) async throws -> Stage {
         let image = NSImage(size: size, flipped: false) { NSColor.white.setFill(); $0.fill(); return true }
-        let stage = Stage(SelectionCanvas(image: image, links: links, copyLink: copy, zoom: zoom), size: CGSize(width: 600, height: 400))
+        // With the room that Fit leaves around a picture, one of 600 by 400 points has its real size.
+        let stage = Stage(SelectionCanvas(image: image, links: links, copyLink: copy, zoom: zoom), size: CGSize(width: 648, height: 448))
         try await waitUntil("canvas") { stage.hasCanvas }
         return stage
     }
@@ -263,7 +264,7 @@ enum LinkChecks {
         let link = try unwrap(URL(string: "https://example.com").flatMap { ImageLink(url: $0, letters: letters) })
         var warnings = 0
         let stage = Stage(SelectionCanvas(image: NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height)), fragmentMap: map,
-                                          unlocatedText: { warnings += 1 }, links: [link], zoom: CanvasZoom()), size: CGSize(width: 960, height: 260))
+                                          unlocatedText: { warnings += 1 }, links: [link], zoom: CanvasZoom()), size: CGSize(width: 1008, height: 308))
         defer { stage.close() }
         try await waitUntil("canvas") { stage.hasCanvas }
         func gesture(_ type: NSEvent.EventType, _ text: String) throws -> Bool {
@@ -304,7 +305,7 @@ enum LinkChecks {
         }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), readers: readers,
                                openAddress: { opened.append($0); return opens })
-        let stage = Stage(PanelView(model: model).environment(\.accessibilityEnabled, true))
+        let stage = Stage(readerAlone(model))
         defer { stage.close() }
         try await collectAndOpen(page([sentence, bare, coded], code: "https://example.com/map"), in: model, on: board)
         try await waitUntil("document reader") { gate.arrivals == 1 }

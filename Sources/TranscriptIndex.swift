@@ -164,7 +164,7 @@ struct TranscriptIndex: Sendable {
 
         func ids(query: String?) throws -> Set<UUID> {
             // Both inputs are normalized UTF-8. A literal byte search avoids counting Unicode
-            // character positions that the sidebar never uses.
+            // character positions that the list never uses.
             if query != nil { try execute("PRAGMA mmap_size=16777216") }
             let sql = query == nil ? "SELECT id FROM transcript"
                 : "SELECT id FROM transcript WHERE instr(CAST(body AS BLOB), CAST(? AS BLOB)) > 0"

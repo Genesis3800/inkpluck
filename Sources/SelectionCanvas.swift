@@ -2,16 +2,8 @@ import AppKit
 import Observation
 import SwiftUI
 
+/// The picture, which opens whole with room around it, and never larger than it was on screen.
 struct SelectionCanvas: NSViewRepresentable {
-    /// What a picture looks like before anyone zooms.
-    enum Opening: Equatable {
-        /// All of it, edge to edge.
-        case whole
-        /// With room around it, and never larger than it was on screen. A picture taller than this many times its width
-        /// would shrink to a strip, so it opens by its width, from the top.
-        case framed(tallerThan: CGFloat)
-    }
-
     let image: NSImage
     var fragmentMap: FragmentMap?
     var fragments: [SelectedFragment] = []
@@ -30,7 +22,8 @@ struct SelectionCanvas: NSViewRepresentable {
     /// Where a search's words are, in image pixels.
     var matches: [CGRect] = []
     var keyboard: CanvasKeyboard?
-    var opening = Opening.whole
+    /// A picture taller than this many times its width would shrink to a strip, so it opens by its width, from the top.
+    var tallestWhole: CGFloat = 2.5
     /// Pixels per point at the size the picture had on screen. The zoom calls that size 100%.
     var pixelsPerPoint: CGFloat = 1
     let zoom: CanvasZoom
@@ -63,8 +56,7 @@ struct SelectionCanvas: NSViewRepresentable {
 
 @MainActor @Observable
 final class CanvasZoom {
-    /// The largest zoom, in the toolbar's percent, where 100% is the size the picture had on screen. Fit is the smallest,
-    /// so a picture that is already past this size at Fit stays at Fit.
+    /// The largest zoom, in percent of the size the picture had on screen. The smallest shows all of the picture.
     static let maxZoomPercent: CGFloat = 200
     fileprivate(set) var percent = 100
     fileprivate(set) var canZoomIn = true
@@ -135,10 +127,10 @@ final class SelectionScrollView: NSScrollView {
             if oldValue != fitsImage { updateScrollers() }
         }
     }
-    private var opening = SelectionCanvas.Opening.whole
+    private var tallestWhole = CGFloat.infinity
     /// The picture is opened by its width and scrolls down.
     private var opensByWidth = false { didSet { if oldValue != opensByWidth { updateScrollers() } } }
-    /// Around a framed picture, in points.
+    /// Around a whole picture, in points.
     private static let margin: CGFloat = 24
     private var pendingViewport: ImageViewport?
     fileprivate var manualViewport: ImageViewport? {
@@ -170,6 +162,8 @@ final class SelectionScrollView: NSScrollView {
         // A pinch zooms only while the screenshot has keyboard focus. The zoom buttons work either way.
         allowsMagnification = false
         autohidesScrollers = true
+        // A wide scroller's track would cover the glass beside the picture.
+        scrollerStyle = .overlay
         minMagnification = 0.0001
         maxMagnification = 16
         screenshot.imageScaling = .scaleProportionallyUpOrDown
@@ -242,11 +236,9 @@ final class SelectionScrollView: NSScrollView {
             pixelsPerPoint = max(0.01, canvas.pixelsPerPoint)
             lastReported = nil
         }
-        if opening != canvas.opening {
-            opening = canvas.opening
+        if tallestWhole != canvas.tallestWhole {
+            tallestWhole = canvas.tallestWhole
             lastViewport = .zero
-            // A wide scroller's track would cover the glass beside the picture.
-            if opening != .whole { scrollerStyle = .overlay }
         }
         fragments.map = canvas.fragmentMap
         let selectsCells = canvas.cellSelection?.isActive == true
@@ -290,7 +282,7 @@ final class SelectionScrollView: NSScrollView {
         opensByWidth = rest > smallest
         // Seeing all of the picture is the smallest zoom and the cap the largest, also for AppKit's own pinch handling.
         // AppKit refuses a smallest zoom above the largest, even for a moment.
-        let largest = max(rest, CanvasZoom.maxZoomPercent / 100 / pixelsPerPoint)
+        let largest = CanvasZoom.maxZoomPercent / 100 / pixelsPerPoint
         if smallest > maxMagnification {
             maxMagnification = largest
             minMagnification = smallest
@@ -323,18 +315,14 @@ final class SelectionScrollView: NSScrollView {
 
     /// The zoom a picture opens at, and the smallest one. They differ only for a picture that opens by its width.
     private func openingScales(for size: CGSize) -> (rest: CGFloat, smallest: CGFloat) {
-        guard case .framed(let aspect) = opening else {
-            let fit = min(bounds.width / size.width, bounds.height / size.height)
-            return (fit, fit)
-        }
         let byWidth = min(1 / pixelsPerPoint, max(1, bounds.width - 2 * Self.margin) / size.width)
         let all = min(byWidth, max(1, bounds.height - 2 * Self.margin) / size.height)
-        return (size.height > aspect * size.width ? byWidth : all, all)
+        return (size.height > tallestWhole * size.width ? byWidth : all, all)
     }
 
-    /// A light shadow under a framed picture, the same on screen at every zoom.
+    /// A light shadow under the picture, the same on screen at every zoom.
     private func updateShadow() {
-        guard opening != .whole, magnification != shadowScale else { return }
+        guard magnification != shadowScale else { return }
         shadowScale = magnification
         screenshot.wantsLayer = true
         let shadow = NSShadow()
@@ -426,8 +414,7 @@ final class SelectionScrollView: NSScrollView {
         updateShadow()
         guard let controls else { return }
         let state = ZoomState(percent: Int((magnification * pixelsPerPoint * 100).rounded()),
-                              // A largest zoom within the tolerance of Fit counts as Fit.
-                              canZoomIn: magnification < maxMagnification / 1.0001 && maxMagnification > minMagnification * Self.limitTolerance,
+                              canZoomIn: magnification < maxMagnification / 1.0001,
                               canZoomOut: magnification > minMagnification * Self.limitTolerance,
                               isFitted: fitsImage)
         guard state != lastReported else { return }

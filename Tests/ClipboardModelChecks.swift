@@ -231,7 +231,7 @@ enum ClipboardModelChecks {
         stage.clips.copied("Harbour Ferries", at: Date().timeIntervalSinceReferenceDate)
         try await stage.open()
         model.delete(model.rows[0].id)
-        await stage.reader.deleteImage(stage.pictures.ids[0])
+        await stage.reader.removeImages([stage.pictures.ids[0]])
         try check(!model.rows.contains { $0.id == stage.pictures.ids[0] } && model.pane == .closed,
                   "Nor once the user has deleted the text above it")
         await stage.finish()

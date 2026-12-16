@@ -16,12 +16,6 @@ struct HistoryEntry: Identifiable, Sendable {
     var pin: Double?
 }
 
-struct NumberedHistoryEntry: Identifiable, Sendable {
-    let number: Int
-    let entry: HistoryEntry
-    var id: UUID { entry.id }
-}
-
 struct SelectedFragment: Codable, Identifiable, Sendable {
     let id: UUID
     var span: FragmentSpan
@@ -110,17 +104,13 @@ struct SavedSelection: Codable, Sendable {
 }
 
 enum HistoryChange: Equatable, Sendable {
-    case limit(Int), clearCustom(ClosedRange<Int>), clear
+    case limit(Int), remove(Set<UUID>), clear
 
-    /// A limit leaves pinned images alone. Clearing doesn't.
+    /// A limit leaves pinned images alone. The others don't.
     func plan(for orderedIDs: [UUID], pinned: Set<UUID> = []) -> HistoryChangePlan {
         switch self {
         case .clear: return HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs))
-        case .clearCustom(let numbers):
-            guard numbers.lowerBound >= 1, numbers.upperBound <= orderedIDs.count else {
-                return HistoryChangePlan(change: self, affectedIDs: [])
-            }
-            return HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs[(numbers.lowerBound - 1)..<numbers.upperBound]))
+        case .remove(let ids): return HistoryChangePlan(change: self, affectedIDs: ids)
         case .limit(let limit):
             let counted = orderedIDs.filter { !pinned.contains($0) }
             return HistoryChangePlan(change: self, affectedIDs: Set(counted.dropFirst(max(0, limit))))
@@ -209,7 +199,7 @@ final class HistoryStore: Sendable {
         }
     }
 
-    /// The history's order: newest first. Images saved at the same moment keep one fixed order, which the sidebar shares.
+    /// The history's order: newest first. Images saved at the same moment keep one fixed order, which the list shares.
     static func isNewer(_ a: (date: Date, id: UUID), than b: (date: Date, id: UUID)) -> Bool {
         a.date == b.date ? a.id.uuidString > b.id.uuidString : a.date > b.date
     }
@@ -240,7 +230,7 @@ final class HistoryStore: Sendable {
         let readingPath: String
     }
     private let membership = Mutex<(version: FileVersion, ids: Set<UUID>)?>(nil)
-    // The sidebar owns the bitmap. Remember its file version so refreshing Storage can reuse it.
+    // The list owns the bitmap. Remember its file version so refreshing Storage can reuse it.
     private let cachedThumbnails = Mutex<[UUID: CachedThumbnail]>([:])
     // Repeated edits need to validate the existing draft only if another writer replaced it.
     private let validatedDraft = Mutex<(id: UUID, version: FileVersion)?>(nil)
@@ -336,12 +326,6 @@ final class HistoryStore: Sendable {
         var evicted: Set<UUID> = []
     }
 
-    enum CopyImageOutcome: Sendable {
-        case copied(insertion: Insertion, png: Data)
-        case requiresConfirmation
-        case missing
-    }
-
     @concurrent
     func insert(_ pixels: CGImage, at date: Date = Date(), promoteExisting: Bool = true,
                 automaticClipboard: HistoryClipboardVersion? = nil, submittedAt: HistoryMoment = .now,
@@ -396,73 +380,10 @@ final class HistoryStore: Sendable {
         }
     }
 
-    /// A deliberate copy has independent edits, even when ordinary clipboard captures deduplicate these pixels.
-    @concurrent
-    func copyImage(_ id: UUID, allowingSourceRemoval: Bool) async throws -> CopyImageOutcome {
-        enum Plan {
-            case ready(Record, evicting: Set<UUID>)
-            case blocked(CopyImageOutcome)
-        }
-        func plan(in index: Index) throws -> Plan {
-            guard let source = index.entries.first(where: { $0.id == id }) else { return .blocked(.missing) }
-            guard index.unpinned.count <= HistorySettings.imageLimits.upperBound else {
-                throw CocoaError(.validationNumberTooLarge, userInfo: [
-                    NSLocalizedDescriptionKey: "Review your image limit in Storage before making a copy."
-                ])
-            }
-            let evicted = Set(index.unpinned.dropFirst(index.settings.limit - 1).map(\.id))
-            if evicted.contains(id), !allowingSourceRemoval { return .blocked(.requiresConfirmation) }
-            return .ready(source, evicting: evicted)
-        }
-        if case .blocked(let outcome) = try withIndexLock({ try plan(in: readIndex()) }) { return outcome }
-        let files = FileManager.default
-        let staging = try makeStaging()
-        defer { discard(staging) }
-        let staged = staging.folder
-        let stagedImage = staged.appending(path: "image.png")
-        let png: Data
-        let thumbnail: CGImage
-        do {
-            // Copy the original compressed bytes. On APFS clonefile shares their storage until a write.
-            let source = imageURL(id)
-            if clonefile(source.path, stagedImage.path, 0) != 0 {
-                try files.copyItem(at: source, to: stagedImage)
-            }
-            // The copy shows the same pixels, so it shares their saved reading.
-            let reading = readingURL(id)
-            if files.fileExists(atPath: reading.path) {
-                let stagedReading = staged.appending(path: SavedReading.fileName)
-                if clonefile(reading.path, stagedReading.path, 0) != 0 { try? files.copyItem(at: reading, to: stagedReading) }
-            }
-            png = try Data(contentsOf: stagedImage, options: .mappedIfSafe)
-            // Verify that the source image is readable before evicting an entry. A retained
-            // thumbnail alone cannot establish that the original screenshot is still usable.
-            thumbnail = try Self.thumbnail(of: stagedImage)
-            try Self.writePNG(thumbnail, to: staged.appending(path: "thumbnail.png"))
-        } catch {
-            if try !withIndexLock({ try contains(id) }) { return .missing }
-            throw error
-        }
-        return try withIndexLock {
-            var index = try readIndex()
-            // Another running copy may have changed the source or quota while we prepared the files.
-            switch try plan(in: index) {
-            case .blocked(let outcome): return outcome
-            case .ready(let source, let evicted):
-                let record = Record(id: UUID(), date: index.nextDate, fingerprint: source.fingerprint)
-                index.entries.insert(record, at: 0)
-            index.activeID = record.id
-                let insertion = try install(staged, record: record, thumbnail: thumbnail, in: &index, evicting: evicted)
-                return .copied(insertion: insertion, png: png)
-            }
-        }
-    }
-
-    /// Both capture paths install only prepared files and share the same quota and recovery transaction.
+    /// Moves the prepared files into place and makes room for them, in one transaction that recovery can finish.
     private func install(_ staged: URL, record: Record, thumbnail: CGImage, in index: inout Index,
                          evicting evicted: Set<UUID>) throws -> Insertion {
-        let bytes = try fileSize(staged.appending(path: "image.png")) + fileSize(staged.appending(path: "thumbnail.png")) +
-            fileSize(staged.appending(path: SavedReading.fileName))
+        let bytes = try fileSize(staged.appending(path: "image.png")) + fileSize(staged.appending(path: "thumbnail.png"))
         let destination = entryDirectory(record.id)
         // The index lock is held, so no sweep can mistake the unlocked folder for a leftover before it is renamed.
         try? FileManager.default.removeItem(at: staged.appending(path: Self.stagingLock))
@@ -692,14 +613,6 @@ final class HistoryStore: Sendable {
         try withIndexLock { Set(try readIndex().entries.map(\.id)) }
     }
 
-    func matchesSidebar(_ entries: [HistoryEntry], limit: Int, isPaused: Bool) throws -> Bool {
-        try withIndexLock {
-            let index = try readIndex()
-            return index.settings.limit == limit && index.settings.isPaused == isPaused
-                && index.entries.elementsEqual(entries) { $0.id == $1.id && $0.date == $1.date && $0.pin == $1.pin }
-        }
-    }
-
     // Index writes atomically replace its inode. Repeated keystrokes only stat the index
     // and the active entry's three files, even with thousands of saved images.
     private func contains(_ id: UUID) throws -> Bool {
@@ -784,13 +697,9 @@ final class HistoryStore: Sendable {
                 throw CocoaError(value < HistorySettings.imageLimits.lowerBound ? .validationNumberTooSmall : .validationNumberTooLarge)
             }
             let orderedIDs = index.entries.map(\.id)
-            if case .clearCustom(let numbers) = plan.change {
-                guard numbers.lowerBound >= 1, numbers.count == plan.affectedIDs.count else {
-                    throw CocoaError(.validationMissingMandatoryProperty)
-                }
-                // Numbers refer to the user's original view. Under the write lock check
-                // membership only; applying those numbers to the latest order could delete replacements.
-                guard plan.affectedIDs.isSubset(of: Set(orderedIDs)) else { return .targetsMissing }
+            if case .remove(let ids) = plan.change {
+                // These images were chosen one by one, so it doesn't matter what else changed meanwhile.
+                guard ids.isSubset(of: Set(orderedIDs)) else { return .targetsMissing }
             } else {
                 let pinned = Set(index.entries.filter { $0.pin != nil }.map(\.id))
                 let current = plan.change.plan(for: orderedIDs, pinned: pinned)
@@ -802,7 +711,7 @@ final class HistoryStore: Sendable {
             case .limit(let limit):
                 settings.limit = limit
                 clearing = false
-            case .clearCustom, .clear:
+            case .remove, .clear:
                 clearing = plan.affectedIDs.count == index.entries.count
                 if clearing { settings.clearedAt = requestedAt }
                 // A delivered batch can contain removed images. An undelivered version

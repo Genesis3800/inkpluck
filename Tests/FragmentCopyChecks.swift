@@ -36,7 +36,27 @@ extension NSPasteboard {
     static func forChecks() -> NSPasteboard { NSPasteboard(name: .init("inkpluck-checks-\(UUID().uuidString)")) }
 }
 
-/// Exercise the same private-pasteboard capture and sidebar selection that the app uses.
+/// Opens the history and one of its images, as a click on its row does.
+@MainActor
+func openImage(_ id: UUID, in model: PanelModel) async throws {
+    model.opened()
+    try await waitUntil("history ready") { model.historySettingsReady }
+    model.selectHistory(id)
+}
+
+extension PanelModel {
+    /// What the search found, newest first.
+    var foundImages: [UUID] { historyEntries.map(\.id).filter { historySearch?.matches.contains($0) == true } }
+}
+
+/// The reader on its own, as large as it is in the clipboard window.
+@MainActor
+func readerAlone(_ model: PanelModel) -> some View {
+    ReaderView(reader: model).environment(\.accessibilityEnabled, true)
+        .frame(width: PanelMetrics.readerPaneWidth, height: PanelMetrics.height - PanelMetrics.headerHeight)
+}
+
+/// Exercise the same private-pasteboard capture and row selection that the app uses.
 @MainActor
 func collectAndOpen(_ png: Data, in model: PanelModel, on board: NSPasteboard) async throws {
     model.opened()
@@ -272,25 +292,18 @@ struct FragmentCopyChecks {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = PanelModel(pasteboard: clipboard, historyStore: HistoryStore(directory: directory))
-        let panel = GestureTestPanel(contentRect: NSRect(x: -16000, y: -16000, width: 428, height: 240),
-                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        let host = NSHostingView(rootView: PanelView(model: model).environment(\.accessibilityEnabled, true))
+        let host = NSHostingView(rootView: readerAlone(model))
+        let panel = GestureTestPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: host.fittingSize),
+                                     styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.contentView = host
         panel.isReleasedWhenClosed = false
         panel.orderBack(nil)
         defer { panel.orderOut(nil) }
-        func fitPanel() {
-            panel.setContentSize(host.fittingSize)
-            panel.setFrameOrigin(CGPoint(x: -16000, y: -16000))
-            host.layoutSubtreeIfNeeded()
-        }
-        fitPanel()
         let bytes = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
         try await collectAndOpen(bytes, in: model, on: clipboard)
         try await waitUntil("fixture recognition") { model.result?.fragmentMap != nil && model.canCopyAll }
         guard let result = model.result, let map = result.fragmentMap else { throw CheckFailure("No geometry.") }
         try check(clipboard.data(forType: .png) == bytes, "Opening and recognizing preserve clipboard contents")
-        fitPanel()
         func imageView() -> NSImageView? { descendant(of: host) { $0.image === result.image } }
         try await waitUntil("panel image") { imageView() != nil }
         guard let surface = imageView() else { throw CheckFailure("No image.") }
@@ -300,19 +313,19 @@ struct FragmentCopyChecks {
         try await waitUntil("ordinary drag of WAY") { model.selectionText == "WAY" }
         model.copy(all: false)
         try check(clipboard.string(forType: .string) == "WAY", "Ordinary selection copies one partial word")
-        fitPanel()
         try await drag(in: surface, image: result.image, from: CGPoint(x: 197, y: 69), to: CGPoint(x: 82, y: 69),
                  modifiers: .command)
         try await waitUntil("Command-drag of KEY") { model.fragments.count == 2 }
         try check(model.fragments.map(\.span.text) == ["WAY", "KEY"], "Command-drag appends in gesture order")
-        try copyShortcut(in: panel, clipboard: clipboard, expected: "WAYKEY", label: "Compact view")
+        try copyShortcut(in: panel, clipboard: clipboard, expected: "WAYKEY", label: "Picture")
 
         let spans = model.fragments.map(\.span)
-        fitPanel()
-        let popupSize = host.fittingSize
         let editor = try await focusPreview(in: host, showing: "WAYKEY")
-        guard let viewport = editor.enclosingScrollView else { throw CheckFailure("Copy Preview needs a scroll viewport.") }
-        let previewFrame = viewport.convert(viewport.bounds, to: host)
+        guard let viewport = editor.enclosingScrollView, let picture = imageView()?.enclosingScrollView else {
+            throw CheckFailure("Copy Preview needs a scroll viewport.")
+        }
+        func frames() -> [CGRect] { [viewport, picture].map { $0.convert($0.bounds, to: host) } }
+        let framesBefore = frames()
         editor.insertText("Key", replacementRange: NSRange(location: 3, length: 3))
         try await waitUntil("edited preview") { model.selectionText == "WAYKey" }
         try check(model.fragments.map(\.span) == spans, "Editing Copy Preview keeps both source ranges")
@@ -325,9 +338,8 @@ struct FragmentCopyChecks {
         try copyShortcut(in: panel, clipboard: clipboard, expected: "WAY · Key", label: "Edited separator")
         model.editCopyPreview(String(repeating: "Many lines of editable text\n", count: 30))
         try await waitUntil("long preview") { editor.string.hasPrefix("Many lines") }
-        fitPanel()
-        try check(host.fittingSize == popupSize && viewport.convert(viewport.bounds, to: host) == previewFrame,
-                  "Long multiline text keeps the popup and preview frame fixed")
+        host.layoutSubtreeIfNeeded()
+        try check(frames() == framesBefore, "Long multiline text keeps the picture and preview frame fixed")
         model.editCopyPreview("WAY · Key")
         model.copy(all: true)
         try check(clipboard.string(forType: .string) == result.analysis.transcript,
@@ -346,7 +358,6 @@ struct FragmentCopyChecks {
         try check(model.historyEntries.map(\.id) == savedIDs && model.canCopySelection && model.selectionText == "WAYKey",
                   "An invalid clipboard image preserves the open image and edited fragments")
         await model.setAutomaticCollection(true)
-        fitPanel()
         try await waitUntil("restored image") { imageView() != nil }
         guard let restoredSurface = imageView() else { throw CheckFailure("No restored image.") }
         try await drag(in: restoredSurface, image: result.image, from: CGPoint(x: 610, y: 70),
@@ -368,7 +379,6 @@ struct FragmentCopyChecks {
         model.copy(all: true)
         try check(clipboard.string(forType: .string) == result.analysis.transcript,
                   "Copy All preserves the original transcript when the edited preview is empty")
-        fitPanel()
         try await drag(in: restoredSurface, image: result.image, from: CGPoint(x: 197, y: 69), to: CGPoint(x: 82, y: 69))
         try await waitUntil("replacement drag") { model.fragments.map(\.text) == ["KEY"] }
         model.clearAllFragments()
@@ -439,13 +449,13 @@ struct FragmentCopyChecks {
         try check(model.fragments.map(\.text) == ["AA", "AA"] && clipboard.changeCount == undoClipboard,
                   "Preview ⌘Z restores each identical fragment to its source without changing the clipboard")
         repeatEditor.setSelectedRange(NSRange(location: repeatEditor.string.utf16.count, length: 0))
-        try copyShortcut(in: panel, clipboard: clipboard, expected: "AAAA", label: "Compact preview caret after native Undo")
+        try copyShortcut(in: panel, clipboard: clipboard, expected: "AAAA", label: "Preview caret after native Undo")
         let redoClipboard = clipboard.changeCount
         try previewUndo(in: panel, redo: true)
         try check(model.fragments.map(\.text) == ["", "AA"] && clipboard.changeCount == redoClipboard,
                   "Preview ⇧⌘Z preserves repeated-fragment ownership and the clipboard")
         repeatEditor.setSelectedRange(NSRange(location: repeatEditor.string.utf16.count, length: 0))
-        try copyShortcut(in: panel, clipboard: clipboard, expected: "AA", label: "Compact preview caret after native Redo")
+        try copyShortcut(in: panel, clipboard: clipboard, expected: "AA", label: "Preview caret after native Redo")
         try await removeFromContextMenu(0, in: host, model: model, clickBadge: true)
         try check(model.selectionText == "AA" && model.fragments.first?.span == spans[1],
                   "Removing the emptied highlight retains the later fragment with identical text")

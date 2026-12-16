@@ -119,12 +119,6 @@ enum PinChecks {
         try await waitUntil("pinned picture copied again") { model.historyEntries.first?.id == ids[0] }
         try await checkList(model.historyEntries.map(\.pin) == [2.5, nil, 3], "Copying a pinned picture again keeps its pin")
 
-        try check(!(await model.copyImage(ids[0])), "Duplicating a pinned picture at a limit of one asks nothing, as the original stays")
-        let copy = model.historyEntries[0]
-        try await checkList(copy.pin == nil && Set(model.historyEntries.map(\.id)) == [copy.id, ids[0], fourth],
-                  "The duplicate isn't pinned and takes the place of the unpinned picture")
-        try check(await model.copyImage(copy.id), "Duplicating the only unpinned picture at a limit of one asks first")
-
         await model.pinImage(ids[0], at: nil)
         try await checkList(model.historyEntries.count == 3, "Unpinning alone removes nothing")
         let sixth = try await collect(6, in: model, from: board)
@@ -173,7 +167,7 @@ enum PinChecks {
         let saved = try await other.snapshot()
         try check(model.historyEntries.map(\.id) == [third, second, ids[0]] && saved.entries.map(\.id) == [third, second, ids[0]],
                   "A picture that another running copy pinned is kept on disk and in the list")
-        _ = await model.copyImage(third)
+        await model.requestImageLimit(3)
         try check(model.historyEntries.first { $0.id == ids[0] }?.pin == 5, "A list that missed a pin catches up at the next change")
         await model.finishHistory()
 
@@ -317,7 +311,6 @@ enum PinChecks {
         defer { board.releaseGlobally() }
         var ids = try await seed(5, in: directory)
         let model = try await started(directory, board)
-        model.opensImagesItself = false
         ids.append(try await collect(5, in: model, from: board))
         await model.pinImage(ids[0], at: 1)
         model.opened()
@@ -332,7 +325,7 @@ enum PinChecks {
                   "Deleting removes a picture and its files without asking, pinned or not, also two in a row")
         try check(model.result == nil && model.activeHistoryID == nil, "A deleted picture closes in the reader")
 
-        let gone = HistoryChange.clearCustom(1...1).plan(for: [ids[2]])
+        let gone = HistoryChange.remove([ids[2]]).plan(for: [ids[2]])
         _ = try HistoryStore(directory: directory).apply(gone, clipboard: HistoryClipboardVersion(board), requestedAt: .now)
         await model.removeImages([ids[2], ids[3]])
         try check(Set(model.historyEntries.map(\.id)) == [ids[4], ids[5]] && !isOnDisk(ids[3], in: directory) && model.notice == nil,
@@ -575,7 +568,6 @@ enum PinChecks {
         let app = Connection()
         let model = makeModel(directory, board)
         app.connect(model)
-        model.opensImagesItself = false
         model.startHistory()
         try await waitUntil("history ready") { model.historySettingsReady }
         model.opened()

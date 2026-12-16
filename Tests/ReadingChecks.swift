@@ -683,7 +683,7 @@ enum ReadingChecks {
     private static func checkRemovalAndQuit(_ root: URL) async throws {
         let deleting = try await ReadingStage(root.appending(path: "delete"), images: 2)
         try await deleting.open(0)
-        await deleting.model.deleteImage(deleting.ids[0])
+        await deleting.model.removeImages([deleting.ids[0]])
         deleting.document.answer(with: deleting.reading(0), width: deleting.width(0))
         try await settle(0.3)
         try check(!FileManager.default.fileExists(atPath: deleting.folder(0).path), "A result that arrives after its image was deleted isn't saved")
@@ -760,12 +760,6 @@ enum ReadingChecks {
         try await first.open(0)
         first.document.answer(with: first.reading(0))
         try await waitUntil("first reading") { first.model.result?.fragmentMap != nil && first.hasSavedReading(0) }
-        let copied = await first.model.copyImage(first.ids[0])
-        try check(!copied, "Copy Image needs no confirmation here")
-        guard let copy = first.model.historyEntries.first?.id, copy != first.ids[0] else { throw CheckFailure("No copy.") }
-        let copyFolder = first.directory.appending(path: "entry-\(copy.uuidString)")
-        try check(FileManager.default.fileExists(atPath: copyFolder.appending(path: SavedReading.fileName).path),
-                  "Copying an image within history copies its saved reading")
         await first.finish()
 
         let restarted = try await ReadingStage(root, images: 0)
@@ -1263,7 +1257,6 @@ final class ReadingStage {
 
     func open(_ index: Int, waitForText: Bool = false) async throws {
         try await waitUntil("history") { model.historySettingsReady && model.historyEntries.contains { $0.id == ids[index] } }
-        // Choose the image first, so opening the panel doesn't load another one.
         model.selectHistory(ids[index])
         if !panelOpened {
             panelOpened = true

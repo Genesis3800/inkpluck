@@ -4,35 +4,42 @@ import SwiftUI
 @MainActor
 enum AppearanceChecks {
     static func run(directory: URL) async throws {
-        let clipboard = NSPasteboard.forChecks()
-        defer { clipboard.releaseGlobally() }
-        let model = PanelModel(pasteboard: clipboard, historyStore: HistoryStore(directory: directory))
+        // A picture with its words, beside the list.
+        let stage = try await ReadingStage(directory, images: 1)
+        _ = try stage.store.saveReading(stage.reading(0), for: stage.ids[0])
+        let reader = stage.model!
+        let model = ClipboardModel(reader: reader, clips: ClipHistory(store: ClipStore(directory: directory.appending(path: "clips"))),
+                                   preferences: Preferences(defaults: MemoryDefaults()), pasteboard: stage.board)
+        try await waitUntil("history") { reader.historySettingsReady }
+        model.opened()
+        model.click(stage.ids[0])
+        try await waitUntil("the picture and its words") { reader.canCopyAll && reader.loadProgress == nil }
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             let green = try await snapshot(model, appearance: appearance, backdrop: .green)
             let pink = try await snapshot(model, appearance: appearance, backdrop: .magenta)
             func pixel(_ bitmap: NSBitmapImageRep, x: CGFloat, y: CGFloat) throws -> NSColor {
                 guard let color = bitmap.colorAt(x: Int(x * CGFloat(bitmap.pixelsWide)),
                                                  y: Int(y * CGFloat(bitmap.pixelsHigh)))?.usingColorSpace(.sRGB)
-                else { throw CheckFailure("Could not sample the popup background") }
+                else { throw CheckFailure("Could not sample the window's background") }
                 return color
             }
             // The test's outer margin must expose the backing. An opaque test host
-            // would otherwise let a completely transparent popup pass.
+            // would otherwise let a completely transparent window pass.
             let edgeA = try pixel(green, x: 0.002, y: 0.5)
             let edgeB = try pixel(pink, x: 0.002, y: 0.5)
             try check(abs(edgeA.greenComponent - edgeB.greenComponent) > 0.5,
-                      "The two backdrop colors are visible outside the popup")
-            let samples = [("sidebar", 0.08, 0.55), ("toolbar", 0.48, 0.04),
-                           ("canvas", 0.38, 0.35), ("preview field", 0.72, 0.88),
-                           ("footer", 0.23, 0.98)]
+                      "The two backdrop colors are visible outside the window")
+            let samples = [("the reader's header", 0.35, 0.045), ("canvas", 0.10, 0.35), ("text box", 0.45, 0.90), ("footer", 0.35, 0.987),
+                           ("list", 0.85, 0.55), ("search bar", 0.85, 0.045), ("bottom bar", 0.85, 0.965)]
             for (surface, x, y) in samples {
                 let a = try pixel(green, x: x, y: y)
                 let b = try pixel(pink, x: x, y: y)
                 try check(a.isEqual(b) && (appearance == .aqua ? a.greenComponent > 0.75 : a.greenComponent < 0.35),
-                          "\(surface) follows \(appearance.rawValue) and hides both backdrops")
+                          "With Reduce Transparency, \(surface) follows \(appearance.rawValue) and hides both backdrops")
             }
         }
-        await model.finishHistory()
+        model.closed()
+        await stage.finish()
         try await checkAbout()
     }
 
@@ -88,19 +95,23 @@ enum AppearanceChecks {
         }
     }
 
-    private static func snapshot(_ model: PanelModel, appearance: NSAppearance.Name,
+    /// The clipboard window's surfaces, which are solid with Reduce Transparency.
+    private static func snapshot(_ model: ClipboardModel, appearance: NSAppearance.Name,
                                  backdrop: NSColor) async throws -> NSBitmapImageRep {
-        let host = NSHostingView(rootView: PanelView(model: model).padding(4).background(Color(nsColor: backdrop)))
+        let layout = PanelLayout(icon: nil, visible: CGRect(x: -16000, y: -16000, width: 1352, height: 849))
+        let window = ClipboardView(model: model, layout: layout).frame(width: layout.window.width, height: layout.window.height)
+            .environment(\._accessibilityReduceTransparency, true)
+        let host = NSHostingView(rootView: window.padding(4).background(Color(nsColor: backdrop)))
         let panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: host.fittingSize),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.appearance = NSAppearance(named: appearance)
         panel.contentView = host
         panel.orderBack(nil)
         defer { panel.orderOut(nil) }
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(300))
         host.layoutSubtreeIfNeeded()
         guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
-            throw CheckFailure("Could not render the popup")
+            throw CheckFailure("Could not render the window")
         }
         host.cacheDisplay(in: host.bounds, to: bitmap)
         return bitmap

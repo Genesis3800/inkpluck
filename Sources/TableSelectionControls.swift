@@ -1,45 +1,5 @@
 import SwiftUI
 
-struct TableModeControl: View {
-    let model: PanelModel
-    @State private var showsHelp = false
-    private let hint: LocalizedStringKey = "Drag to select cells. Copy them into Excel or Numbers."
-
-    var body: some View {
-        HStack(spacing: 2) {
-            Button { showsHelp.toggle() } label: {
-                Image(systemName: "questionmark.circle")
-                    .font(.caption)
-                    .frame(width: 20, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .accessibilityLabel("About cell selection")
-            .accessibilityIdentifier("cellSelectionHelp")
-            .help(hint)
-            .popover(isPresented: $showsHelp) {
-                Text(hint).frame(width: 185, alignment: .leading).padding(10)
-            }
-
-            Button("Select Cells", action: model.toggleCellSelection)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(model.isSelectingCells ? .accentColor : nil)
-                .overlay {
-                    if model.isSelectingCells {
-                        RoundedRectangle(cornerRadius: 5)
-                            .strokeBorder(Color.accentColor.opacity(0.6))
-                            .allowsHitTesting(false)
-                    }
-                }
-                .accessibilityAddTraits(model.isSelectingCells ? .isSelected : [])
-                .accessibilityIdentifier("selectTableCells")
-                .help(model.isSelectingCells ? "Return to text selection" : "Select a range of table cells")
-        }
-    }
-}
-
 /// Words or Table. Drags in the picture move it by themselves, and it works by hand too.
 struct WordsTableSwitch: View {
     let model: PanelModel

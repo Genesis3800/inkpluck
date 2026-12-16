@@ -1,12 +1,9 @@
 import SwiftUI
 
-/// Workspace colors, resolved in the appearance of the presenting window. All are opaque except the Changelogs divider.
+/// The colours of About, the Changelogs and the line about an update, resolved in the appearance of their window. All are opaque
+/// except the Changelogs divider.
 struct PanelPalette: ShapeStyle {
     static let window = Self(light: .white, dark: Color(white: 0.15))
-    static let sidebar = Self(light: Color(white: 0.95), dark: Color(white: 0.13))
-    static let canvas = Self(light: Color(white: 0.90), dark: Color(white: 0.09))
-    static let field = Self(light: .white, dark: Color(white: 0.20))
-    static let fieldBorder = Self(light: Color(white: 0.50), dark: Color(white: 0.55))
     static let secondaryText = Self(light: Color(white: 0.32), dark: Color(white: 0.76))
     /// The green tick and the red close button of the "Inkpluck was updated" line: Apple's higher-contrast system
     /// shades, at least 4.4:1 on the light and the dark window.

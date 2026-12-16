@@ -77,7 +77,7 @@ struct ReaderView: View {
         func isShown() -> Bool { reader.result?.image === result.image }
         let cells = CanvasCellSelection(
             tables: reader.tables, tableID: reader.tableSelection?.tableID, rows: reader.tableSelection?.rows ?? [],
-            columns: reader.selectedColumnRange, isActive: reader.isSelectingCells, followsDrag: true,
+            columns: reader.selectedColumnRange, isActive: reader.isSelectingCells,
             commit: { if isShown() { reader.selectCells(tableID: $0, rows: $1, columns: $2, additive: $3) } },
             resize: { if isShown() { reader.resizeCells(tableID: $0, replacingRows: $1, rows: $2, columns: $3) } })
         return SelectionCanvas(
@@ -91,7 +91,7 @@ struct ReaderView: View {
             cellSelection: reader.tables.isEmpty ? nil : cells, links: reader.links,
             copyLink: { isShown() && reader.copyLink($0) }, openLink: { isShown() && reader.openLink($0) },
             matches: found?.image == image ? found?.places ?? [] : [],
-            keyboard: keyboard, opening: .framed(tallerThan: isPage ? 1.2 : 2.5), pixelsPerPoint: result.pixelsPerPoint, zoom: zoom)
+            keyboard: keyboard, tallestWhole: isPage ? 1.2 : 2.5, pixelsPerPoint: result.pixelsPerPoint, zoom: zoom)
     }
 
     private var keyboard: CanvasKeyboard? {

@@ -116,7 +116,6 @@ final class ClipboardModel {
         self.pages = pages
         self.pasteboard = pasteboard
         self.clock = clock
-        reader.opensImagesItself = false
         reader.historyChanged = { [weak self] in self?.historyChanged() }
         pages.show = { [weak self] pixels, scale, id in self?.reader.showPage(pixels, pixelsPerPoint: scale, id: id) }
         pages.hide = { [weak self] in self?.reader.closePages() }

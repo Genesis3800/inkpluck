@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// Disk reads and substring scans stay off the UI actor. The sidebar only retains image IDs.
+/// Disk reads and substring scans stay off the UI actor. The list only retains image IDs.
 private actor SearchDatabase {
     let store: HistoryStore
 

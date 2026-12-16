@@ -80,12 +80,6 @@ enum DeleteSelectionChecks {
             return descendant(of: host) { $0.image === image }
         }
 
-        func fit() {
-            panel.setContentSize(host.fittingSize)
-            panel.setFrameOrigin(CGPoint(x: -16000, y: -16000))
-            host.layoutSubtreeIfNeeded()
-        }
-
         func stroke(from start: CGPoint, to end: CGPoint, adding: Bool = false) async throws {
             guard let image = model.result?.image, let surface = surface() else { throw CheckFailure("Missing screenshot.") }
             try await drag(in: surface, image: image, from: start, to: end, modifiers: adding ? .command : [])
@@ -151,7 +145,7 @@ enum DeleteSelectionChecks {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
-        let host = NSHostingView(rootView: PanelView(model: model).environment(\.accessibilityEnabled, true))
+        let host = NSHostingView(rootView: readerAlone(model))
         let panel = GestureTestPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: host.fittingSize),
                                      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.contentView = host
@@ -162,7 +156,6 @@ enum DeleteSelectionChecks {
 
         try await collectAndOpen(try Data(contentsOf: URL(fileURLWithPath: "Tests/Fixtures/three-words.png")), in: model, on: board)
         try await waitUntil("three words and their letters") { model.result?.fragmentMap != nil && model.canCopyAll }
-        stage.fit()
         try await waitUntil("screenshot") { stage.surface() != nil && stage.canvas() != nil }
         guard let words = model.activeHistoryID, let canvas = stage.canvas() else { throw CheckFailure("Missing three words.") }
         canvas.announce = { [announcements = stage.announcements] in announcements.messages.append($0) }
@@ -389,7 +382,7 @@ enum DeleteSelectionChecks {
     private static func checkCells(_ stage: Stage) async throws {
         let model = stage.model, panel = stage.panel
         guard let table = model.tables.first, table.rowBounds.count == 5 else { throw CheckFailure("Expected five table rows.") }
-        try await pressButton("selectTableCells", in: stage.host)
+        try await pressButton("selectTable", in: stage.host)
         try await waitUntil("cell mode") { model.isSelectingCells }
         func center(_ row: Int, _ column: Int) -> CGPoint {
             let box = table.bounds(rows: row...row, columns: column...column)
@@ -410,7 +403,7 @@ enum DeleteSelectionChecks {
                   model.previewColumnIndices == [2, 3], "Each cell drag numbers the rows it adds")
         let unhandled = panel.unhandledKeys
         try stage.press(backspace)
-        try check(rows == [1, 3], "In Select Cells, Delete removes the rows of the newest drag, even inside a block")
+        try check(rows == [1, 3], "With cells selected, Delete removes the rows of the newest drag, even inside a block")
         try stage.press(backspace)
         try check(rows == [3], "Delete again removes the next newest block, not the lowest")
         try stage.press(forwardDelete, .function)
@@ -429,11 +422,11 @@ enum DeleteSelectionChecks {
         try check(String(decoding: data, as: UTF8.self).contains("\"rowDrags\":") && old.tableSelection?.rows == [1, 3, 4],
                   "A cell draft saved with drag numbers still decodes with the earlier shape")
 
-        // Leaving Select Cells and coming back clears what ⌘Z can bring back.
+        // Going to Words and back to Table clears what ⌘Z can bring back.
         try stage.press(backspace)
-        try await pressButton("selectTableCells", in: stage.host)
+        try await pressButton("selectWords", in: stage.host)
         try await waitUntil("text mode") { !model.isSelectingCells }
-        try await pressButton("selectTableCells", in: stage.host)
+        try await pressButton("selectTable", in: stage.host)
         try await waitUntil("cell mode again") { model.isSelectingCells }
         try await stage.focusCanvas()
         try check(try !stage.undo() && rows == [1, 3], "Switching between text and cells clears what ⌘Z can bring back")
@@ -454,7 +447,7 @@ enum DeleteSelectionChecks {
         try check(try stage.undo() && stage.texts == ["Key", "PA", "D", "WAY"], "⌘Z works on the reopened image")
 
         try await stage.open(rates)
-        try check(model.isSelectingCells && rows == [1, 3], "Select Cells and its rows come back with the image")
+        try check(model.isSelectingCells && rows == [1, 3], "Table and its rows come back with the image")
         try await stage.focusCanvas()
         try check(try !stage.undo() && rows == [1, 3], "Opening another image clears what ⌘Z can bring back in cells")
         try stage.press(backspace)

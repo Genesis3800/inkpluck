@@ -10,7 +10,7 @@ enum DocumentInteractionChecks {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
-        let host = NSHostingView(rootView: PanelView(model: model).environment(\.accessibilityEnabled, true))
+        let host = NSHostingView(rootView: readerAlone(model))
         let panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: host.fittingSize),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.contentView = host
@@ -30,7 +30,7 @@ enum DocumentInteractionChecks {
             throw CheckFailure("Missing table screenshot.")
         }
         try check(!model.isSelectingCells, "Detecting a table leaves ordinary text selection active")
-        try await pressButton("selectTableCells", in: host)
+        try await pressButton("selectTable", in: host)
         try await waitUntil("cell mode") { model.isSelectingCells }
         func hasCellChooser(_ element: AnyObject) -> Bool {
             if element.accessibilityIdentifier?() == "chooseTableCells" || element.accessibilityLabel?() == "Choose Cells" { return true }
@@ -86,9 +86,9 @@ enum DocumentInteractionChecks {
         let corrected = original.replacingOccurrences(of: "$160", with: "$165")
         try check(board.string(forType: .string) == corrected,
                   "Copy Table includes the active cell edit and keeps the cell in its source column")
-        try await pressButton("selectTableCells", in: host)
+        try await pressButton("selectWords", in: host)
         try check(!model.isSelectingCells, "Leaving cell mode restores ordinary screenshot selection")
-        try await PanelZoomChecks.pressZoomSegment("actualSize", in: host)
+        try await PanelZoomChecks.pressZoomNumber("Actual size", in: host)
         try await waitUntil("previous image at 100%") { surface.enclosingScrollView?.magnification == 1 }
         try await checkParagraph(in: host, model: model, clipboard: board)
     }
@@ -130,7 +130,7 @@ enum DocumentInteractionChecks {
               let viewport = surface.enclosingScrollView else {
             throw CheckFailure("Missing paragraph selection surface.")
         }
-        let fit = min(viewport.bounds.width / result.image.size.width, viewport.bounds.height / result.image.size.height)
+        let fit = PanelZoomChecks.openingScale(of: result.image, perPoint: result.pixelsPerPoint, in: viewport)
         try check(fit < 1 && abs(viewport.magnification - fit) < 0.01, "Changing history images starts the next screenshot at Fit")
         // Four printed lines at x=48, separated into two paragraphs in the fixture.
         let lastWidth = ("trip takes about an hour." as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 32)]).width
@@ -140,7 +140,7 @@ enum DocumentInteractionChecks {
         let exact = model.selectionText
         let changeCount = clipboard.changeCount
         try await waitUntil("Vision paragraph boundaries", timeout: .seconds(120)) { model.canJoinWrappedLines }
-        let panelSize = host.fittingSize
+        let frame = viewport.convert(viewport.bounds, to: host)
         func hasNotice(_ text: String, in element: AnyObject, within bounds: CGRect) -> Bool {
             if element.accessibilityIdentifier?() == "copyFooterNotice", element.accessibilityRole?() == .staticText,
                let frame = element.accessibilityFrame?(), !frame.isEmpty, bounds.contains(frame) {
@@ -150,23 +150,26 @@ enum DocumentInteractionChecks {
             }
             return (element.accessibilityChildren?() ?? []).contains { hasNotice(text, in: $0 as AnyObject, within: bounds) }
         }
-        func checkFooter(_ message: String, alongside button: String) async throws {
-            try await waitUntil("visible and accessible \(message) alongside \(button)") {
-                host.layoutSubtreeIfNeeded()
-                guard let bounds = host.window?.convertToScreen(host.convert(host.bounds, to: nil)) else { return false }
-                return hasNotice(message, in: host, within: bounds) && accessibilityButton(button, in: host) != nil
-            }
-            try check(host.fittingSize == panelSize, "The compact panel keeps its size while showing " + message)
-        }
         model.reportUnlocatedText()
-        try await checkFooter("Part of that text couldn’t be located. Use Show Transcript.", alongside: "joinWrappedLines")
+        let notice = "Part of that text couldn’t be located. Use Show Transcript."
+        try await waitUntil("visible and accessible notice alongside Join Wrapped Lines") {
+            host.layoutSubtreeIfNeeded()
+            guard let bounds = host.window?.convertToScreen(host.convert(host.bounds, to: nil)) else { return false }
+            return hasNotice(notice, in: host, within: bounds) && accessibilityButton("joinWrappedLines", in: host) != nil
+        }
+        try check(viewport.convert(viewport.bounds, to: host) == frame, "The picture keeps its size while the tools show " + notice)
         try await pressButton("joinWrappedLines", in: host)
         let paragraphs = model.selectionText.split(separator: "\n", omittingEmptySubsequences: true)
         try check(paragraphs.count == 2 && paragraphs[0].contains("path stays dry") &&
                   paragraphs[1].contains("return trip takes") && clipboard.changeCount == changeCount,
                   "Join Wrapped Lines reflows both recognized paragraphs in the editable preview")
         model.copy(all: false)
-        try await checkFooter("Copied selection.", alongside: "undoJoinWrappedLines")
+        try await waitUntil("Copied on Copy Selection, alongside Undo") {
+            host.layoutSubtreeIfNeeded()
+            return accessibilityButton("copySelection", in: host)?.accessibilityLabel?() == "Copied" &&
+                accessibilityButton("undoJoinWrappedLines", in: host) != nil
+        }
+        try check(viewport.convert(viewport.bounds, to: host) == frame, "The picture keeps its size while Copy Selection says Copied")
         try check(clipboard.string(forType: .string) == model.selectionText,
                   "Copy Selection writes precisely the joined preview")
         try await pressButton("undoJoinWrappedLines", in: host)

@@ -3,7 +3,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum ImageImport {
-    // A sidebar copy already has its own history entry. Other apps read its ordinary PNG.
+    // A picture copied from the list is in history already. Other apps read its ordinary PNG.
     static let historyCopyType = NSPasteboard.PasteboardType("local.inkpluck.history-copy")
 
     enum Input: Sendable {

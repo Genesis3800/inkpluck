@@ -297,11 +297,9 @@ enum RingChecks {
     // MARK: Buttons stay in place
 
     private static func checkButtonsStayPut(_ root: URL) async throws {
-        for (name, width, update) in [("wide", 998.0, false), ("narrow", 560.0, false), ("update", 998.0, true)] {
-            // Live Text finds nothing either, so the third image really has no text.
-            let stage = try await ReadingStage(root.appending(path: name), images: 3, liveText: .empty)
-            let updates = update ? StandInUpdates() : nil
-            let window = PanelWindow(PanelView(model: stage.model, updates: updates), width: width)
+        for (name, width) in [("wide", PanelMetrics.readerPaneWidth), ("narrow", PanelLayout.narrowestReader)] {
+            let stage = try await ReadingStage(root.appending(path: name), images: 2)
+            let window = PanelWindow(ReaderView(reader: stage.model), width: width)
             defer { window.close() }
             try await stage.open(0)
             try await waitUntil("the reader to be asked") { stage.document.isAsked(forWidth: stage.width(0)) }
@@ -315,11 +313,6 @@ enum RingChecks {
             stage.document.answer(with: stage.reading(1), width: stage.width(1))
             try await waitUntil("ready again") { stage.model.loadProgress == nil }
             let after = try await window.buttonFrames()
-            try await stage.open(2)
-            try await waitUntil("the reader to be asked once more") { stage.document.isAsked(forWidth: stage.width(2)) }
-            stage.document.answer(with: .empty(size: stage.size(2)), width: stage.width(2))
-            try await waitUntil("no text") { stage.model.loadProgress == nil && stage.model.result?.awaitingText == false }
-            let empty = try await window.buttonFrames()
             // Accessibility frames of centred labels can round a point either way, so allow one point.
             func same(_ a: [String: CGRect], _ b: [String: CGRect]) -> Bool {
                 a.count == b.count && a.allSatisfy { id, frame in
@@ -327,9 +320,8 @@ enum RingChecks {
                     return abs(frame.minX - other.minX) <= 1 && abs(frame.maxX - other.maxX) <= 1 && abs(frame.minY - other.minY) <= 1
                 }
             }
-            try check(same(before, during) && same(during, after) && same(after, empty) && before.count == 5,
-                      "No button moves before, during or after a load, also for an image without text (\(name))")
-            try check(window.isEnabled("toggleTranscript") == false, "For an image without text, Show Transcript stays greyed out (\(name))")
+            try check(same(before, during) && same(during, after) && before.count == 5,
+                      "No button moves before, during or after a load (\(name))")
             await stage.finish()
         }
     }
@@ -338,7 +330,7 @@ enum RingChecks {
 
     private static func checkLooks(_ root: URL) async throws {
         let stage = try await ReadingStage(root, images: 1)
-        let window = PanelWindow(PanelView(model: stage.model), width: 998)
+        let window = PanelWindow(ReaderView(reader: stage.model), width: PanelMetrics.readerPaneWidth)
         defer { window.close() }
         try await stage.open(0)
         try await waitUntil("VoiceOver label") { window.hasElement(labelled: "Preparing image") }
@@ -450,7 +442,7 @@ extension RingChecks {
     private static func checkDragAcrossSwitch(_ root: URL) async throws {
         let stage = try await ReadingStage(root, images: 2)
         for index in 0..<2 { _ = try stage.store.saveReading(stage.reading(index), for: stage.ids[index]) }
-        let window = PanelWindow(PanelView(model: stage.model), width: 998)
+        let window = PanelWindow(ReaderView(reader: stage.model), width: PanelMetrics.readerPaneWidth)
         defer { window.close() }
         try await stage.open(0)
         guard let span = stage.model.result?.fragmentMap?.span(in: 0..<5) else { throw CheckFailure("No ALPHA on the first image.") }
@@ -478,7 +470,7 @@ extension RingChecks {
         let model = stage.model!
         try stage.store.saveSelection(SavedSelection(nativeText: "LIVE", nativeRanges: [NSRange(location: 0, length: 4)]), for: stage.ids[0])
         try stage.store.saveSelection(SavedSelection(nativeText: "IMAGE", nativeRanges: [NSRange(location: 0, length: 5)]), for: stage.ids[1])
-        let window = PanelWindow(PanelView(model: model), width: 998)
+        let window = PanelWindow(ReaderView(reader: model), width: PanelMetrics.readerPaneWidth)
         defer { window.close() }
         try await stage.open(0)
         let editor = try await focusPreview(in: window.host, showing: "LIVE")
@@ -553,7 +545,7 @@ final class StandInUpdates: UpdateChecking {
 final class PanelWindow {
     let host: NSView
     let panel: NSPanel
-    static let buttons = ["zoomOut", "actualSize", "zoomIn", "fitImage", "toggleTranscript"]
+    static let buttons = ["zoomOut", "actualSize", "zoomIn", "toggleTranscript", "copyAllText"]
 
     init(_ view: some View, width: CGFloat) {
         let host = NSHostingView(rootView: view.environment(\.accessibilityEnabled, true))
@@ -575,8 +567,6 @@ final class PanelWindow {
         }
         return frames
     }
-
-    func isEnabled(_ id: String) -> Bool? { accessibilityButton(id, in: host)?.isAccessibilityEnabled?() }
 
     func hasElement(labelled label: String) -> Bool {
         host.layoutSubtreeIfNeeded()

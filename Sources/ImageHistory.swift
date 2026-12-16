@@ -20,6 +20,7 @@ enum UpdateCheckpointError: LocalizedError {
 @Observable
 final class ImageHistory {
     private(set) var entries: [HistoryEntry] = []
+    /// The image that was open when the history was last read.
     private(set) var preferredID: UUID?
     private(set) var access: NSPasteboard.AccessBehavior
     private(set) var notice: String?
@@ -67,19 +68,8 @@ final class ImageHistory {
     }
     @ObservationIgnored private let quitting = Quitting()
 
-    enum ClipboardWrite: Sendable {
-        case written, superseded, failed
-    }
-
-    enum CopyImageResult: Sendable {
-        case copied(UUID, clipboard: ClipboardWrite)
-        case requiresConfirmation, missing
-    }
-
     private enum Command: Sendable {
         case capture(Capture)
-        case copyImage(UUID, allowingSourceRemoval: Bool, entries: [HistoryEntry], limit: Int, isPaused: Bool, clipboardVersion: Int,
-                       CheckedContinuation<CopyImageResult, any Error>)
         case copyPicture(UUID, clipboardVersion: Int, CheckedContinuation<Bool, any Error>)
         case pin(UUID, Double?, CheckedContinuation<Void, any Error>)
         case ignore(HistoryClipboardVersion)
@@ -145,33 +135,10 @@ final class ImageHistory {
                     } catch {
                         output.yield(.failure("Couldn’t save the image in history. \(error.localizedDescription)"))
                     }
-                case .copyImage(let id, let allowRemoval, var expected, let limit, let paused, let version, let completion):
-                    do {
-                        let result = try await store.copyImage(id, allowingSourceRemoval: allowRemoval)
-                        let response: CopyImageResult
-                        switch result {
-                        case .copied(let insertion, let png):
-                            expected.removeAll { insertion.evicted.contains($0.id) }
-                            expected.insert(insertion.entry, at: 0)
-                            let clipboard = await Self.writeImage(png, to: boardName, ifVersion: version)
-                            response = .copied(insertion.entry.id, clipboard: clipboard)
-                        case .requiresConfirmation: response = .requiresConfirmation
-                        case .missing: response = .missing
-                        }
-                        // Another running copy may have reordered the list, removed the clicked
-                        // row, or changed the quota. Only scan thumbnails when the sidebar is stale.
-                        if (try? store.matchesSidebar(expected, limit: limit, isPaused: paused)) != true,
-                           let current = try? await store.snapshot() {
-                            output.yield(.initial(current))
-                        } else if case .copied(let insertion, _) = result {
-                            output.yield(.inserted(insertion))
-                        }
-                        output.yield(.finished { completion.resume(returning: response) })
-                    } catch { completion.resume(throwing: error) }
                 case .copyPicture(let id, let version, let completion):
                     do {
                         guard let png = try store.original(id),
-                              await Self.writeImage(png, to: boardName, ifVersion: version) == .written else {
+                              await Self.writeImage(png, to: boardName, ifVersion: version) else {
                             completion.resume(returning: false)
                             continue
                         }
@@ -367,7 +334,7 @@ final class ImageHistory {
 
     private func merge(_ insertion: HistoryStore.Insertion) {
         // A later deletion can hide a queued promotion before the UI sees it. Use
-        // the actual IDs evicted on disk, independent of the sidebar's older order.
+        // the actual IDs evicted on disk, independent of the list's older order.
         removeEntries(insertion.evicted)
         let entry = insertion.entry
         // A different running copy can clear a row after this writer has queued its thumbnail.
@@ -379,7 +346,7 @@ final class ImageHistory {
         entries.append(entry)
         entries.sort { HistoryStore.isNewer(($0.date, $0.id), than: ($1.date, $1.id)) }
         // Another copy may have freed a slot or raised the limit. Overflow then
-        // means the sidebar is stale, not that its oldest row was evicted.
+        // means the list is stale, not that its oldest row was evicted.
         if unpinnedCount > retainedCount, let indexed = try? store.indexedImageIDs() {
             removeEntries(Set(entries.lazy.map(\.id)).subtracting(indexed))
         }
@@ -394,7 +361,6 @@ final class ImageHistory {
         for id in ids {
             usedBytes -= sizes.removeValue(forKey: id) ?? 0
             editedSizes.removeValue(forKey: id)
-            if preferredID == id { preferredID = nil }
         }
     }
 
@@ -410,7 +376,7 @@ final class ImageHistory {
         }
         // Queue any available batch before removal, then distinguish a delivered batch
         // from an owner that has claimed the pasteboard but not advertised its images yet.
-        if case .clearCustom = plan.change { monitor?.checkNow() }
+        if case .remove = plan.change { monitor?.checkNow() }
         let version = HistoryClipboardVersion(pasteboard)
         let delivered = monitor?.settled?.version == version.version
         return try await send { .change(plan, version, clipboardWasDelivered: delivered, .now, $0) }
@@ -490,35 +456,24 @@ final class ImageHistory {
 
     // Quit drains the writer in a nested AppKit run loop. Deliver the PNG before the writer
     // finishes, including when a menu action has blocked the main dispatch queue in terminate().
-    private nonisolated static func writeImage(_ png: Data, to name: NSPasteboard.Name, ifVersion version: Int) async -> ClipboardWrite {
+    private nonisolated static func writeImage(_ png: Data, to name: NSPasteboard.Name, ifVersion version: Int) async -> Bool {
         await withCheckedContinuation { completion in
             let loop = CFRunLoopGetMain()
             let modes = [RunLoop.Mode.common.rawValue, RunLoop.Mode.modalPanel.rawValue] as CFArray
             CFRunLoopPerformBlock(loop, modes) {
                 MainActor.assumeIsolated {
                     let item = NSPasteboardItem()
-                    guard item.setData(png, forType: .png), item.setString("1", forType: ImageImport.historyCopyType) else {
-                        completion.resume(returning: .failed)
-                        return
-                    }
                     let board = NSPasteboard(name: name)
-                    guard board.changeCount == version else {
-                        completion.resume(returning: .superseded)
+                    guard item.setData(png, forType: .png), item.setString("1", forType: ImageImport.historyCopyType),
+                          board.changeCount == version else {
+                        completion.resume(returning: false)
                         return
                     }
                     board.clearContents()
-                    completion.resume(returning: board.writeObjects([item]) ? .written : .failed)
+                    completion.resume(returning: board.writeObjects([item]))
                 }
             }
             CFRunLoopWakeUp(loop)
-        }
-    }
-
-    func copyImage(_ id: UUID, allowingSourceRemoval: Bool) async throws -> CopyImageResult {
-        monitor?.checkNow()
-        return try await send {
-            .copyImage(id, allowingSourceRemoval: allowingSourceRemoval, entries: entries, limit: limit, isPaused: isPaused,
-                       clipboardVersion: pasteboard.changeCount, $0)
         }
     }
 
@@ -616,7 +571,6 @@ final class ImageHistory {
     }
 
     func activate(_ id: UUID?) {
-        preferredID = id
         do {
             try store.setActive(id)
             clearNotice(from: .activate)

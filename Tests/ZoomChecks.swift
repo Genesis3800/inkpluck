@@ -7,11 +7,12 @@ enum ZoomChecks {
     static func run(directory: URL) async throws {
         try await checkResolutions()
         try await checkLimits()
-        try checkActivationRules()
+        try checkActivationRules(directory.appending(path: "window"))
         try await checkPanel(directory)
     }
 
-    /// Fit is the smallest zoom and CanvasZoom.maxZoomPercent the largest, for pinches, the buttons and 100% alike.
+    /// Fit leaves room around the picture. It is the smallest zoom and CanvasZoom.maxZoomPercent the largest, for pinches, the
+    /// buttons and 100% alike.
     /// A pinch zooms only after a click on the screenshot gives it keyboard focus.
     private static func checkLimits() async throws {
         let panel = GestureTestPanel(contentRect: CGRect(x: -16000, y: -16000, width: 400, height: 250),
@@ -22,8 +23,8 @@ enum ZoomChecks {
         panel.orderBack(nil)
         defer { panel.orderOut(nil) }
         let zoom = CanvasZoom()
-        // Half size fits it, with a margin above and below.
-        let image = NSImage(size: CGSize(width: 800, height: 400))
+        // Half size fits it, with 24 points left on either side and more above and below.
+        let image = NSImage(size: CGSize(width: 704, height: 352))
         canvas.display(SelectionCanvas(image: image, zoom: zoom))
         canvas.layoutSubtreeIfNeeded()
         func isScale(_ scale: CGFloat) -> Bool { abs(canvas.magnification - scale) < 0.001 }
@@ -63,13 +64,13 @@ enum ZoomChecks {
         try check(isScale(0.5) && !canvas.hasHorizontalScroller && !zoom.canZoomOut, "A pinch out stops at Fit and goes back to fitting")
         try await PanelZoomChecks.pinch([0.015], in: panel, at: center)
         try check(isScale(0.5) && !canvas.hasHorizontalScroller, "A pinch that ends within 2% of Fit ends at Fit")
-        panel.setContentSize(CGSize(width: 600, height: 300))
+        panel.setContentSize(CGSize(width: 576, height: 312))
         canvas.layoutSubtreeIfNeeded()
         try check(isScale(0.75), "After a pinch back to Fit, the screenshot keeps fitting as the panel grows")
         zoom.zoomIn()
         panel.setContentSize(CGSize(width: 1000, height: 600))
         canvas.layoutSubtreeIfNeeded()
-        try check(isScale(1.25) && !canvas.hasHorizontalScroller, "A zoom that the grown panel's Fit passes goes back to Fit")
+        try check(isScale(1) && !canvas.hasHorizontalScroller, "A zoom that the grown panel's Fit passes goes back to Fit, which is never larger than 100%")
 
         // A Retina screenshot's 100% is half its pixels, so its largest zoom is too.
         canvas.display(SelectionCanvas(image: image, pixelsPerPoint: 2, zoom: zoom))
@@ -83,24 +84,20 @@ enum ZoomChecks {
         try await settle()
         try check(isScale(cap / 2) && zoom.percent == Int(CanvasZoom.maxZoomPercent), "Zoom in stops at \(Int(CanvasZoom.maxZoomPercent))% of a Retina screenshot")
 
-        // A tiny picture whose Fit is past the largest zoom stays at Fit.
+        // A tiny picture isn't blown up to fill the pane.
         canvas.display(SelectionCanvas(image: NSImage(size: CGSize(width: 40, height: 20)), zoom: zoom))
         try await settle()
-        try check(isScale(10) && canvas.minMagnification == canvas.maxMagnification, "A tiny picture opens at Fit")
-        try await PanelZoomChecks.pinch(Array(repeating: 0.1, count: 8), in: panel, at: center)
-        try await PanelZoomChecks.pinch(Array(repeating: -0.1, count: 8), in: panel, at: center)
-        zoom.zoomIn()
-        zoom.zoomOut()
+        try check(isScale(1) && canvas.minMagnification == 1 && canvas.maxMagnification == cap && zoom.percent == 100 && !zoom.canZoomOut,
+                  "A tiny picture opens at its real size, which is its smallest zoom")
         zoom.actualSize()
         try await settle()
-        try check(isScale(10) && !canvas.hasHorizontalScroller && !zoom.canZoomIn && !zoom.canZoomOut && zoom.percent == 1000,
-                  "A tiny picture stays at Fit whether pinched or zoomed with the buttons")
-
-        // A picture whose Fit is just below the largest zoom counts as being at both.
-        canvas.display(SelectionCanvas(image: NSImage(size: CGSize(width: 202, height: 101)), zoom: zoom))
+        try check(isScale(1) && !canvas.hasHorizontalScroller && zoom.isFitted, "100% is Fit for a tiny picture")
+        try await PanelZoomChecks.pinch(Array(repeating: 0.1, count: 30), in: panel, at: center)
         try await settle()
-        try check(isScale(400 / 202) && canvas.maxMagnification == cap && !zoom.canZoomIn && !zoom.canZoomOut,
-                  "Zoom in is greyed out when Fit is within 2% of the largest zoom")
+        try check(isScale(cap) && !zoom.canZoomIn, "A pinch takes it as far as \(Int(CanvasZoom.maxZoomPercent))%")
+        try await PanelZoomChecks.pinch(Array(repeating: -0.1, count: 30), in: panel, at: center)
+        try await settle()
+        try check(isScale(1) && !canvas.hasHorizontalScroller && zoom.canZoomIn && !zoom.canZoomOut, "A pinch out takes it back")
 
         // A pinch whose end never arrives, as when the panel closes during it, doesn't let the next pinch through.
         canvas.display(SelectionCanvas(image: image, zoom: zoom))
@@ -118,9 +115,9 @@ enum ZoomChecks {
         try check(isScale(0.6), "A pinch after an interrupted one does nothing once the screenshot has lost focus")
     }
 
-    /// The menu bar panel makes Inkpluck active and gives the focus back when it closes. The checks can't make their own process
-    /// active, so they check the rules, and that a panel without the flag has no activator.
-    private static func checkActivationRules() throws {
+    /// The clipboard window makes Inkpluck active and gives the focus back when it closes. The checks can't make their own
+    /// process active, so they check the rules, and that only the window has an activator.
+    private static func checkActivationRules(_ directory: URL) throws {
         let statusItem = (isVisible: true, isTitled: false)
         let closedWindow = (isVisible: false, isTitled: true)
         let settings = (isVisible: true, isTitled: true)
@@ -137,10 +134,15 @@ enum ZoomChecks {
                   "The panel remembers the app in front when it opens, unless that is Inkpluck, as when it opens again quickly")
         let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
-        let host = NSHostingView(rootView: PanelView(model: PanelModel(pasteboard: board)))
-        host.layoutSubtreeIfNeeded()
-        try check(descendant(of: host) { (_: PanelActivator.Activator) in true } == nil && !NSApp.isActive,
-                  "Only the menu bar panel activates the app")
+        let reader = PanelModel(pasteboard: board)
+        let clips = ClipHistory(store: ClipStore(directory: directory))
+        let model = ClipboardModel(reader: reader, clips: clips, preferences: Preferences(defaults: MemoryDefaults()), pasteboard: board)
+        let layout = PanelLayout(icon: nil, visible: CGRect(x: -16000, y: -16000, width: 1352, height: 849))
+        let window = NSHostingView(rootView: ClipboardView(model: model, layout: layout)), alone = NSHostingView(rootView: readerAlone(reader))
+        for host in [window, alone] as [NSView] { host.layoutSubtreeIfNeeded() }
+        func activator(in host: NSView) -> PanelActivator.Activator? { descendant(of: host) { _ in true } }
+        try check(activator(in: window) != nil && activator(in: alone) == nil && !NSApp.isActive,
+                  "Only the clipboard window activates the app")
     }
 
     /// Only 144 DPI counts as a Retina screenshot. A picture shrunk on import keeps its on-screen size.
@@ -177,8 +179,8 @@ enum ZoomChecks {
             return TextReading(size: CGSize(width: pixels.width, height: pixels.height), text: text, lines: [line], tables: [], links: [])
         }, liveText: nil, clock: SystemReadingClock())
         let model = PanelModel(pasteboard: board, historyStore: store, readers: readers, preparation: preparation.steps)
-        let host = NSHostingView(rootView: PanelView(model: model).environment(\.accessibilityEnabled, true))
-        let panel = NSPanel(contentRect: CGRect(x: -16000, y: -16000, width: 998, height: 660),
+        let host = NSHostingView(rootView: readerAlone(model))
+        let panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: host.fittingSize),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.contentView = host
         panel.orderBack(nil)
@@ -196,44 +198,40 @@ enum ZoomChecks {
             let scroll = try await canvas(in: host, showing: model)
             let fit = scroll.magnification
             fits.append(fit)
+            try check(abs(fit - PanelZoomChecks.openingScale(of: NSImage(size: CGSize(width: 1600, height: 1000)), perPoint: perPoint, in: scroll)) < 0.0001,
+                      "It opens whole, with room around it")
             try await waitUntil("Fit's number") { percent(in: host) == Int((fit * perPoint * 100).rounded()) }
-            try await PanelZoomChecks.pressZoomSegment("actualSize", in: host)
+            try await PanelZoomChecks.pressZoomNumber("Actual size", in: host)
             try await waitUntil("real size") { abs(scroll.magnification - 1 / perPoint) < 0.001 && percent(in: host) == 100 }
             try check(true, perPoint == 2 ? "Clicking the number shows a Retina screenshot at the size it had on screen, as 100%"
                                           : "An ordinary picture keeps today's 100%: one pixel per point")
-            try await pressButton("fitImage", in: host)
         }
         try check(fits.count == 3 && fits.allSatisfy { abs($0 - fits[0]) < 0.0001 },
-                  "Pictures of the same size open in Fit exactly as before, whatever their resolution")
+                  "Large pictures of the same size open in Fit alike, whatever their resolution")
 
-        // A copy within history keeps the original's value.
+        // A picture copied from history and back into it keeps its value.
         guard let retina = model.historyEntries.last?.id else { throw CheckFailure("No Retina image.") }
-        _ = await model.copyImage(retina)
-        guard let copy = model.historyEntries.first?.id, copy != retina else { throw CheckFailure("No copy.") }
-        let copied = await store.pixelsPerPoint(for: copy)
-        try check(abs(copied - 2) < 0.0001, "Copy Image keeps the original's on-screen size")
+        guard await model.copyPicture(retina), let png = board.data(forType: .png) else { throw CheckFailure("No copy.") }
+        let copied = try await ImageImport.decodeKeepingSize(.bytes(png))
+        try check(abs(copied.pixelsPerPoint - 2) < 0.0001, "Copy Image keeps the original's on-screen size")
 
         // Pictures saved by earlier builds have no resolution and count as Retina screenshots.
-        let old = directory.appending(path: "entry-\(copy.uuidString)/image.png")
+        let old = directory.appending(path: "entry-\(retina.uuidString)/image.png")
         guard let pixels = NSBitmapImageRep(data: try Data(contentsOf: old))?.cgImage,
               let destination = CGImageDestinationCreateWithURL(old as CFURL, "public.png" as CFString, 1, nil) else {
             throw CheckFailure("Could not rewrite the picture.")
         }
         CGImageDestinationAddImage(destination, pixels, nil)
         guard CGImageDestinationFinalize(destination) else { throw CheckFailure("Could not save the picture.") }
-        let unmarked = await store.pixelsPerPoint(for: copy)
+        let unmarked = await store.pixelsPerPoint(for: retina)
         try check(abs(unmarked - 2) < 0.0001, "An image saved without a resolution counts as a Retina screenshot")
 
-        // A tiny picture is past the largest zoom at Fit, so it stays at Fit.
         try await collectAndOpen(try picture(width: 100, height: 50, dpi: 72, shade: 0.4), in: model, on: board)
         let tiny = try await canvas(in: host, showing: model)
-        let fit = tiny.magnification
-        try await PanelZoomChecks.pressZoomSegment("actualSize", in: host)
-        try await waitUntil("greyed-out zoom buttons") {
-            PanelZoomChecks.isEnabled("zoomIn", in: host) == false && PanelZoomChecks.isEnabled("zoomOut", in: host) == false
+        try await waitUntil("only Zoom out greyed out") {
+            PanelZoomChecks.isEnabled("zoomIn", in: host) == true && PanelZoomChecks.isEnabled("zoomOut", in: host) == false
         }
-        try check(fit > CanvasZoom.maxZoomPercent / 100 && abs(tiny.magnification - fit) < 0.0001 && percent(in: host) == Int((fit * 100).rounded()),
-                  "A tiny picture stays at Fit, with Zoom in and Zoom out greyed out")
+        try check(tiny.magnification == 1 && percent(in: host) == 100, "A tiny picture opens at its real size, with Zoom out greyed out")
         await model.finishHistory()
     }
 
@@ -252,9 +250,8 @@ enum ZoomChecks {
 
     private static func percent(in host: NSView) -> Int? {
         host.layoutSubtreeIfNeeded()
-        guard let label = accessibilityButton("actualSize", in: host)?.accessibilityLabel?(),
-              let number = label.split(separator: " ").compactMap({ Int($0) }).first else { return nil }
-        return number
+        let value: String? = accessibilityButton("actualSize", in: host)?.accessibilityValue?()
+        return value.flatMap { Int($0.dropLast()) }
     }
 
     /// A picture with some text and, if given, a stored resolution.

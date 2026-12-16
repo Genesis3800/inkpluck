@@ -119,7 +119,7 @@ final class InkpluckUpdates: UpdateChecking {
 }
 
 /// Sparkle's gentle reminders for a menu-bar app: an update found by a scheduled check shows as an arrow in the
-/// panel's toolbar instead of a window, unless Inkpluck is in front right after the user's own action.
+/// clipboard window's bottom bar instead of a window, unless Inkpluck is in front right after the user's own action.
 @MainActor
 private final class UpdateReminders: NSObject, @MainActor SPUStandardUserDriverDelegate {
     weak var owner: InkpluckUpdates?

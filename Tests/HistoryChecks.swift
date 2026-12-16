@@ -70,7 +70,7 @@ enum HistoryChecks {
             try await wait("unopened panel capture") { model.historyEntries.count == 1 }
             try expect(model.result == nil, "Images arrive before the panel opens")
             let first = model.historyEntries[0].id
-            model.opened()
+            try await openImage(first, in: model)
             try await wait("first image OCR") { model.result?.fragmentMap != nil }
             let (way, key) = try wordParts()
             model.commitFragment(way, additive: false)
@@ -99,7 +99,7 @@ enum HistoryChecks {
             try await choose(first)
             try expect(model.mode == .verify && model.fragments.map(\.id) == originalIDs && model.fragments.map(\.span) == originalSpans &&
                        model.selectionText == "WAY · Key", "Switching away and back restores ordered highlights and the edited preview")
-            try expect(board.changeCount == version, "Choosing a thumbnail preserves the clipboard")
+            try expect(board.changeCount == version, "Choosing an image preserves the clipboard")
 
             model.dismissed()
             try copyImage(firstData)
@@ -125,7 +125,8 @@ enum HistoryChecks {
             return
         }
 
-        model.opened()
+        guard let last = try await store.snapshot().activeID else { throw HistoryFailure("Missing the image that was open") }
+        try await openImage(last, in: model)
         try await wait("cold launch restore") { model.canCopySelection && model.historyEntries.count == 2 }
         let first = model.activeHistoryID!
         let second = model.historyEntries.first { $0.id != first }!.id
@@ -223,7 +224,7 @@ extension HistoryChecks {
         try await checkDeletionFailure(pixels, directory: directory.appending(path: "protected"))
         try await checkMissingIndex(pixels, directory: directory.appending(path: "missing-index"))
         try await checkLegacySelections(pixels, directory: directory.appending(path: "legacy-selections"))
-        try await checkClearCustom(pixels, directory: directory.appending(path: "clear-custom"))
+        try await checkRemovals(pixels, directory: directory.appending(path: "removals"))
         try checkUpdateOffers()
         try checkQuitCheckpoint()
         try await checkFailedClearAtQuit(pixels, directory: directory.appending(path: "clear-at-quit"))
@@ -237,10 +238,10 @@ extension HistoryChecks {
         try await checkLockedSearchCache(pixels, directory: directory.appending(path: "locked-search"))
         try await checkNoticesClear(pixels, directory: directory.appending(path: "notices"))
         let model = PanelModel(pasteboard: board, historyStore: store)
-        model.opened()
+        try await openImage(old.id, in: model)
         try await wait("legacy image") { model.historySettingsReady && model.result?.fragmentMap != nil }
-        try expect(model.imageLimit == 20 && model.automaticCollection && model.activeHistoryID == old.id,
-                   "Build 4 history opens with the previous image, automatic collection, and a limit of 20")
+        try expect(model.imageLimit == 20 && model.automaticCollection && model.historyEntries.map(\.id) == [old.id],
+                   "Build 4 history opens with its image, automatic collection, and a limit of 20")
         await model.requestImageLimit(50)
         try expect(model.imageLimit == 50 && model.storageConfirmation == nil, "Raising the limit takes effect without confirmation")
         await model.requestImageLimit(27)
@@ -298,7 +299,7 @@ extension HistoryChecks {
         await model.finishHistory()
 
         let reopened = PanelModel(pasteboard: board, historyStore: store)
-        reopened.opened()
+        try await openImage(pausedIDs[0], in: reopened)
         try await wait("preferences after relaunch") { reopened.historySettingsReady && reopened.canCopyAll }
         try expect(!reopened.automaticCollection && reopened.imageLimit == 2 && reopened.historyEntries.map(\.id) == pausedIDs,
                    "Collection and the image limit survive a fresh model and archive reload")
@@ -346,7 +347,7 @@ extension HistoryChecks {
         await cleared.finishHistory()
         let enlarged = try await store.snapshot()
         try expect(cleared.historyEntries.count == 22 && enlarged.entries.count == 22 && enlarged.settings.limit == 27,
-                   "A custom limit above 20 is honored by both the sidebar and the persisted archive")
+                   "A custom limit above 20 is honored by both the list and the persisted archive")
     }
 
     private static func checkUpdateOffers() throws {
@@ -438,7 +439,7 @@ extension HistoryChecks {
         let store = HistoryStore(directory: directory)
         guard let id = try await store.insert(pixels)?.id else { throw HistoryFailure("Missing quit fixture") }
         let model = PanelModel(pasteboard: board, historyStore: store)
-        model.opened()
+        try await openImage(id, in: model)
         try await wait("image for Clear All at Quit") { model.canCopyAll && model.result?.fragmentMap != nil }
         guard let word = model.result?.fragmentMap?.word(at: CGPoint(x: 230, y: 269)) else {
             throw HistoryFailure("Missing quit selection")
@@ -482,7 +483,7 @@ extension HistoryChecks {
             let store = HistoryStore(directory: archive)
             guard let entry = try await store.insert(pixels) else { throw HistoryFailure("Missing update fixture") }
             let model = PanelModel(pasteboard: board, historyStore: store)
-            model.opened()
+            try await openImage(entry.id, in: model)
             try await wait("update fixture") { model.result?.fragmentMap != nil }
             await model.requestImageLimit(1)
             guard model.imageLimit == 1, let word = model.result?.fragmentMap?.word(at: CGPoint(x: 230, y: 269)) else {
@@ -571,53 +572,34 @@ extension HistoryChecks {
         #endif
     }
 
-    private static func checkClearCustom(_ pixels: CGImage, directory: URL) async throws {
+    private static func checkRemovals(_ pixels: CGImage, directory: URL) async throws {
         let ids = try await seedArchive(pixels, directory: directory, count: 14, limit: 27) // oldest first
         let store = HistoryStore(directory: directory)
         for id in ids { _ = try store.saveTranscript("AIRWAY", for: id) }
         let first = ids[0]
-        try store.setActive(first)
         let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: store)
-        model.opened()
+        try await openImage(first, in: model)
         try await wait("oldest screenshot in editor") { model.activeHistoryID == first && model.result?.fragmentMap != nil }
         guard let word = model.result?.fragmentMap?.word(at: CGPoint(x: 230, y: 269)) else { throw HistoryFailure("Missing word") }
         model.commitFragment(word, additive: false)
         model.editCopyPreview("Retained edit")
         let fragmentIDs = model.fragments.map(\.id)
 
-        let frozen = model.historyEntries
-        for number in [-1, 0, ids.count + 1, Int.max] {
-            model.requestClearCustom(number...number, in: frozen)
-            try expect(model.storageConfirmation == nil && model.historyEntries.count == 14,
-                       "Invalid image number \(number) cannot start a deletion")
-        }
-        model.requestClearCustom(1...1, in: frozen)
-        try expect(model.storageConfirmation?.plan.affectedIDs == [ids[13]],
-                   "Number one identifies the most recently copied screenshot")
-        model.cancelStorageChange()
-        try expect(try store.indexedTranscriptIDs() == Set(ids) && model.historyEntries.map(\.id) == Array(ids.reversed()),
-                   "Canceling numbered cleanup preserves history and its search index")
-
-        // Re-copy between the first keystroke and the confirmation request.
+        // A copy changes the order before the images are removed.
         let png = try Data(contentsOf: directory.appending(path: "entry-\(first)/image.png"))
         board.clearContents()
         guard board.setData(png, forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
         model.opened()
         try await wait("oldest screenshot promoted by recopy") { model.historyEntries.first?.id == first }
         let version = board.changeCount
-        model.requestClearCustom(9...13, in: frozen)
         let removed = Set(ids[1...5])
-        try expect(model.storageConfirmation?.plan.affectedIDs == removed &&
-                   model.storageConfirmation?.numberedEntries.map(\.number) == Array(9...13) &&
-                   model.storageConfirmation?.numberedEntries.map(\.entry.id) == Array(ids[1...5].reversed()),
-                   "An inclusive middle range confirms the five originally numbered thumbnails after a re-copy")
-        await model.confirmStorageChange()
+        await model.removeImages(removed)
         let kept = [first] + ids.dropFirst(6).reversed()
         let saved = try await store.snapshot()
         try expect(saved.entries.map(\.id) == kept && saved.settings.limit == 27 && model.imageLimit == 27,
-                   "One-time cleanup retains the nine unselected screenshots in order and preserves the saved limit")
+                   "Deleting five screenshots retains the nine others in order and preserves the saved limit")
         try expect(model.activeHistoryID == first && model.fragments.map(\.id) == fragmentIDs &&
                    model.selectionText == "Retained edit" && board.changeCount == version &&
                    (try store.selection(for: first)).fragments.map(\.text).joined() == "Retained edit",
@@ -634,12 +616,10 @@ extension HistoryChecks {
         try expect(try store.settings().ignoredClipboard == deliveredBatch,
                    "Partial cleanup remembers the clipboard batch already delivered")
         let previousDate = model.historyEntries.first?.date
-        let pendingVersion = board.clearContents() // The owner will publish its PNG after confirmation.
-        let last = kept.count
-        model.requestClearCustom(last...last, in: model.historyEntries)
-        await model.confirmStorageChange()
-        try expect(model.activeHistoryID != oldest && model.historyEntries.map(\.id) == Array(kept.dropLast()),
-                   "Removing the displayed oldest image leaves only the eight surviving entries")
+        let pendingVersion = board.clearContents() // The owner will publish its PNG after the deletion.
+        await model.removeImages([oldest])
+        try expect(model.activeHistoryID == nil && model.result == nil && model.historyEntries.map(\.id) == Array(kept.dropLast()),
+                   "Removing the displayed oldest image closes it and leaves only the eight surviving entries")
         try expect(try store.settings().ignoredClipboard == deliveredBatch,
                    "Partial cleanup does not suppress an undelivered clipboard version")
         guard board.setData(png, forType: .png), board.changeCount == pendingVersion else {
@@ -651,56 +631,50 @@ extension HistoryChecks {
         guard let nextOldest = model.historyEntries.last?.id else { throw HistoryFailure("Missing oldest image") }
         model.selectHistory(nextOldest)
         try await wait("opening image before external removal") { model.activeHistoryID == nextOldest && model.canCopyAll }
-        let beforeExternal = model.historyEntries
-        model.requestClearCustom(1...8, in: beforeExternal)
-        // Another running copy can remove an image while this confirmation sheet is open.
+        // Another running copy can remove an image that this one is about to remove.
+        let beforeExternal = model.historyEntries.map(\.id)
         let other = HistoryStore(directory: directory)
-        let one = HistoryChange.clearCustom(8...8).plan(for: beforeExternal.map(\.id))
-        _ = try other.apply(one, clipboard: HistoryClipboardVersion(board), requestedAt: .now)
-        await model.confirmStorageChange()
-        try expect(model.historyEntries.count == 7 && model.storageConfirmation == nil && model.settingsError != nil,
-                   "Losing a confirmed target cancels the entire batch without deleting the seven survivors")
-        try expect(model.activeHistoryID == nil && model.result == nil && !model.canCopyAll,
-                   "An image already deleted by another copy closes after the stale request")
-        model.requestClearCustom(1...8, in: beforeExternal)
-        try expect(model.storageConfirmation == nil && model.settingsError != nil,
-                   "Missing targets are rejected even before a confirmation is presented")
-        model.requestClearCustom(1...7, in: model.historyEntries)
-        await model.confirmStorageChange()
+        _ = try other.apply(HistoryChange.remove([nextOldest]).plan(for: beforeExternal), clipboard: HistoryClipboardVersion(board),
+                            requestedAt: .now)
+        let all = HistoryChange.remove(Set(beforeExternal)).plan(for: beforeExternal)
+        let outcome = try store.apply(all, clipboard: HistoryClipboardVersion(board), requestedAt: .now)
+        let survivors = try await store.snapshot().entries.map(\.id)
+        try expect(outcome == .targetsMissing && survivors == Array(beforeExternal.dropLast()),
+                   "Losing one of its images cancels an entire removal without deleting the seven survivors")
+        await model.removeImages([nextOldest])
+        try expect(model.activeHistoryID == nil && model.result == nil && !model.canCopyAll && model.historyEntries.count == 7,
+                   "An image already deleted by another copy closes after the late request")
+        await model.removeImages(Set(model.historyEntries.map(\.id)))
         try expect(model.historyEntries.isEmpty && model.result == nil && model.imageLimit == 27 && board.changeCount == pendingVersion,
-                   "Clearing exactly the remaining count empties the editor and archive and preserves the limit")
+                   "Deleting exactly the remaining images empties the archive and preserves the limit")
         await model.finishHistory()
         let reopened = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         reopened.startHistory()
         await reopened.finishHistory()
         try expect(try await store.snapshot().entries.isEmpty && store.indexedTranscriptIDs().isEmpty,
-                   "Relaunch after clearing all by count cannot restore the old clipboard image or search results")
+                   "Relaunch after deleting every image cannot restore the old clipboard image or search results")
 
         let externalDirectory = directory.appending(path: "external-clear")
         let pair = try await seedArchive(pixels, directory: externalDirectory, count: 2, limit: 20)
         let externalStore = HistoryStore(directory: externalDirectory)
-        try externalStore.setActive(pair[1])
         let emptyBoard = NSPasteboard.forChecks()
         defer { emptyBoard.releaseGlobally() }
         let reviewing = PanelModel(pasteboard: emptyBoard, historyStore: externalStore)
-        reviewing.opened()
+        try await openImage(pair[1], in: reviewing)
         try await wait("opening the newer image before external clear") { reviewing.activeHistoryID == pair[1] && reviewing.canCopyAll }
-        reviewing.requestClearCustom(2...2, in: reviewing.historyEntries)
-        // The selected image is re-copied and another image arrives while confirmation is open.
+        // The image to remove is re-copied and another image arrives, which this list hasn't heard of.
         let recopy = try await externalStore.insert(pixels)
         let newPixels = try await ImageImport.decode(.bytes(variant(pixels, number: 52)))
         guard let newImage = try await externalStore.insert(newPixels) else { throw HistoryFailure("Missing concurrent capture") }
-        await reviewing.confirmStorageChange()
+        await reviewing.removeImages([pair[0]])
         try expect(recopy?.id == pair[0] && reviewing.historyEntries.map(\.id) == [newImage.id, pair[1]] &&
-                   reviewing.activeHistoryID == pair[1] && reviewing.settingsError == nil,
-                   "After capture and promotion only the originally confirmed image is removed")
-        reviewing.requestClearCustom(1...1, in: reviewing.historyEntries)
-        let all = HistoryChange.clear.plan(for: reviewing.historyEntries.map(\.id))
-        _ = try externalStore.apply(all, clipboard: HistoryClipboardVersion(emptyBoard), requestedAt: .now)
-        await reviewing.confirmStorageChange()
-        try expect(reviewing.historyEntries.isEmpty && reviewing.storageConfirmation == nil &&
-                   reviewing.activeHistoryID == nil && reviewing.result == nil && !reviewing.canCopyAll,
-                   "An externally emptied archive closes the editor even when the newer open image was outside the original request")
+                   reviewing.activeHistoryID == pair[1] && reviewing.notice == nil,
+                   "After capture and promotion only the originally chosen image is removed")
+        let everything = HistoryChange.clear.plan(for: reviewing.historyEntries.map(\.id))
+        _ = try externalStore.apply(everything, clipboard: HistoryClipboardVersion(emptyBoard), requestedAt: .now)
+        await reviewing.removeImages([newImage.id])
+        try expect(reviewing.historyEntries.isEmpty && reviewing.activeHistoryID == nil && reviewing.result == nil && !reviewing.canCopyAll,
+                   "An externally emptied archive closes the open image even when it was outside the original request")
         await reviewing.finishHistory()
     }
 
@@ -716,8 +690,8 @@ extension HistoryChecks {
         try await wait("loading history for concurrent edits") { history.isReady }
         for quitting in [false, true] {
             let previous = try store.selection(for: survivor).nativeText
-            let last = history.entries.count
-            let plan = history.plan(.clearCustom(last...last))
+            guard let last = history.entries.last?.id else { throw HistoryFailure("Nothing left to clean up") }
+            let plan = history.plan(.remove([last]))
             let cleanup = Task.immediate { try await history.apply(plan) }
             let text = quitting ? "Saved at quit" : "Saved after cleanup"
             history.save(SavedSelection(nativeText: "First edit"), for: survivor)
@@ -793,7 +767,7 @@ extension HistoryChecks {
         let source = try Data(contentsOf: seedFolder.appending(path: "image.png"))
         guard board.setData(source, forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
         try await wait("legacy duplicate promotion") { model.historyEntries.first?.id == seedID }
-        try expect(model.historyEntries.count == 501, "Promoting a duplicate preserves all legacy rows in the sidebar")
+        try expect(model.historyEntries.count == 501, "Promoting a duplicate preserves all legacy rows in the list")
         await model.requestImageLimit(499)
         try expect(model.storageConfirmation?.removedCount == 2, "Trimming 501 images to 499 previews two removals")
         model.cancelStorageChange()
@@ -961,7 +935,7 @@ extension HistoryChecks {
         }
         func reopen() async throws -> PanelModel {
             let model = PanelModel(pasteboard: board, historyStore: store)
-            model.opened()
+            try await openImage(id, in: model)
             try await wait("legacy selection and character map") { model.result?.fragmentMap != nil && model.canCopyAll }
             return model
         }
@@ -976,7 +950,7 @@ extension HistoryChecks {
         } onChange: {
             Task { @MainActor in model.changeMode(.transcript) }
         }
-        model.opened()
+        try await openImage(id, in: model)
         try await wait("geometry while viewing the legacy transcript") {
             model.mode == .transcript && model.result?.fragmentMap != nil && model.canCopyAll
         }
@@ -1056,7 +1030,7 @@ extension HistoryChecks {
         _ = try store.saveSelection(SavedSelection(nativeText: "Retained", nativeRanges: [NSRange(location: 0, length: 8)],
                                                    preservesImageText: true), for: blankID)
         let emptyOCR = PanelModel(pasteboard: board, historyStore: store)
-        emptyOCR.opened()
+        try await openImage(blankID, in: emptyOCR)
         try await wait("legacy text with an empty new recognition") { emptyOCR.result != nil && emptyOCR.canEditCopyPreview }
         try expect(!emptyOCR.canCopyAll && emptyOCR.selectionText == "Retained", "A saved preview stays editable when new OCR is empty")
         emptyOCR.editCopyPreview("Retained edit")
@@ -1108,7 +1082,7 @@ extension HistoryChecks {
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         model.startHistory()
-        try await wait("pending cleanup with an empty sidebar") { model.historySettingsReady }
+        try await wait("pending cleanup with an empty list") { model.historySettingsReady }
         try expect(model.historyCleanupPending && model.historyEntries.isEmpty && files.fileExists(atPath: blocked.path),
                    "An undeletable screenshot is reported as pending cleanup when history reopens with zero entries")
         await model.requestClearHistory()
@@ -1140,7 +1114,7 @@ extension HistoryChecks {
         defer { unstick() }
         let store = HistoryStore(directory: directory)
         let newer = try await ImageImport.decode(.bytes(variant(pixels, number: 3)))
-        // The image was saved, so no error notice may show, and the sidebar must drop the evicted row.
+        // The image was saved, so no error notice may show, and the list must drop the evicted row.
         let saved = try? await store.capture(newer, at: Date(), promoteExisting: true, automaticClipboard: nil, submittedAt: .now)
         unstick()
         let after = try await store.snapshot()
@@ -1251,7 +1225,7 @@ extension HistoryChecks {
                    "A search cache that can't be changed doesn't block a capture that evicts the oldest image")
         try lockCache()
         let stamp = HistoryClipboardVersion(board: "fixture", boot: "fixture", version: 1)
-        let plan = HistoryChange.clearCustom(1...1).plan(for: after.entries.map(\.id))
+        let plan = HistoryChange.remove([after.entries[0].id]).plan(for: after.entries.map(\.id))
         let deleted = try? store.apply(plan, clipboard: stamp, requestedAt: .now)
         let remaining = try await store.snapshot()
         try expect(deleted == .applied && remaining.entries.map(\.id) == [ids[1]] &&

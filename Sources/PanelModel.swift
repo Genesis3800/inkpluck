@@ -15,10 +15,8 @@ enum ResultViewMode: String, Codable, Sendable {
     }
 }
 
-struct StorageConfirmation: Identifiable {
-    let id = UUID()
+struct StorageConfirmation {
     let plan: HistoryChangePlan
-    var numberedEntries: [NumberedHistoryEntry] = []
     var removedCount: Int { plan.affectedIDs.count }
 }
 
@@ -79,11 +77,6 @@ final class PanelModel {
     private let openAddress: (URL) -> Bool
     @ObservationIgnored private var panelVisible = false
     @ObservationIgnored private var restoringAfterUpdate = false
-    // A screenshot newer than this one is what the user has come to see.
-    @ObservationIgnored private var newestSeen: Date?
-    // Copies made before the panel opened can still be on their way into history.
-    @ObservationIgnored private var followsCopiesUntil: Date?
-    @ObservationIgnored private var keepsEditorOnOpen = false
     @ObservationIgnored private var finishingUpdate = false
     @ObservationIgnored private var draftNeedsCheckpoint = false
     @ObservationIgnored private var clearingHistory = false
@@ -123,8 +116,6 @@ final class PanelModel {
     /// The open image's removals, newest last.
     @ObservationIgnored private var removals: [Removal] = []
 
-    /// Opens the newest or last image by itself. The clipboard window decides that on its own, so it turns this off.
-    @ObservationIgnored var opensImagesItself = true
     /// Images were added, removed or changed.
     @ObservationIgnored var historyChanged: (() -> Void)?
     /// Reads a copied text or files, and receives what it read. The app connects these to the clipboard window's list. A clip
@@ -157,17 +148,8 @@ final class PanelModel {
 
     var footerNotice: String? { notice ?? evictedDraftNotice }
 
-    var hasHistory: Bool { history != nil }
     var historyEntries: [HistoryEntry] { history?.entries ?? [] }
     var historySearch: HistorySearch? { history?.search }
-    var filteredHistoryEntries: [NumberedHistoryEntry] {
-        guard let history else { return [] }
-        let matches = history.search.isFiltering ? history.search.matches : nil
-        return history.entries.enumerated().compactMap { offset, entry in
-            guard matches?.contains(entry.id) != false else { return nil }
-            return NumberedHistoryEntry(number: offset + 1, entry: entry)
-        }
-    }
     var needsHistoryTrim: Bool { (history?.unpinnedCount ?? 0) > HistorySettings.imageLimits.upperBound }
     var historyNotice: String? {
         if let notice = history?.notice { return notice }
@@ -181,17 +163,13 @@ final class PanelModel {
     }
 
     func startHistory(restoringAfterUpdate: Bool = false) {
-        if restoringAfterUpdate {
-            self.restoringAfterUpdate = true
-            keepsEditorOnOpen = true
-        }
+        if restoringAfterUpdate { self.restoringAfterUpdate = true }
         history?.start(restoringAfterUpdate: restoringAfterUpdate,
                        captureClip: { [weak self] in self?.captureClip($0) },
                        onClip: { [weak self] in self?.onClip($0, $1) },
                        isExcluded: { [weak self] in self?.isExcluded() ?? false }) { [weak self] in
-            guard let self, let history else { return }
-            if newestSeen == nil, history.isReady { newestSeen = history.entries.first?.date ?? .distantPast }
-            showHistory()
+            self?.historyChanged?()
+            self?.restoreAfterUpdate()
         }
     }
 
@@ -273,66 +251,6 @@ final class PanelModel {
         await requestChange(history.plan(.clear))
     }
 
-    private let missingCustomImages = "Some selected images are no longer in history. Enter the numbers again."
-
-    func requestClearCustom(_ numbers: ClosedRange<Int>, in frozenEntries: [HistoryEntry]) {
-        guard historySettingsReady, !isChangingHistory, !finishingUpdate, let history,
-              numbers.lowerBound >= 1, numbers.upperBound <= frozenEntries.count else { return }
-        let entries = frozenEntries[(numbers.lowerBound - 1)..<numbers.upperBound]
-        let plan = HistoryChangePlan(change: .clearCustom(numbers), affectedIDs: Set(entries.map(\.id)))
-        guard plan.affectedIDs.isSubset(of: Set(history.entries.map(\.id))) else {
-            settingsError = missingCustomImages
-            return
-        }
-        settingsError = nil
-        storageConfirmation = StorageConfirmation(plan: plan, numberedEntries: zip(numbers, entries).map(NumberedHistoryEntry.init))
-    }
-
-    /// Returns true only if making room would remove the source and its edits.
-    @discardableResult
-    func copyImage(_ id: UUID, allowingSourceRemoval: Bool = false) async -> Bool {
-        guard let history, history.isReady, !isChangingHistory, !finishingUpdate, storageConfirmation == nil else { return false }
-        isChangingHistory = true
-        defer { isChangingHistory = false }
-        clearNotice()
-        do {
-            switch try await history.copyImage(id, allowingSourceRemoval: allowingSourceRemoval) {
-            case .requiresConfirmation:
-                return true
-            case .missing:
-                notice = "This image is no longer in history."
-            case .copied(let newID, let clipboard):
-                // The copy shares the saved reading. Each editor still loads its own saved draft.
-                history.search.query = ""
-                selectHistory(newID)
-                switch clipboard {
-                case .written: break
-                case .superseded:
-                    notice = "Created a history copy. Your newer clipboard item was kept."
-                case .failed:
-                    notice = "Created a history copy, but couldn’t copy the image to the clipboard."
-                }
-            }
-        } catch {
-            notice = "Couldn’t copy this image. \(error.localizedDescription)"
-        }
-        return false
-    }
-
-    /// Deletes one image after the user has confirmed it in the sidebar.
-    func deleteImage(_ id: UUID) async {
-        guard historySettingsReady, !isChangingHistory, !finishingUpdate, storageConfirmation == nil,
-              let position = historyEntries.firstIndex(where: { $0.id == id }) else { return }
-        settingsError = nil
-        clearNotice()
-        let number = position + 1
-        await applyStorageChange(HistoryChangePlan(change: .clearCustom(number...number), affectedIDs: [id]))
-        // Another running copy may have deleted it first. Report only an image that is still here.
-        if historyEntries.contains(where: { $0.id == id }) { notice = settingsError }
-        settingsError = nil
-        showHistory()
-    }
-
     private func requestChange(_ plan: HistoryChangePlan) async {
         guard historySettingsReady, !isChangingHistory, !finishingUpdate else { return }
         settingsError = nil
@@ -358,30 +276,18 @@ final class PanelModel {
         guard let history else { return }
         let session = settingsSession
         isChangingHistory = true
-        switch plan.change {
-        case .clearCustom, .clear: clearingHistory = true
-        case .limit: clearingHistory = false
-        }
+        clearingHistory = plan.change == .clear
         defer { isChangingHistory = false; clearingHistory = false }
         var proposal = plan
         do {
             while true {
-                let outcome = try await history.apply(proposal)
-                switch outcome {
-                case .applied:
+                guard case .stale(let updated) = try await history.apply(proposal), session == settingsSession else { return }
+                if !updated.affectedIDs.isEmpty {
+                    storageConfirmation = StorageConfirmation(plan: updated)
                     return
-                case .targetsMissing:
-                    if session == settingsSession { settingsError = missingCustomImages }
-                    return
-                case .stale(let updated):
-                    guard session == settingsSession else { return }
-                    if !updated.affectedIDs.isEmpty {
-                        storageConfirmation = StorageConfirmation(plan: updated)
-                        return
-                    }
-                    guard case .limit = updated.change else { return }
-                    proposal = updated
                 }
+                guard case .limit = updated.change else { return }
+                proposal = updated
             }
         } catch {
             settingsError = "Couldn’t update image history. \(error.localizedDescription)"
@@ -420,28 +326,14 @@ final class PanelModel {
         clearNotice()
     }
 
-    private func showHistory() {
-        historyChanged?()
-        guard opensImagesItself || restoringAfterUpdate else { return }
-        guard panelVisible || restoringAfterUpdate, !clearingHistory, let history else { return }
-        if let copied = newScreenshot {
-            show(copied)
-            return
+    /// Opens the image whose edits were saved for the update, before new copies can push it out of history.
+    private func restoreAfterUpdate() {
+        guard restoringAfterUpdate, !clearingHistory, result == nil, work == nil, let history else { return }
+        if let edited = history.entries.first(where: { $0.id == history.preferredID && $0.thumbnail != nil }) {
+            selectHistory(edited.id)
+        } else if history.isReady || history.notice != nil {
+            finishUpdateRestoration()
         }
-        guard result == nil, work == nil else { return }
-        let previous = history.entries.first { $0.id == history.preferredID && $0.thumbnail != nil }
-        if let entry = previous ?? history.entries.first(where: { $0.thumbnail != nil }) { show(entry.id) }
-        else if history.isReady || history.notice != nil { finishUpdateRestoration() }
-    }
-
-    /// A screenshot copied while the panel was closed replaces the one on display, whose edits are already saved.
-    private var newScreenshot: UUID? {
-        guard panelVisible, !restoringAfterUpdate, let followsCopiesUntil, let newestSeen,
-              let newest = history?.entries.first, newest.thumbnail != nil, newest.date > newestSeen, newest.date <= followsCopiesUntil,
-              newest.id != activeHistoryID, newest.id != loadingHistoryID else { return nil }
-        // Text on an image that isn't in history exists only in the editor.
-        let isSaved = activeHistoryID != nil && evictedDraftNotice == nil
-        return isSaved || (!hasSelection && tableSelection == nil) ? newest.id : nil
     }
 
     private func finishUpdateRestoration() {
@@ -451,11 +343,6 @@ final class PanelModel {
     }
 
     func selectHistory(_ id: UUID) {
-        followsCopiesUntil = nil
-        show(id)
-    }
-
-    private func show(_ id: UUID) {
         guard !finishingUpdate, let history, history.entries.contains(where: { $0.id == id }) else { return }
         // The image that is open or loading carries on. Only after a failed reading does a click try again.
         if id == loadingHistoryID { return }
@@ -579,7 +466,6 @@ final class PanelModel {
     }
 
     private func saveDraft() {
-        followsCopiesUntil = nil // The user is working on this image.
         previewBeforeJoining = nil
         guard let history, let id = activeHistoryID else { return }
         if isShowingPage {
@@ -1045,22 +931,13 @@ final class PanelModel {
     }
 
     func opened() {
-        let appearing = !panelVisible
         panelVisible = true
-        guard let history else { return }
         startHistory()
-        history.checkClipboard()
-        if appearing {
-            followsCopiesUntil = keepsEditorOnOpen ? nil : Date()
-            keepsEditorOnOpen = false
-        }
-        showHistory()
+        history?.checkClipboard()
     }
 
     func dismissed() {
         panelVisible = false
-        followsCopiesUntil = nil
-        if let newest = history?.entries.first { newestSeen = newest.date }
         // A forgotten search would hide the next screenshot.
         historySearch?.query = ""
         // Loading and reading carry on while the panel is closed.
@@ -1466,8 +1343,7 @@ extension PanelModel {
         var remaining = ids
         do {
             while !remaining.isEmpty {
-                let plan = HistoryChangePlan(change: .clearCustom(1...remaining.count), affectedIDs: remaining)
-                guard try await history.apply(plan) == .targetsMissing else { return }
+                guard try await history.apply(history.plan(.remove(remaining))) == .targetsMissing else { return }
                 // Another running copy removed some of them.
                 remaining.formIntersection(historyEntries.map(\.id))
             }

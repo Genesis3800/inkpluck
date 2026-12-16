@@ -32,6 +32,18 @@ enum ChangelogChecks {
                   "After an update, the line offers See Changelogs and a Close button")
         try check(press("See Changelogs") && presses.changelogs == 1 && presses.close == 0, "See Changelogs opens the Changelogs")
         try check(press("Close") && presses.close == 1, "The circled cross closes the line")
+
+        func textWidth(in width: CGFloat) async throws -> CGFloat? {
+            let line = UpdatedNotice(version: "1.10.0", close: {}, openChangelogs: {}).lineLimit(1).minimumScaleFactor(0.8)
+            let window = PanelWindow(line, width: width)
+            defer { window.close() }
+            try await ReadingChecks.settle(0.1)
+            window.host.layoutSubtreeIfNeeded()
+            return window.host.accessibilityChildren()?.map { $0 as AnyObject }.first { $0.accessibilityRole?() == .staticText }?
+                .accessibilityFrame?().width
+        }
+        let own = try await textWidth(in: 700), inList = try await textWidth(in: PanelMetrics.listWidth)
+        try check(own != nil && own == inList, "It fits in the list without shrinking, also with a long version number")
     }
 
     private static func checkBlocks() throws {

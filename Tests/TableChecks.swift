@@ -133,7 +133,7 @@ enum TableChecks {
         await model.finishHistory()
 
         let reopened = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp))
-        reopened.opened()
+        try await openImage(id, in: reopened)
         try await waitUntil("restored table editing mode", timeout: .seconds(120)) { reopened.isSelectingCells }
         try check(reopened.activeHistoryID == id && !reopened.includesTableHeaders && reopened.previewRowIndices == [1,3] &&
                   reopened.selectedColumnRange == 1...2,
@@ -153,7 +153,7 @@ enum TableChecks {
         reading.tables.append(otherTable)
         guard try store.saveReading(reading, for: id) != nil else { throw CheckFailure("Could not save two tables") }
         let delayed = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp))
-        delayed.opened()
+        try await openImage(id, in: delayed)
         try await waitUntil("saved reading with two tables", timeout: .seconds(120)) { delayed.isSelectingCells && delayed.tables.count == 2 }
         try check(delayed.previewRowIndices == [1,3] && delayed.tableCellText(row: 3, column: 2) == "$49",
                   "Reopening restores the previously saved rows and cells from the saved reading")
@@ -173,7 +173,7 @@ enum TableChecks {
         await delayed.finishHistory()
 
         let restored = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: temp))
-        restored.opened()
+        try await openImage(id, in: restored)
         try await waitUntil("multi-table draft after relaunch", timeout: .seconds(120)) { restored.isSelectingCells }
         restored.copyTable()
         try check(restored.selectedTable?.id == table.id && board.string(forType: .tabularText) == "$49",

@@ -15,6 +15,7 @@ enum ListChecks {
         try await checkDragging(directory.appending(path: "dragging"))
         try await checkMovingPins(directory.appending(path: "pins"))
         try await checkStates(directory.appending(path: "states"))
+        try await checkBottomBar(directory.appending(path: "bar"))
         try await checkLongList(directory.appending(path: "long"))
     }
 
@@ -456,6 +457,30 @@ enum ListChecks {
                   "With an empty list it explains what to allow")
     }
 
+    private static func checkBottomBar(_ directory: URL) async throws {
+        func find(_ role: NSAccessibility.Role, _ label: String? = nil, in element: AnyObject) -> AnyObject? {
+            if element.accessibilityRole?() == role, label == nil || element.accessibilityLabel?() == label { return element }
+            return (element.accessibilityChildren?() ?? []).lazy.compactMap { find(role, label, in: $0 as AnyObject) }.first
+        }
+        func place(_ element: AnyObject?) -> CGRect? { element?.accessibilityFrame?().integral }
+        let usual = try await Stage(directory.appending(path: "usual"), filled: false)
+        defer { usual.close() }
+        let offered = try await Stage(directory.appending(path: "offered"), filled: false, actions: WindowActions(updates: StandInUpdates()))
+        defer { offered.close() }
+        let menu = find(.menuButton, in: usual.host), pause = find(.button, "Pause", in: usual.host)
+        let arrow = "Inkpluck 9.9 is available"
+        try check(menu != nil && place(menu) == place(find(.menuButton, in: offered.host)) &&
+                  pause != nil && place(pause) == place(find(.button, "Pause", in: offered.host)) &&
+                  find(.button, arrow, in: usual.host) == nil && find(.button, arrow, in: offered.host) != nil,
+                  "An update shows as an arrow in the bottom bar, where nothing moves for it")
+
+        // Opening the menu itself would show it on the screen.
+        let commands = NSHostingMenu(rootView: MoreMenu(model: offered.model, actions: WindowActions(updates: StandInUpdates())).commands)
+        commands.update()
+        try check(commands.items.map { $0.isSeparatorItem ? "-" : $0.title } == ["Check for Updates…", "Settings…", "Changelogs", "About", "-", "Quit"],
+                  "The menu in the bottom bar has the app's own commands and nothing about the picture")
+    }
+
     private static func checkLongList(_ directory: URL) async throws {
         let stage = try await Stage(directory)
         defer { stage.close() }
@@ -512,7 +537,7 @@ private final class Stage {
     /// What the window was told about dragged items.
     private let preparation = PreparationStandIn(remembered: ReadingStage.build)
 
-    init(_ directory: URL, pictures: Int = 0, filled: Bool = true, hasPictures: Bool = true) async throws {
+    init(_ directory: URL, pictures: Int = 0, filled: Bool = true, hasPictures: Bool = true, actions: WindowActions = WindowActions()) async throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         file = directory.appending(path: "Studio lease.pdf")
         try Data(count: 1_200_000).write(to: file)
@@ -540,7 +565,7 @@ private final class Stage {
             for (index, copy) in copies.enumerated() { clips.add(copy, at: Date().addingTimeInterval(-Double(index + 1)), limit: 200) }
             try await waitUntil("the copied items") { clips.clips.count == copies.count }
         }
-        host = NSHostingView(rootView: ListPane(model: model).environment(\.accessibilityEnabled, true))
+        host = NSHostingView(rootView: ListPane(model: model, actions: actions).environment(\.accessibilityEnabled, true))
         model.closeWindow = { [weak self] in self?.closings += 1 }
         panel.isReleasedWhenClosed = false
         panel.contentView = host

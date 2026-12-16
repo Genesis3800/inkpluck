@@ -1,34 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Edits the copy preview with a native insertion point and text undo.
-struct CopyPreviewField: View {
-    let model: PanelModel
-    @Binding var focused: Bool
-
-    var body: some View {
-        let text = model.selectionText
-        let editable = model.canEditCopyPreview
-        let source = PreviewSource(model)
-        ZStack(alignment: .topLeading) {
-            PreviewEditor(text: text, editable: editable, source: source, model: model, focused: $focused)
-            if text.isEmpty {
-                Text(editable ? "Enter text to copy" : "Select text in the image")
-                    .foregroundStyle(PanelPalette.secondaryText).padding(.leading, 8).padding(.top, 6)
-                    .allowsHitTesting(false).accessibilityHidden(true)
-            }
-        }
-        .frame(height: 60)
-        .background(PanelPalette.field, in: RoundedRectangle(cornerRadius: 6))
-        .overlay {
-            RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(focused && editable ? AnyShapeStyle(.tint) : AnyShapeStyle(PanelPalette.fieldBorder),
-                              lineWidth: focused && editable ? 2 : 1)
-                .allowsHitTesting(false)
-        }
-    }
-}
-
 /// The text box under the picture: all of the picture's text to read and select from, or the picked words to correct.
 struct ReaderTextBox: View {
     let reader: PanelModel
@@ -97,8 +69,7 @@ private struct PreviewEditor: NSViewRepresentable {
     let editable: Bool
     let source: PreviewSource
     let model: PanelModel
-    /// Only the reader's box has them. It also shows all of the picture's text while no words are picked.
-    var actions: ReaderTextActions?
+    let actions: ReaderTextActions
     @Binding var focused: Bool
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -120,20 +91,16 @@ private struct PreviewEditor: NSViewRepresentable {
         view.writingToolsBehavior = .none
         view.font = .preferredFont(forTextStyle: .body)
         view.textColor = .textColor
-        view.textContainerInset = NSSize(width: 8, height: 6)
-        if actions != nil {
-            // A wide scroller would run into the box's round corners.
-            scroll.scrollerStyle = .overlay
-            scroll.scrollerInsets = NSEdgeInsets(top: 5, left: 0, bottom: 5, right: 2)
-            let lines = NSMutableParagraphStyle()
-            lines.lineSpacing = 3
-            view.defaultParagraphStyle = lines
-            view.typingAttributes[.paragraphStyle] = lines
-            view.textContainerInset = NSSize(width: 12, height: 9)
-        }
+        // A wide scroller would run into the box's round corners.
+        scroll.scrollerStyle = .overlay
+        scroll.scrollerInsets = NSEdgeInsets(top: 5, left: 0, bottom: 5, right: 2)
+        let lines = NSMutableParagraphStyle()
+        lines.lineSpacing = 3
+        view.defaultParagraphStyle = lines
+        view.typingAttributes[.paragraphStyle] = lines
+        view.textContainerInset = NSSize(width: 12, height: 9)
         view.textContainer?.lineFragmentPadding = 0
         view.setAccessibilityIdentifier("copyPreviewField")
-        view.setAccessibilityLabel("Copy Preview")
         view.setAccessibilityHelp("Edit the text to copy. Command-C copies your selected text or the whole preview.")
         return scroll
     }
@@ -145,11 +112,7 @@ private struct PreviewEditor: NSViewRepresentable {
         view.focusChanged = { focused = $0 }
         view.synchronize(text, source: source)
         view.isEditable = editable
-        view.isSelectable = editable || actions != nil
-        if actions != nil { view.setAccessibilityLabel(editable ? "Selected text" : "All of the text") }
-        if !view.isSelectable, let window = view.window, window.firstResponder === view {
-            window.makeFirstResponder(nil)
-        }
+        view.setAccessibilityLabel(editable ? "Selected text" : "All of the text")
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: ()) {
@@ -200,15 +163,13 @@ private final class PreviewTextView: NSTextView {
         return false
     }
 
-    private func text(of model: PanelModel) -> String { actions == nil ? model.selectionText : model.boxText }
-
     // The current image or selection can change before SwiftUI refreshes this editor.
     private func hasCurrentSource() -> Bool {
         guard let model, model.canEditCopyPreview,
-              source == PreviewSource(model), synchronizedText.utf8.elementsEqual(text(of: model).utf8) else {
+              source == PreviewSource(model), synchronizedText.utf8.elementsEqual(model.boxText.utf8) else {
             guard let model else { return false }
             // Typing carries on if only the selection behind the same text changed.
-            return synchronize(text(of: model), source: PreviewSource(model)) && model.canEditCopyPreview
+            return synchronize(model.boxText, source: PreviewSource(model)) && model.canEditCopyPreview
         }
         return true
     }
@@ -267,15 +228,13 @@ private final class PreviewTextView: NSTextView {
     }
 
     override func copy(_ sender: Any?) {
-        guard let model, isEditable ? hasCurrentSource() : string == text(of: model) else { return }
+        guard let model, isEditable ? hasCurrentSource() : string == model.boxText else { return }
         let ranges = selectedRanges.map(\.rangeValue).filter { $0.length > 0 }
         if !ranges.isEmpty {
             let text = string as NSString
             model.copyPreviewText(ranges.map(text.substring(with:)).joined())
-        } else if let actions {
-            actions.copyAll()
         } else {
-            model.copy(all: false)
+            actions?.copyAll()
         }
     }
 
@@ -303,15 +262,9 @@ private final class PreviewTextView: NSTextView {
         guard let window else { return super.performKeyEquivalent(with: event) }
         let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
         let key = event.charactersIgnoringModifiers?.lowercased()
-        // In the clipboard window the box answers only for itself: ⌘C elsewhere may mean a row of the list.
-        if flags == .command && key == "c", actions == nil || window.firstResponder === self {
-            if let editor = window.firstResponder as? NSTextView {
-                editor.copy(nil)
-            } else if model?.canCopySelection == true {
-                model?.copy(all: false)
-            } else {
-                return super.performKeyEquivalent(with: event)
-            }
+        // The box answers only for itself: ⌘C elsewhere may mean a row of the list.
+        if flags == .command && key == "c", window.firstResponder === self {
+            copy(nil)
             return true
         }
         if flags == .command && key == "z", let model, model.canUndoClearFragments, !model.hasSelection {

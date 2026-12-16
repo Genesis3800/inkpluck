@@ -35,10 +35,6 @@ struct TableCopyPreview: View {
                     // Always shown, as a mouse makes macOS do, scroll bars would cover a row and a column of a grid this small.
                     .scrollIndicators(.never)
                 }
-            } else {
-                Text("Drag across cells in the image")
-                    .foregroundStyle(Glass.quietInk)
-                    .padding(.leading, 12).padding(.top, 9)
             }
         }
         .modifier(ReaderBox(isEditing: false))

@@ -52,7 +52,7 @@ struct BottomBar: View {
     }
 }
 
-private struct MoreMenu: View {
+struct MoreMenu: View {
     let model: ClipboardModel
     let actions: WindowActions
     @State private var hovering = false
@@ -60,20 +60,7 @@ private struct MoreMenu: View {
 
     var body: some View {
         Menu {
-            Button("Check for Updates…") {
-                if let updates = actions.updates {
-                    model.closeWindow()
-                    updates.check()
-                } else {
-                    showingSourceNotice = true
-                }
-            }
-            .disabled(actions.updates?.canCheck == false)
-            Button("Settings…") { open { actions.openSettings(.general) } }.keyboardShortcut(",", modifiers: .command)
-            Button("Changelogs") { open(actions.openChangelogs) }
-            Button("About") { open(actions.openAbout) }
-            Divider()
-            Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
+            commands
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 14, weight: .medium))
                 .frame(width: 28, height: 28)
@@ -92,6 +79,23 @@ private struct MoreMenu: View {
         } message: {
             Text("To update this copy of Inkpluck, pull the latest code from GitHub and rebuild the app.")
         }
+    }
+
+    @ViewBuilder var commands: some View {
+        Button("Check for Updates…") {
+            if let updates = actions.updates {
+                model.closeWindow()
+                updates.check()
+            } else {
+                showingSourceNotice = true
+            }
+        }
+        .disabled(actions.updates?.canCheck == false)
+        Button("Settings…") { open { actions.openSettings(.general) } }.keyboardShortcut(",", modifiers: .command)
+        Button("Changelogs") { open(actions.openChangelogs) }
+        Button("About") { open(actions.openAbout) }
+        Divider()
+        Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 
     private func open(_ window: () -> Void) {
@@ -133,6 +137,39 @@ struct ListNotices: View {
             model.closeWindow()
             actions.openSettings(.storage)
         } : nil)
+    }
+}
+
+/// After an update: one line with a link to the Changelogs and a button that closes it.
+struct UpdatedNotice: View {
+    var version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    let close: () -> Void
+    let openChangelogs: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "checkmark.circle")
+                .foregroundStyle(PanelPalette.success)
+                .accessibilityHidden(true)
+            Text(version.map { "Inkpluck was updated to \($0)." } ?? "Inkpluck was updated.")
+                .layoutPriority(1)
+            Button("See Changelogs", action: openChangelogs)
+                .buttonStyle(.plain)
+                .foregroundStyle(Glass.accentInk)
+                .fixedSize()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: close) {
+                Image(systemName: "xmark.circle")
+                    .foregroundStyle(PanelPalette.dismiss)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Close")
+            .accessibilityLabel("Close")
+        }
+        .font(.callout)
+        .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 4)
     }
 }
 
