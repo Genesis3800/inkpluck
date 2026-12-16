@@ -41,7 +41,7 @@ final class LoginItem {
             // In that case the approval controls explain the actionable state.
             let registered = isEnabled || requiresApproval
             guard registered != enabled else { return }
-            errorMessage = "Couldn’t change launch at login. \(error.localizedDescription)"
+            errorMessage = "Couldn’t change Open at login. \(error.localizedDescription)"
         }
     }
 

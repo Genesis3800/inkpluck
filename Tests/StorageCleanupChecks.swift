@@ -12,11 +12,17 @@ enum StorageCleanupChecks {
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         let navigation = SettingsNavigation()
         navigation.pane = .storage
-        let host = NSHostingView(rootView: InkpluckSettingsView(model: model, loginItem: LoginItem(), navigation: navigation)
-            .environment(\.accessibilityEnabled, true))
-        let panel = NSPanel(contentRect: NSRect(x: -16000, y: -16000, width: 520, height: 385),
+        guard let defaults = UserDefaults(suiteName: "InkpluckCleanupChecks") else { throw CheckFailure("No settings.") }
+        let preferences = Preferences(defaults: defaults)
+        let clips = ClipHistory(store: ClipStore(directory: directory.appendingPathExtension("clips")))
+        func settings(_ model: PanelModel) -> NSView {
+            NSHostingView(rootView: InkpluckSettingsView(model: model, preferences: preferences, clips: clips,
+                                                         loginItem: LoginItem(), navigation: navigation)
+                .environment(\.accessibilityEnabled, true))
+        }
+        let panel = NSPanel(contentRect: NSRect(x: -16000, y: -16000, width: 420, height: 400),
                             styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.contentView = host
+        panel.contentView = settings(model)
         panel.isReleasedWhenClosed = false
         panel.setFrameOrigin(NSPoint(x: -16000, y: -16000))
         panel.orderBack(nil)
@@ -30,101 +36,31 @@ enum StorageCleanupChecks {
             let element = try await button(id)
             guard element.accessibilityPerformPress?() == true else { throw CheckFailure("Could not press \(id)") }
         }
-        func enabled(_ expected: Bool) async throws {
-            try await waitUntil("Clear Custom enabled = \(expected)", timeout: .seconds(4)) {
-                findButton("clearCustomImages")?.isAccessibilityEnabled?() == expected
-            }
-        }
-        func field(_ placeholder: String) async throws -> NSTextField {
-            func find() -> NSTextField? {
-                host.layoutSubtreeIfNeeded()
-                return descendant(of: host) { $0.isEditable && $0.placeholderString == placeholder && !$0.isHiddenOrHasHiddenAncestor }
-            }
-            try await waitUntil(placeholder, timeout: .seconds(4)) { find() != nil }
-            guard let field = find() else { throw CheckFailure("Missing \(placeholder) input") }
-            return field
-        }
-        func enter(_ text: String, in placeholder: String) async throws {
-            let field = try await field(placeholder)
-            guard panel.makeFirstResponder(field), let editor = panel.firstResponder as? NSTextView else {
-                throw CheckFailure("Could not focus \(placeholder)")
-            }
-            editor.insertText(text, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
-        }
-        func checkLayout(_ fields: [String], singleRow: Bool) async throws {
-            let mode = try await button("clearCustomMode")
-            let clear = try await button("clearCustomImages")
-            guard let modeRect = mode.accessibilityFrame?(), let clearRect = clear.accessibilityFrame?() else {
-                throw CheckFailure("Could not measure cleanup controls")
-            }
-            var rects: [NSRect] = []
-            for placeholder in fields {
-                let text = try await field(placeholder)
-                rects.append(panel.convertToScreen(text.convert(text.bounds, to: nil)))
-            }
-            let rowFits = singleRow ? abs(modeRect.midY - clearRect.midY) < 4 : modeRect.minY >= clearRect.maxY
-            let bounds = panel.convertToScreen(host.convert(host.bounds, to: nil))
-            try check(rowFits && ([modeRect, clearRect] + rects).allSatisfy(bounds.contains) &&
-                      rects.allSatisfy { $0.width >= 32 && abs($0.midY - clearRect.midY) < 4 },
-                      "\(fields.joined(separator: " to ")) and Clear fit the \(Int(host.bounds.width))-point layout")
-        }
         try await waitUntil("isolated Settings history") { model.historyEntries.count == 5 && model.historySettingsReady }
         let original = model.historyEntries.map(\.id)
-        try await enabled(false)
-        try await checkLayout(["Enter number"], singleRow: true)
-        // Start each invalid edit from an enabled state so this also catches stale validation.
-        for invalid in ["0", "-1", "1.5", "1e2", " 2", "6", String(repeating: "9", count: 50)] {
-            try await enter("5", in: "Enter number")
-            try await enabled(true)
-            try await enter(invalid, in: "Enter number")
-            try await enabled(false)
-        }
-        try await enter("2", in: "Enter number")
-        try await enabled(true)
-        try await press("clearCustomImages")
-        try await waitUntil("single-image confirmation") { model.storageConfirmation != nil }
-        try check(model.storageConfirmation?.plan.affectedIDs == [original[1]], "Typing 2 proposes exactly the second image")
-        try await press("cancelStorageChange")
-        try await waitUntil("cancel dismissed") { model.storageConfirmation == nil }
-        try check(model.historyEntries.map(\.id) == original, "Cancel keeps every entry")
+        await model.requestImageLimit(4)
+        try await PreferenceChecks.answer("Cancel", on: panel)
+        try await waitUntil("cancelled") { model.storageConfirmation == nil }
+        try check(model.historyEntries.map(\.id) == original && model.imageLimit == 20, "Cancel keeps every entry and the limit")
 
-        try await press("clearCustomMode")
-        _ = try await button("clearCustomRangeMode")
-        guard let picker = NSApp.windows.first(where: { window in
-            window.isVisible && window.contentView.map { accessibilityButton("clearCustomRangeMode", in: $0) != nil } == true
-        }), let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-                                          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: picker.windowNumber,
-                                          context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
-                                          isARepeat: false, keyCode: 53) else { throw CheckFailure("Missing open mode picker") }
-        if !picker.performKeyEquivalent(with: escape) { picker.sendEvent(escape) }
-        try await waitUntil("Escape closes picker", timeout: .seconds(4)) { findButton("clearCustomRangeMode") == nil }
-        try check(try await field("Enter number").stringValue == "2", "Escape preserves the selected mode and typed number")
-        try await press("clearCustomMode")
-        try await press("clearCustomRangeMode")
-        try await enabled(false)
-        try await checkLayout(["Start", "End"], singleRow: true)
-        try await enter("2", in: "Start")
-        try await enabled(false)
-        // Recapturing the oldest fixture on the private clipboard shifts every visible position.
+        await model.requestImageLimit(4)
+        try check(model.storageConfirmation?.plan.affectedIDs == [original[4]],
+                  "A limit of 4 proposes exactly the oldest of five images")
+        // Recapturing the oldest image on the private clipboard makes it the newest, so another one is now the oldest.
         board.clearContents()
         try check(board.setData(png, forType: .png), "Prepared an isolated screenshot re-copy")
         model.opened()
-        try await waitUntil("history reordered while entering range") { model.historyEntries.first?.id == ids.first }
-        try await enter("2", in: "End")
-        try await enabled(false)
-        try await enter("3", in: "End")
-        try await enabled(true)
-        panel.setContentSize(NSSize(width: 365, height: 385))
-        host.layoutSubtreeIfNeeded()
-        try await checkLayout(["Start", "End"], singleRow: false)
-        try await press("clearCustomImages")
-        try await waitUntil("range confirmation") { model.storageConfirmation != nil }
-        let chosen = Set(original[1...2])
-        try check(model.storageConfirmation?.plan.affectedIDs == chosen, "A new clipboard order cannot move the typed range")
-        try await press("confirmStorageChange")
-        try await waitUntil("range deletion completed") { !model.isChangingHistory && model.historyEntries.count == 3 }
+        try await waitUntil("history reordered while asking") { model.historyEntries.first?.id == ids.first }
+        try await PreferenceChecks.answer("Remove Picture", on: panel)
+        try await waitUntil("asked again about the new oldest image") {
+            model.storageConfirmation?.plan.affectedIDs == [original[3]]
+        }
+        try check(model.historyEntries.count == 5, "Images that changed while asking are asked about again before any is removed")
+        try await PreferenceChecks.answer("Remove Picture", on: panel)
+        try await waitUntil("limit applied") { !model.isChangingHistory && model.historyEntries.count == 4 }
         let disk = try await HistoryStore(directory: directory).snapshot()
-        try check(Set(disk.entries.map(\.id)) == Set(original).subtracting(chosen), "Confirm removes only the two reviewed screenshots on disk")
+        try check(Set(disk.entries.map(\.id)) == Set(original).subtracting([original[3]]),
+                  "Confirm removes only the reviewed screenshot on disk")
         await model.finishHistory()
 
         let files = FileManager.default
@@ -155,22 +91,20 @@ enum StorageCleanupChecks {
         let retryBoard = NSPasteboard.withUniqueName()
         defer { retryBoard.releaseGlobally() }
         let retryModel = PanelModel(pasteboard: retryBoard, historyStore: store)
-        let retryHost = NSHostingView(rootView: InkpluckSettingsView(model: retryModel, loginItem: LoginItem(), navigation: navigation)
-            .environment(\.accessibilityEnabled, true))
-        panel.contentView = retryHost
+        panel.contentView = settings(retryModel)
         try await waitUntil("pending cleanup in Settings") { retryModel.historySettingsReady && retryModel.historyCleanupPending }
-        let clearButton = try await button("clearEntireHistory")
+        let clearButton = try await button("clearEverything")
         try check(retryModel.historyEntries.isEmpty && clearButton.isAccessibilityEnabled?() == true,
-                  "Storage enables Clear History with zero saved images when cleanup needs a retry")
-        try await press("clearEntireHistory")
-        try await waitUntil("cleanup-only confirmation") { retryModel.storageConfirmation != nil }
+                  "Storage enables Clear Everything with zero saved images when cleanup needs a retry")
+        try await press("clearEverything")
+        try await waitUntil("cleanup-only confirmation") { panel.attachedSheet != nil }
         try files.setAttributes([.immutable: false], ofItemAtPath: blocked.path)
-        try await press("confirmStorageChange")
+        try await PreferenceChecks.answer("Clear Everything", on: panel)
         try await waitUntil("cleanup-only confirmation finishes") {
             !retryModel.isChangingHistory && !retryModel.historyCleanupPending && !files.fileExists(atPath: leftover.path)
         }
         try await waitUntil("Clear is disabled after retry") {
-            findButton("clearEntireHistory")?.isAccessibilityEnabled?() == false
+            findButton("clearEverything")?.isAccessibilityEnabled?() == false
         }
         try check(retryModel.settingsError == nil && retryModel.historyEntries.isEmpty,
                   "Confirming the retry removes the abandoned screenshot and returns Storage to its normal empty state")
@@ -352,7 +286,7 @@ enum StorageCleanupChecks {
     }
 
     private static func findButton(_ id: String) -> AnyObject? {
-        // The picker and confirmation can each be hosted in a separate window.
+        // A question is in a window of its own.
         for window in NSApp.windows where window.isVisible {
             if let view = window.contentView {
                 view.layoutSubtreeIfNeeded()

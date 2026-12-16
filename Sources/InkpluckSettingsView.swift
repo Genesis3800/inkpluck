@@ -20,32 +20,43 @@ protocol UpdateChecking: AnyObject {
 
 struct InkpluckSettingsView: View {
     let model: PanelModel
+    let preferences: Preferences
+    let clips: ClipHistory
     let loginItem: LoginItem
     let navigation: SettingsNavigation
     var updates: (any UpdateChecking)?
+    /// Told when the user starts and stops typing a new shortcut.
+    var recordingShortcut: (Bool) -> Void = { _ in }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                paneButton(.general, title: "General", icon: "gearshape")
-                paneButton(.storage, title: "Storage", icon: "archivebox")
+            HStack(spacing: 6) {
+                paneButton(.general, title: "General")
+                paneButton(.storage, title: "Storage")
+                paneButton(.privacy, title: "Privacy")
             }
-            .padding(.vertical, 9)
-            Divider()
+            .padding(.vertical, 10)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     switch navigation.pane {
-                    case .general: GeneralSettingsView(model: model, loginItem: loginItem, updates: updates)
-                    case .storage: StorageSettingsView(model: model)
+                    case .general:
+                        GeneralSettingsView(model: model, preferences: preferences, loginItem: loginItem, updates: updates,
+                                            recordingShortcut: recordingShortcut)
+                    case .storage:
+                        StorageSettingsView(storage: StorageSettings(model: model, preferences: preferences, clips: clips))
+                    case .privacy:
+                        PrivacySettingsView(preferences: preferences)
                     }
                     if let error = model.settingsError {
-                        Text(verbatim: error).font(.callout).foregroundStyle(.red)
+                        Text(verbatim: error).foregroundStyle(Glass.danger).padding(.horizontal, 16)
                     }
                 }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(EdgeInsets(top: 4, leading: 14, bottom: 16, trailing: 14))
             }
         }
+        .font(.system(size: 13))
+        .foregroundStyle(Glass.ink)
+        .background(Glass.canvas)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             model.startHistory()
@@ -56,606 +67,438 @@ struct InkpluckSettingsView: View {
         }
     }
 
-    private func paneButton(_ pane: SettingsPane, title: LocalizedStringKey, icon: String) -> some View {
+    private func paneButton(_ pane: SettingsPane, title: LocalizedStringKey) -> some View {
         let selected = navigation.pane == pane
-        return Button {
-            guard navigation.pane != pane else { return }
+        return Button(title) {
+            guard !selected else { return }
             model.cancelStorageChange()
             navigation.pane = pane
-        } label: {
-            Label(title, systemImage: icon)
-                .font(.body.weight(.medium))
-                .padding(.vertical, 5).padding(.horizontal, 13)
-                .foregroundStyle(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-                .background(.tint.opacity(selected ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PanelButtonStyle(kind: selected ? .second : .quiet, small: true))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
+
+/// Settings that belong together, with a line between them.
+private struct SettingsCard<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        VStack(spacing: 0) {
+            Group(subviews: content) { rows in
+                ForEach(rows) { row in
+                    row.padding(.horizontal, 16).padding(.vertical, 11).frame(maxWidth: .infinity, alignment: .leading)
+                    if row.id != rows.last?.id { Divider() }
+                }
+            }
+        }
+        .toggleStyle(.switch)
+        .background(.background, in: shape)
+        .overlay { shape.strokeBorder(.separator).allowsHitTesting(false) }
+    }
+}
+
+/// A setting's name, with at most one quiet line under it.
+struct SettingsLabel: View {
+    private let title: LocalizedStringKey
+    private let note: Text?
+    private let isProblem: Bool
+
+    init(_ title: LocalizedStringKey, note: Text? = nil, isProblem: Bool = false) {
+        self.title = title
+        self.note = note
+        self.isProblem = isProblem
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title).fontWeight(.medium)
+            if let note {
+                note.font(.system(size: 12)).foregroundStyle(isProblem ? Glass.danger : Glass.quietInk)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: General
 
 private struct GeneralSettingsView: View {
     let model: PanelModel
+    @Bindable var preferences: Preferences
     let loginItem: LoginItem
     let updates: (any UpdateChecking)?
+    let recordingShortcut: (Bool) -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(nsImage: NSApplication.shared.applicationIconImage)
-                .resizable().frame(width: 50, height: 50).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Inkpluck").font(.caption).foregroundStyle(.secondary)
-                Text("General").font(.title2.bold())
+        if model.historySettingsReady && !model.automaticCollection {
+            SettingsCard {
+                HStack(spacing: 16) {
+                    SettingsLabel("Paused, not saving copies")
+                    Button("Resume") { Task { await model.setAutomaticCollection(true) } }
+                        .buttonStyle(PanelButtonStyle(small: true))
+                        .disabled(model.isChangingHistory)
+                        .accessibilityIdentifier("resumeSaving")
+                }
+            }
+        } else if model.automaticCollection && !model.backgroundAccessAllowed {
+            SettingsCard {
+                HStack(spacing: 16) {
+                    SettingsLabel("Inkpluck can’t see what you copy",
+                                  note: Text("Find Paste from Other Apps, and choose Allow for Inkpluck."))
+                    Button("Open Clipboard Settings", action: model.requestHistoryAccess)
+                        .buttonStyle(PanelButtonStyle(small: true))
+                }
             }
         }
-        .padding(.bottom, 3)
-        VStack(alignment: .leading, spacing: 11) {
-            Toggle(isOn: Binding(get: { loginItem.isEnabled }, set: { loginItem.setEnabled($0) })) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Launch at login").fontWeight(.medium)
-                    Text("Open Inkpluck in the menu bar when you sign in.").font(.caption).foregroundStyle(.secondary)
+        SettingsCard {
+            ShortcutRecorder(shortcut: $preferences.shortcut, recording: recordingShortcut)
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(isOn: Binding(get: { loginItem.isEnabled }, set: { loginItem.setEnabled($0) })) {
+                    SettingsLabel("Open at login", note: loginNote, isProblem: loginItem.errorMessage != nil)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .toggleStyle(.switch)
-            if loginItem.requiresApproval {
-                Text("Allow Inkpluck in Login Items to finish setup.").font(.caption)
-                HStack {
-                    Button("Open Login Items", action: loginItem.openSystemSettings)
-                    Button("Cancel Request") { loginItem.setEnabled(false) }
+                if loginItem.requiresApproval {
+                    HStack {
+                        Button("Open Login Items", action: loginItem.openSystemSettings)
+                        Button("Cancel Request") { loginItem.setEnabled(false) }
+                    }
+                    .buttonStyle(PanelButtonStyle(small: true))
                 }
             }
-            if let error = loginItem.errorMessage { Text(verbatim: error).font(.callout).foregroundStyle(.red) }
-            Divider()
-            Toggle(isOn: Binding(get: { model.automaticCollection }, set: { enabled in
-                Task { await model.setAutomaticCollection(enabled) }
-            })) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Automatically collect copied images").fontWeight(.medium)
-                    Text(model.historyNeedsRepair ? "Repair history in Storage before turning on collection." :
-                            model.automaticCollection ? "Add new clipboard images to history while Inkpluck is running." :
-                            "Collection is paused.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            Toggle(isOn: $preferences.opensPaneOnHover) { SettingsLabel("Show the side pane when I point at a row") }
+            Toggle(isOn: $preferences.startsWithNewestPicture) {
+                SettingsLabel("Start with my newest picture open", note: Text("When the last thing you copied is a picture"))
             }
-            .toggleStyle(.switch)
-            .disabled(!model.historySettingsReady || model.isChangingHistory)
-            if model.automaticCollection && !model.backgroundAccessAllowed {
-                Button("Open Clipboard Settings", action: model.requestHistoryAccess)
-                    .buttonStyle(.link)
-                    .help("Choose Allow for Inkpluck in Paste from Other Apps.")
+            Toggle(isOn: Binding(get: { updates?.automaticChecks ?? false }, set: { updates?.setAutomaticChecks($0) })) {
+                SettingsLabel("Check for updates",
+                              note: updates == nil ? Text("This build is updated by rebuilding from source.") : nil)
             }
-            Divider()
-            Toggle(isOn: Binding(get: { updates?.automaticChecks ?? false },
-                                 set: { updates?.setAutomaticChecks($0) })) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Automatically check for updates").fontWeight(.medium)
-                    Text(updates == nil ? "This build is updated by rebuilding from source." :
-                            "Check daily while Inkpluck is running. You choose when to install.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .toggleStyle(.switch)
-            .accessibilityLabel("Automatically check for updates")
             .disabled(updates == nil)
         }
-        .modifier(SettingsGroup())
+    }
+
+    private var loginNote: Text? {
+        if let error = loginItem.errorMessage { Text(verbatim: error) }
+        else if loginItem.requiresApproval { Text("Allow Inkpluck in Login Items to finish.") }
+        else { nil }
     }
 }
 
-private struct StorageSettingsView: View {
-    let model: PanelModel
-    @State private var showingCustom = false
-    @State private var customText = ""
-    @State private var validationError = false
-    @State private var frozenEntries: [HistoryEntry]?
-    @FocusState private var editingCustom: Bool
+// MARK: Storage
 
-    private let presets = [10, 20, 50, 100]
+/// What the Storage pane changes. Anything that removes items asks first.
+@MainActor
+@Observable
+final class StorageSettings {
+    enum Removal: Equatable {
+        case pictures(Int), texts(Int, newLimit: Int), everything(pictures: Int, texts: Int)
+    }
+
+    let model: PanelModel
+    let preferences: Preferences
+    let clips: ClipHistory
+    private var asked: Removal?
+
+    init(model: PanelModel, preferences: Preferences, clips: ClipHistory) {
+        self.model = model
+        self.preferences = preferences
+        self.clips = clips
+    }
+
+    /// What the user is asked about now. For pictures the model asks, also once more when they have changed on disk meanwhile.
+    var removal: Removal? {
+        guard let confirmation = model.storageConfirmation else { return asked }
+        let count = confirmation.removedCount
+        return confirmation.plan.change == .clear ? .everything(pictures: count, texts: clips.clips.count) : .pictures(count)
+    }
+
+    func limitPictures(to limit: Int) async { await model.requestImageLimit(limit) }
+
+    func limitTexts(to limit: Int) {
+        let extra = clips.clips.count { $0.pin == nil } - limit
+        if extra > 0 { asked = .texts(extra, newLimit: limit) } else { preferences.textLimit = limit }
+    }
+
+    func clearEverything() { asked = .everything(pictures: model.historyEntries.count, texts: clips.clips.count) }
+
+    func cancel() {
+        asked = nil
+        model.cancelStorageChange()
+    }
+
+    func confirm() async {
+        guard let removal else { return }
+        asked = nil
+        switch removal {
+        case .pictures: break
+        case .texts(_, let limit):
+            preferences.textLimit = limit
+            clips.trim(to: limit)
+        case .everything:
+            clips.remove(Set(clips.clips.map(\.id)))
+            if model.storageConfirmation == nil { await model.requestClearHistory() }
+        }
+        await model.confirmStorageChange()
+    }
+}
+
+struct StorageSettingsView: View {
+    @State var storage: StorageSettings
+
+    private var model: PanelModel { storage.model }
+    private var clips: ClipHistory { storage.clips }
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("History usage").font(.caption).foregroundStyle(.secondary)
-                Text(model.historySettingsReady ? imageCount(model.historyEntries.count) :
-                        (model.historyNotice == nil ? "Loading history…" : "History unavailable"))
-                    .font(.title2.bold())
-                if model.historyNeedsRepair {
-                    Text("Your saved images and edits are still on this Mac.").font(.callout).foregroundStyle(.secondary)
-                } else if !model.historySettingsReady, let notice = model.historyNotice {
-                    Text(verbatim: notice).font(.callout).foregroundStyle(.secondary)
-                }
-                if model.historyCleanupPending {
-                    Text(model.historyEntries.isEmpty ? "History cleanup is pending. Try Clear History again." : "History cleanup is pending.")
-                        .font(.callout).foregroundStyle(.secondary)
-                } else if let bytes = model.storageBytes {
-                    Text("\(bytes.formatted(.byteCount(style: .file, spellsOutZero: false))) on this Mac")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                if let frozenEntries, !frozenEntries.elementsEqual(model.historyEntries, by: { $0.id == $1.id }) {
-                    Text("Numbers still use the original order (1–\(frozenEntries.count)).")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else if model.historyEntries.count > 1 {
-                    Text("#1 is newest · #\(model.historyEntries.count) is oldest")
-                        .font(.caption).foregroundStyle(.secondary)
+        let canChangePictures = model.historySettingsReady && !model.isChangingHistory
+        let isEmpty = model.historyEntries.isEmpty && clips.clips.isEmpty && !model.historyCleanupPending
+        if model.historyNeedsRepair {
+            SettingsCard {
+                HStack(spacing: 16) {
+                    SettingsLabel("Repair history", note: Text("""
+                        Your pictures and edits are still on this Mac. Repair them, then choose Resume in General.
+                        """))
+                    Button(model.isChangingHistory ? "Repairing…" : "Repair History") { Task { await model.repairHistory() } }
+                        .buttonStyle(PanelButtonStyle(small: true))
+                        .disabled(model.isChangingHistory)
+                        .accessibilityIdentifier("repairHistory")
                 }
             }
-            Spacer()
-            if !model.historyEntries.isEmpty {
-                ZStack {
-                    ForEach(model.historyEntries.prefix(3).reversed().enumerated(), id: \.element.id) { index, entry in
-                        if let thumbnail = entry.thumbnail {
-                            Image(decorative: thumbnail, scale: 1)
-                                .resizable().scaledToFill().frame(width: 70, height: 40).clipped()
-                                .background(.background).clipShape(RoundedRectangle(cornerRadius: 3))
-                                .overlay { RoundedRectangle(cornerRadius: 3).strokeBorder(.separator) }
-                                .rotationEffect(.degrees(Double(index - 1) * 6))
-                                .offset(x: CGFloat(index - 1) * 13, y: CGFloat(index - 1) * 3)
+        } else if model.needsHistoryTrim {
+            SettingsCard {
+                HStack(spacing: 16) {
+                    SettingsLabel("More than \(HistorySettings.imageLimits.upperBound) pictures",
+                                  note: Text("They are all still here. New ones are saved once the oldest are removed."))
+                    Button("Remove the Oldest…") { limitPictures(to: HistorySettings.imageLimits.upperBound) }
+                        .buttonStyle(PanelButtonStyle(small: true))
+                        .disabled(!canChangePictures)
+                }
+            }
+        }
+        ForEach(notes, id: \.self) { Text(verbatim: $0).foregroundStyle(Glass.quietInk).padding(.horizontal, 16) }
+        SettingsCard {
+            LimitRow(title: "Keep text, links and files", limit: storage.preferences.textLimit, choices: [50, 100, 200, 500],
+                     range: Preferences.textLimits, change: storage.limitTexts)
+                .disabled(!clips.isReady)
+            LimitRow(title: "Keep pictures", limit: model.imageLimit, choices: [10, 20, 50, 100],
+                     range: HistorySettings.imageLimits, change: limitPictures)
+                .disabled(!canChangePictures)
+            UsageBar(title: "Pictures", bytes: model.storageBytes, total: usedBytes)
+            UsageBar(title: "Text, links and files", bytes: clips.isReady ? clips.usedBytes : nil, total: usedBytes)
+            Text("Pinned items are always kept. Files stay where they are. Inkpluck only remembers where to find them.")
+                .font(.system(size: 12)).foregroundStyle(Glass.quietInk)
+            Button(action: storage.clearEverything) { Text("Clear Everything…").foregroundStyle(Glass.danger) }
+                .buttonStyle(PanelButtonStyle(small: true))
+                .disabled(!canChangePictures || isEmpty)
+                .accessibilityIdentifier("clearEverything")
+        }
+        .alert(storage.removal?.question ?? "", isPresented: Binding(get: { storage.removal != nil }, set: { _ in }),
+               presenting: storage.removal) { removal in
+            Button(removal.button, role: .destructive) { Task { await storage.confirm() } }
+            Button("Cancel", role: .cancel, action: storage.cancel)
+        } message: { removal in
+            Text(verbatim: removal.details)
+        }
+    }
+
+    private var usedBytes: Int64 { (model.storageBytes ?? 0) + clips.usedBytes }
+
+    /// What keeps items from being shown, saved or removed.
+    private var notes: [String] {
+        var notes: [String] = []
+        if !model.historySettingsReady, !model.historyNeedsRepair, let notice = model.historyNotice { notes.append(notice) }
+        if let notice = clips.notice { notes.append(notice) }
+        if model.historyCleanupPending {
+            let retry = model.historyEntries.isEmpty ? "Choose Clear Everything to try again."
+                                                     : "Inkpluck tries again when it next opens."
+            notes.append("Some deleted pictures are still on this Mac. " + retry)
+        }
+        return notes
+    }
+
+    private func limitPictures(to limit: Int) { Task { await storage.limitPictures(to: limit) } }
+}
+
+/// How many items to keep: the usual numbers in a menu, or a number typed in its place.
+struct LimitRow: View {
+    let title: LocalizedStringKey
+    let limit: Int
+    let choices: [Int]
+    let range: ClosedRange<Int>
+    let change: (Int) -> Void
+    @State var isTyping = false
+    @State private var typed = ""
+    @State private var isInvalid = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            let hint = Text(verbatim: "A number from \(range.lowerBound) to \(range.upperBound)")
+            SettingsLabel(title, note: isTyping ? hint : nil, isProblem: isInvalid)
+            if isTyping {
+                TextField("Number", text: $typed)
+                    .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing).frame(width: 64)
+                    .focused($isFocused)
+                    .onAppear { isFocused = true }
+                    .onChange(of: typed) { isInvalid = false }
+                    .onSubmit(apply)
+                    .onExitCommand { isTyping = false }
+                Button("Set", action: apply).buttonStyle(PanelButtonStyle(small: true))
+            } else {
+                Menu {
+                    ForEach(Set(choices + [limit]).sorted(), id: \.self) { choice in
+                        Toggle(isOn: Binding(get: { choice == limit }, set: { _ in change(choice) })) {
+                            Text(choice, format: .number)
                         }
                     }
-                }
-                .frame(width: 105, height: 65)
-                .accessibilityHidden(true)
-            }
-        }
-        .frame(minHeight: 65)
-
-        if model.historyNeedsRepair {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Repair history").fontWeight(.medium)
-                    Text("Restore your saved images and edits. You can turn collection back on in General.")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 4)
-                Button(model.isChangingHistory ? "Repairing…" : "Repair History") {
-                    Task { await model.repairHistory() }
-                }
-                .fixedSize()
-                .disabled(model.isChangingHistory)
-                .accessibilityIdentifier("repairHistory")
-            }
-            .modifier(SettingsGroup())
-        }
-
-        VStack(alignment: .leading, spacing: 7) {
-            Text("Image limit").fontWeight(.medium)
-            Text("Keep the most recently copied images.").font(.caption).foregroundStyle(.secondary)
-            HStack(spacing: 6) {
-                ForEach(presets, id: \.self) { limit in
-                    choice(Text(limit, format: .number), selected: model.imageLimit == limit && !showingCustom) {
-                        showingCustom = false
-                        validationError = false
-                        Task { await model.requestImageLimit(limit) }
+                    Divider()
+                    Button("Custom…") {
+                        typed = String(limit)
+                        isInvalid = false
+                        isTyping = true
                     }
+                } label: {
+                    Text("\(limit) \(Image(systemName: "chevron.down"))")
                 }
-                choice(Text("Custom…"), selected: showingCustom || !presets.contains(model.imageLimit)) {
-                    validationError = false
-                    showingCustom.toggle()
-                    editingCustom = showingCustom
-                }
-            }
-            Text(model.imageLimit == 20 ? "Current limit: 20 images (default)" : "Current limit: \(imageCount(model.imageLimit))")
-                .font(.caption).foregroundStyle(.secondary)
-            if model.needsHistoryTrim {
-                Text("Your existing images are still here. Review the trim to save new images.")
-                    .font(.callout)
-                Button("Review Trim to \(HistorySettings.imageLimits.upperBound)…") {
-                    Task { await model.requestImageLimit(HistorySettings.imageLimits.upperBound) }
-                }
-            }
-            if showingCustom {
-                HStack(spacing: 7) {
-                    Text("Custom limit (1–\(HistorySettings.imageLimits.upperBound))")
-                    TextField("Images", text: $customText)
-                        .accessibilityLabel("Custom image limit")
-                        .frame(width: 100)
-                        .focused($editingCustom)
-                        .onSubmit(applyCustom)
-                        .onChange(of: customText) { _, _ in validationError = false }
-                    Button("Apply", action: applyCustom)
-                }
-                if validationError {
-                    Text("Enter a whole number from 1 to \(HistorySettings.imageLimits.upperBound).").font(.caption).foregroundStyle(.red)
-                }
+                .menuStyle(.button).menuIndicator(.hidden)
+                .buttonStyle(PanelButtonStyle(small: true))
+                .accessibilityLabel(title)
+                .accessibilityValue(Text(limit, format: .number))
             }
         }
-        .modifier(SettingsGroup())
-        .disabled(!model.historySettingsReady || model.isChangingHistory)
-        .onAppear { customText = String(model.imageLimit) }
-        .onChange(of: model.imageLimit) { _, limit in
-            customText = String(limit)
-            showingCustom = false
-            validationError = false
-        }
-        HistoryCleanupView(model: model, frozenEntries: $frozenEntries)
     }
 
-    private func choice(_ title: Text, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            title.padding(.horizontal, 8).padding(.vertical, 4)
-                .background(selected ? Color.accentColor.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 5))
-                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(selected ? Color.accentColor : Color(nsColor: .separatorColor)) }
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func applyCustom() {
-        let digits = customText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }), let limit = Int(digits),
-              HistorySettings.imageLimits.contains(limit) else {
-            validationError = true
-            editingCustom = true
+    private func apply() {
+        guard let number = Int(typed.trimmingCharacters(in: .whitespaces)), range.contains(number) else {
+            isInvalid = true
+            isFocused = true
             return
         }
-        validationError = false
-        Task {
-            await model.requestImageLimit(limit)
-            if model.imageLimit == limit && model.storageConfirmation == nil && model.settingsError == nil {
-                showingCustom = false
-            }
-        }
+        isTyping = false
+        change(number)
     }
 }
 
-private struct HistoryCleanupView: View {
-    let model: PanelModel
-    @Binding var frozenEntries: [HistoryEntry]?
-    @State private var mode: CustomClearMode = .single
-    @State private var start = ""
-    @State private var end = ""
-    @State private var narrow = false
-    @FocusState private var editingStart: Bool
-
-    private var available: Int { frozenEntries?.count ?? model.historyEntries.count }
+/// How much space one kind of item takes, next to the other.
+private struct UsageBar: View {
+    let title: LocalizedStringKey
+    let bytes: Int64?
+    let total: Int64
 
     var body: some View {
-        let input = validatedInput
-        let layout = narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-                            : AnyLayout(HStackLayout(spacing: 8))
-        VStack(alignment: .leading, spacing: 8) {
-            layout {
-                HStack(spacing: 8) {
-                    Text("Clear Custom").fontWeight(.medium).fixedSize()
-                    CustomClearPicker(mode: $mode, rangeAvailable: available > 1) { editingStart = true }
-                }
-                HStack(spacing: 6) {
-                    if mode == .single {
-                        TextField("Enter number", text: captureOnEdit($start))
-                            .focused($editingStart)
-                            .accessibilityLabel("Image number")
-                            .accessibilityIdentifier("clearCustomNumber")
-                    } else {
-                        TextField("Start", text: captureOnEdit($start))
-                            .focused($editingStart)
-                            .accessibilityLabel("Start")
-                            .accessibilityIdentifier("clearCustomStart")
-                        Text("to").foregroundStyle(.secondary)
-                        TextField("End", text: captureOnEdit($end))
-                            .accessibilityLabel("End")
-                            .accessibilityIdentifier("clearCustomEnd")
-                    }
-                    Button("Clear…", action: review)
-                        .fixedSize()
-                        .accessibilityLabel("Clear custom images")
-                        .accessibilityIdentifier("clearCustomImages")
-                        .disabled(input.numbers == nil)
-                }
-                .onSubmit(review)
-            }
-            .disabled(model.historyEntries.isEmpty)
-            .onGeometryChange(for: Bool.self) { $0.size.width < 380 } action: { narrow = $0 }
-            if let error = input.error {
-                Text(error).font(.caption).foregroundStyle(.red)
-            }
-            Divider()
-            HStack(spacing: 8) {
-                Text("Clear entire history").fontWeight(.medium)
-                Spacer(minLength: 4)
-                Button("Clear History…", role: .destructive) {
-                    Task { await model.requestClearHistory() }
-                }
-                .foregroundStyle(.red)
-                .fixedSize()
-                .accessibilityIdentifier("clearEntireHistory")
-                .disabled(model.historyEntries.isEmpty && !model.historyCleanupPending)
-            }
-        }
-        .modifier(SettingsGroup())
-        .disabled(!model.historySettingsReady || model.isChangingHistory)
-        .onChange(of: mode) { resetInput() }
-        .onChange(of: model.historyEntries.count) {
-            if model.historyEntries.isEmpty { resetInput() }
-            if available < 2 { mode = .single }
-        }
-        .sheet(isPresented: Binding(get: { model.storageConfirmation != nil }, set: { _ in })) {
-            if let proposal = model.storageConfirmation {
-                StorageChangeSheet(model: model, proposal: proposal) {
-                    resetInput()
-                    Task { await model.confirmStorageChange() }
-                }
-                .id(proposal.id)
-                .interactiveDismissDisabled()
-                // Quitting, for example to install an update, doesn't wait for an answer. The change is then not made.
-                .presentationPreventsAppTermination(false)
-            }
-        }
-    }
-
-    // Capture at the actual edit, before a clipboard capture can reorder the next render.
-    private func captureOnEdit(_ field: Binding<String>) -> Binding<String> {
-        Binding(get: { field.wrappedValue }, set: { text in
-            if frozenEntries == nil && !text.isEmpty { frozenEntries = model.historyEntries }
-            field.wrappedValue = text
-            if start.isEmpty && end.isEmpty {
-                frozenEntries = nil
-                if available < 2 { mode = .single }
-            }
-        })
-    }
-
-    private var validatedInput: (numbers: ClosedRange<Int>?, error: String?) {
-        func number(_ text: String) -> Int? {
-            guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
-            return Int(text)
-        }
-        let first = number(start), last = number(end)
-        let maxStart = mode == .range ? available - 1 : available
-        if !start.isEmpty, first.map({ $0 > 0 && $0 <= maxStart }) != true {
-            return (nil, "Enter a whole number from 1 to \(maxStart).")
-        }
-        if mode == .single { return (first.map { $0...$0 }, nil) }
-        if !end.isEmpty, last.map({ $0 > 1 && $0 <= available }) != true {
-            return (nil, "Enter an end number from 2 to \(available).")
-        }
-        guard let first, let last else { return (nil, nil) }
-        guard first < last else { return (nil, "End must be greater than Start.") }
-        return (first...last, nil)
-    }
-
-    private func review() {
-        guard let numbers = validatedInput.numbers, let frozenEntries else { return }
-        model.requestClearCustom(numbers, in: frozenEntries)
-        if model.settingsError != nil { resetInput() }
-    }
-
-    private func resetInput() {
-        start = ""
-        end = ""
-        frozenEntries = nil
-        if available < 2 { mode = .single }
-    }
-}
-
-private enum CustomClearMode: CaseIterable {
-    case single, range
-
-    var title: LocalizedStringKey { self == .single ? "Single Image" : "Range" }
-}
-
-private struct CustomClearPicker: View {
-    @Binding var mode: CustomClearMode
-    let rangeAvailable: Bool
-    let focusInput: () -> Void
-    @State private var isOpen = false
-    @State private var keyboardNavigation = false
-    @State private var hovered: CustomClearMode?
-    @State private var choseMode = false
-    @FocusState private var focused: CustomClearMode?
-
-    var body: some View {
-        Button {
-            let event = NSApp.currentEvent?.type
-            keyboardNavigation = event == .keyDown || event == .keyUp
-            hovered = nil
-            choseMode = false
-            isOpen.toggle()
-        } label: {
-            HStack(spacing: 6) {
-                Text(mode.title)
-                    .fixedSize()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8).frame(width: 117, height: 25)
-            .background(Color(nsColor: .controlColor), in: RoundedRectangle(cornerRadius: 6))
-            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.separator) }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Clear Custom mode")
-        .accessibilityValue(Text(mode.title))
-        .accessibilityIdentifier("clearCustomMode")
-        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
-            VStack(spacing: 2) {
-                ForEach(CustomClearMode.allCases, id: \.self) { choice in
-                    Button { choose(choice) } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark").font(.caption.bold()).foregroundStyle(.tint)
-                                .opacity(mode == choice ? 1 : 0).accessibilityHidden(true)
-                            Text(choice.title)
-                                .fixedSize()
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .padding(.horizontal, 7).frame(height: 25)
-                        .background(.primary.opacity(mode == choice || hovered == choice ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 5))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .focused($focused, equals: choice)
-                    .focusEffectDisabled()
-                    .overlay {
-                        if keyboardNavigation && focused == choice {
-                            RoundedRectangle(cornerRadius: 5).strokeBorder(.tint).allowsHitTesting(false)
-                        }
-                    }
-                    .onHover { inside in
-                        if inside { hovered = choice }
-                        else if hovered == choice { hovered = nil }
-                    }
-                    .accessibilityAddTraits(mode == choice ? .isSelected : [])
-                    .accessibilityIdentifier(choice == .single ? "clearCustomSingleMode" : "clearCustomRangeMode")
-                    .disabled(choice == .range && !rangeAvailable)
-                }
-            }
-            .padding(5).frame(width: 137)
-            .background(Color(nsColor: .windowBackgroundColor))
-            .presentationBackground(Color(nsColor: .windowBackgroundColor))
-            .onAppear { focused = mode }
-            .onDisappear { if choseMode { focusInput() } }
-            .onMoveCommand { direction in
-                if rangeAvailable, direction == .up || direction == .down {
-                    keyboardNavigation = true
-                    focused = (focused ?? mode) == .single ? .range : .single
-                }
-            }
-            .onKeyPress(.tab) { keyboardNavigation = true; return .ignored }
-            .onKeyPress(.return) {
-                choose(focused ?? mode)
-                return .handled
-            }
-            .onExitCommand { isOpen = false }
-        }
-    }
-
-    private func choose(_ choice: CustomClearMode) {
-        guard choice == .single || rangeAvailable else { return }
-        choseMode = true
-        mode = choice
-        isOpen = false
-    }
-}
-
-private struct SettingsGroup: ViewModifier {
-    func body(content: Content) -> some View {
-        content.padding(13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.background, in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.separator).allowsHitTesting(false) }
-    }
-}
-
-private func imageCount(_ count: Int) -> String {
-    count == 1 ? "1 image" : "\(count.formatted()) images"
-}
-
-private struct StorageChangeSheet: View {
-    let model: PanelModel
-    let proposal: StorageConfirmation
-    let confirm: () -> Void
-    @FocusState private var focusCancel: Bool
-    private var count: Int { proposal.removedCount }
-    private var change: HistoryChange { proposal.plan.change }
-
-    var body: some View {
-        VStack(alignment: .center, spacing: 12) {
-            Image(nsImage: NSApplication.shared.applicationIconImage)
-                .resizable().frame(width: 48, height: 48).accessibilityHidden(true)
-            Text(title).font(.headline)
-            Text(message).font(.callout).multilineTextAlignment(.center)
-            if case .clearCustom = change {
-                let entries = proposal.numberedEntries
-                VStack(alignment: .leading, spacing: 4) {
-                    if entries.count > 3, let first = entries.first, let last = entries.last {
-                        preview(first)
-                        Text("\(imageCount(entries.count - 2)) between").font(.caption).foregroundStyle(.secondary)
-                        preview(last)
-                    } else {
-                        ForEach(entries) { item in preview(item) }
-                    }
-                }
-            }
+        let size = bytes.map { $0.formatted(.byteCount(style: .file, spellsOutZero: false)) } ?? "–"
+        VStack(spacing: 8) {
             HStack {
-                Button("Cancel", role: .cancel, action: model.cancelStorageChange)
-                    .keyboardShortcut(.defaultAction).focused($focusCancel)
-                    .accessibilityIdentifier("cancelStorageChange")
-                Button(actionTitle, role: .destructive, action: confirm)
-                    .buttonStyle(.borderedProminent).tint(.red)
-                    .accessibilityIdentifier("confirmStorageChange")
+                SettingsLabel(title)
+                Text(verbatim: size).foregroundStyle(Glass.quietInk)
             }
-            .disabled(model.isChangingHistory)
-        }
-        .padding(20)
-        .frame(width: 330)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .presentationBackground(Color(nsColor: .windowBackgroundColor))
-        .onAppear { focusCancel = true }
-        .background {
-            ConfirmationEscapeShortcut { if !model.isChangingHistory { model.cancelStorageChange() } }
-                .allowsHitTesting(false).accessibilityHidden(true)
-        }
-    }
-
-    private func preview(_ item: NumberedHistoryEntry) -> some View {
-        HStack(spacing: 8) {
-            Group {
-                if let thumbnail = item.entry.thumbnail {
-                    Image(decorative: thumbnail, scale: 1).resizable().scaledToFit()
-                } else {
-                    Image(systemName: "photo").foregroundStyle(.secondary)
+            Capsule().fill(Glass.button).frame(height: 6).overlay {
+                GeometryReader { area in
+                    if let bytes, bytes > 0 {
+                        Capsule().fill(.tint).frame(width: max(6, area.size.width * Double(bytes) / Double(total)))
+                    }
                 }
             }
-            .frame(width: 48, height: 30)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
-            .accessibilityHidden(true)
-            Text("#\(item.number)").font(.callout.bold())
-            Text(item.entry.date, format: .dateTime.month(.abbreviated).day().hour().minute())
-                .font(.callout).foregroundStyle(.secondary)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(size)
     }
+}
 
-    private var actionTitle: String {
-        switch change {
-        case .clearCustom: count == 1 ? "Clear Image" : "Clear \(count.formatted()) Images"
-        case .clear: "Clear History"
-        case .limit: "Remove \(imageCount(count))"
-        }
-    }
-
-    private var title: String {
-        switch change {
-        case .clearCustom(let numbers):
-            count == 1 ? "Clear image #\(numbers.lowerBound)?" : "Clear images #\(numbers.lowerBound)–#\(numbers.upperBound)?"
-        case .clear: "Clear entire history?"
-        case .limit: count == 1 ? "Remove the oldest image?" : "Remove the \(count.formatted()) oldest images?"
+// What Inkpluck asks before it removes something.
+extension StorageSettings.Removal {
+    var question: String {
+        switch self {
+        case .pictures(let count): count == 1 ? "Remove the oldest picture?" : "Remove the \(count) oldest pictures?"
+        case .texts(let count, _): count == 1 ? "Remove the oldest item?" : "Remove the \(count) oldest items?"
+        case .everything: "Clear everything?"
         }
     }
 
-    private var message: String {
-        switch change {
-        case .limit(let limit):
-            "Keep the newest \(imageCount(limit)). The removed images’ saved selections and text edits will also be deleted."
-        case .clearCustom:
-            count == 1 ? "This saved image and its edits will be removed." : "These \(imageCount(count)) and their edits will be removed."
-        case .clear:
-            count == 0 ? "This removes files left by an interrupted save or deletion. The open screenshot will close."
-                       : "This deletes all \(imageCount(count)) and their saved edits from history. The open screenshot will close."
+    var details: String {
+        switch self {
+        case .pictures: return "Pinned pictures stay. What you selected or edited in the removed ones is deleted too."
+        case .texts: return "Pinned items stay. Copied files stay where they are."
+        case .everything(let pictures, let texts):
+            var parts: [String] = []
+            if pictures > 0 { parts.append(pictures == 1 ? "1 picture" : "\(pictures) pictures") }
+            if texts > 0 { parts.append(texts == 1 ? "1 text, link or file" : "\(texts) texts, links and files") }
+            guard !parts.isEmpty else { return "This removes what an earlier deletion left on this Mac." }
+            return "This removes \(parts.joined(separator: " and ")) from Inkpluck, also pinned ones. " +
+                "Copied files stay where they are."
+        }
+    }
+
+    var button: String {
+        switch self {
+        case .pictures(let count): count == 1 ? "Remove Picture" : "Remove \(count) Pictures"
+        case .texts(let count, _): count == 1 ? "Remove Item" : "Remove \(count) Items"
+        case .everything: "Clear Everything"
         }
     }
 }
 
-/// Handle Escape even when a confirmation sheet has no SwiftUI keyboard-focus target.
-private struct ConfirmationEscapeShortcut: NSViewRepresentable {
-    let cancel: () -> Void
+// MARK: Privacy
 
-    final class Receiver: NSView {
-        var cancel: (() -> Void)?
+struct PrivacySettingsView: View {
+    let preferences: Preferences
+    @State private var isAdding = false
 
-        override func performKeyEquivalent(with event: NSEvent) -> Bool {
-            guard event.keyCode == 53, event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty,
-                  let cancel else { return super.performKeyEquivalent(with: event) }
-            cancel()
-            return true
+    var body: some View {
+        SettingsCard {
+            SettingsLabel("Don’t save copies from these apps",
+                          note: preferences.excludedApps.isEmpty ? Text("No apps. Inkpluck saves copies from all of them.") : nil)
+            ForEach(preferences.excludedApps.map(ExcludedApp.init)) { app in
+                HStack(spacing: 10) {
+                    app.icon.resizable().scaledToFit().frame(width: 20, height: 20).accessibilityHidden(true)
+                    Text(verbatim: app.name).frame(maxWidth: .infinity, alignment: .leading)
+                    SymbolButton(symbol: "xmark", name: "Remove \(app.name)", size: 22, symbolSize: 10) {
+                        preferences.excludedApps.removeAll { $0 == app.id }
+                    }
+                }
+            }
+            Button("Add App…") { isAdding = true }
+                .buttonStyle(PanelButtonStyle(small: true))
+                .fileImporter(isPresented: $isAdding, allowedContentTypes: [.application], allowsMultipleSelection: true) {
+                    preferences.exclude((try? $0.get()) ?? [])
+                }
+                .fileDialogDefaultDirectory(.applicationDirectory)
+                .fileDialogConfirmationLabel("Add")
         }
     }
+}
 
-    func makeNSView(context: Context) -> Receiver { Receiver() }
-    func updateNSView(_ view: Receiver, context: Context) { view.cancel = cancel }
-    static func dismantleNSView(_ view: Receiver, coordinator: ()) { view.cancel = nil }
+/// An app whose copies aren't saved, as Privacy shows it.
+struct ExcludedApp: Identifiable {
+    /// The bundle identifier.
+    let id: String
+    let name: String
+    let icon: Image
+
+    /// An app that isn't installed goes by the last part of its identifier.
+    @MainActor
+    init(_ id: String) {
+        self.id = id
+        if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+            let name = FileManager.default.displayName(atPath: app.path)
+            self.name = name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+            icon = Image(nsImage: NSWorkspace.shared.icon(forFile: app.path))
+        } else {
+            name = (id.split(separator: ".").last.map(String.init) ?? id).capitalized
+            icon = Image(systemName: "app.dashed")
+        }
+    }
+}
+
+extension Preferences {
+    /// Adds apps the user chose, each once.
+    func exclude(_ apps: [URL]) {
+        for app in apps {
+            let isScoped = app.startAccessingSecurityScopedResource()
+            defer { if isScoped { app.stopAccessingSecurityScopedResource() } }
+            if let id = Bundle(url: app)?.bundleIdentifier, !excludedApps.contains(id) { excludedApps.append(id) }
+        }
+    }
 }
