@@ -104,6 +104,10 @@ final class ImageHistory {
         guard writer == nil else { return }
         // The clipboard counts from the start again after logging in, so a later copy could get the number of an old one.
         if let ignored = try? store.settings().ignoredClipboard, ignored != HistoryClipboardVersion(pasteboard) { try? store.ignore(nil) }
+        let deliver = { [store] (clip: ClipCapture, isNew: Bool) in
+            // Another running copy may have paused saving.
+            if (try? store.settings().isPaused) != true { onClip(clip, isNew) }
+        }
         let (stream, input) = AsyncStream<Command>.makeStream()
         let (updates, output) = AsyncStream<Update>.makeStream()
         commands = input
@@ -228,7 +232,7 @@ final class ImageHistory {
                     reportUnavailable(error, doing: "load image history")
                     entriesChanged()
                 case .unreadable(let url, let isNew):
-                    onClip(.files([url]), isNew)
+                    deliver(.files([url]), isNew)
                 case .failure(let message):
                     if !needsRepair { show(message, from: .capture) }
                     if !isReady { entriesChanged() }
@@ -251,10 +255,8 @@ final class ImageHistory {
         }, onCopy: { [weak self] skipped in
             self?.skippedFromLastCopy = skipped
         }, onAccessChange: { [weak self] access in self?.access = access },
-           captureClip: captureClip, onClip: { [store] version, clip in
-            // Another running copy may have paused saving.
-            if (try? store.settings().isPaused) != true { onClip(clip, version != launchVersion) }
-        }, onSettled: { [pasteboard] version in
+           captureClip: captureClip, onClip: { version, clip in deliver(clip, version != launchVersion) },
+           onSettled: { [pasteboard] version in
             // Otherwise the next launch would save a text that was deleted since, or a copy from an excluded app.
             input.yield(.ignore(HistoryClipboardVersion(pasteboard, version: version)))
         }, isExcluded: isExcluded)

@@ -729,6 +729,12 @@ enum PinChecks {
         try await ReadingChecks.settle(0.5)
         try check(other.automaticCollection && first.texts.isEmpty && second.texts.isEmpty,
                   "After a pause in one running copy, another that hasn't heard of it collects no text either")
+        let file = directory.appending(path: "Paper birds.png")
+        try Data("damaged".utf8).write(to: file)
+        board.clearContents()
+        board.writeObjects([file as NSURL])
+        try await ReadingChecks.settle(0.5)
+        try check(second.files.isEmpty, "Nor a picture file that can't be read")
         await paused.setAutomaticCollection(true)
         copyText("after resuming", to: board)
         try await waitUntil("text after resuming") { second.texts == ["after resuming"] }
