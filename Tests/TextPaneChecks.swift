@@ -14,8 +14,8 @@ enum TextPaneChecks {
         try checkWording()
         try checkCode()
         try await checkMatches()
-        try await checkSize()
-        try await checkCopying()
+        try await checkSize(directory.appending(path: "size"))
+        try await checkCopying(directory.appending(path: "copying"))
         try await checkEditor()
         try await checkVeryLargeTexts()
         try await checkHistory(directory)
@@ -87,19 +87,18 @@ enum TextPaneChecks {
         return found
     }
 
-    private static func withModel(_ directory: URL? = nil, _ work: @MainActor (ClipboardModel, NSPasteboard) async throws -> Void) async throws {
+    private static func withModel(_ directory: URL, _ work: @MainActor (ClipboardModel, NSPasteboard) async throws -> Void) async throws {
         let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
-        let folder = directory ?? FileManager.default.temporaryDirectory.appending(path: "text-pane-\(UUID())")
-        let model = ClipboardModel(reader: PanelModel(pasteboard: board), clips: ClipHistory(store: ClipStore(directory: folder)),
+        let model = ClipboardModel(reader: PanelModel(pasteboard: board), clips: ClipHistory(store: ClipStore(directory: directory)),
                                    preferences: Preferences(defaults: MemoryDefaults()), pasteboard: board)
         model.openAddress = { _ in false }
         model.revealFiles = { _ in }
         try await work(model, board)
     }
 
-    private static func checkSize() async throws {
-        try await withModel { model, board in
+    private static func checkSize(_ directory: URL) async throws {
+        try await withModel(directory) { model, board in
             @MainActor func lineHeights(_ view: ClipTextView) -> Set<CGFloat> {
                 var ends: [CGFloat] = []
                 view.textLayoutManager?.enumerateTextLayoutFragments(from: nil, options: .ensuresLayout) { fragment in
@@ -149,8 +148,8 @@ enum TextPaneChecks {
         return event
     }
 
-    private static func checkCopying() async throws {
-        try await withModel { model, board in
+    private static func checkCopying(_ directory: URL) async throws {
+        try await withModel(directory) { model, board in
             var closed = false
             model.closeWindow = { closed = true }
             let (window, text) = try await window(message, on: board, model: model)
