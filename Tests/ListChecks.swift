@@ -270,7 +270,9 @@ enum ListChecks {
         model.show(model.recentItems[1].id)
         try await stage.settle()
         // With text selected, Command-C would write to the Mac's own clipboard, which checks never touch.
-        _ = field.performKeyEquivalent(with: try event(8, .command, "c"))
+        try check(!field.performKeyEquivalent(with: try event(8, .command, "c")) &&
+                  ClipboardPanel(model: model).performKeyEquivalent(with: try event(8, .command, "c")),
+                  "The window takes Command-C only after everything in it has had its chance")
         try await waitUntil("Command-C") { stage.board.changeCount != version }
         try check(stage.board.string(forType: .string) == "https://harbourferries.example/bookings",
                   "Command-C copies the item in the pane when no search text is selected")

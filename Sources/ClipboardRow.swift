@@ -31,8 +31,8 @@ struct ClipboardRow: View {
                 Spacer(minLength: 0)
             } else {
                 RowLabel(item: item, match: match, isMissing: isMissing, isInCloud: isInCloud, isSolid: isSolid)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .allowsHitTesting(false)
-                Spacer(minLength: 0)
                 trailing
             }
         }
@@ -49,7 +49,7 @@ struct ClipboardRow: View {
         .task(id: model.isOpen) { await checkFiles() }
         .task(id: query) { await findDistantMatch() }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(spokenLabel)
+        .accessibilityLabel(item.spokenLabel)
         .accessibilityValue(spokenState)
         .accessibilityAddTraits(isChosen || isOpen ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { model.click(item.id) }
@@ -60,8 +60,8 @@ struct ClipboardRow: View {
     }
 
     private var back: AnyShapeStyle {
-        if isSolid { return AnyShapeStyle(Color.accentColor.mix(with: .black, by: 0.06)) }
-        if isOpen { return AnyShapeStyle(Glass.openRow) }
+        if isSolid { return AnyShapeStyle(AccentFill()) }
+        if isOpen { return AnyShapeStyle(OpenRowFill()) }
         return isHovered ? AnyShapeStyle(Glass.rowHover) : AnyShapeStyle(.clear)
     }
 
@@ -109,6 +109,8 @@ struct ClipboardRow: View {
 
     private var note: String? {
         if isMissing { return "File missing" }
+        let gone = files.count { $0 == .missing }
+        if gone > 0 { return gone == 1 ? "1 file missing" : "\(gone) files missing" }
         guard let files = item.clip?.files, !files.isEmpty else { return nil }
         let sizes = files.compactMap(\.byteCount)
         return sizes.count == files.count ? sizes.reduce(0, +).formatted(.byteCount(style: .file)) : nil
@@ -146,8 +148,18 @@ struct ClipboardRow: View {
 
     // MARK: VoiceOver
 
-    private var spokenLabel: String {
-        switch item {
+    private var spokenState: String {
+        // A picture's row says nothing else about what was found in it.
+        let found = item.isImage ? match.map { $0.before + $0.words + $0.after } : nil
+        return [isCopied ? "Copied" : nil, found, note, item.pin == nil ? nil : "Pinned"]
+            .compactMap(\.self).joined(separator: ", ")
+    }
+}
+
+extension ClipboardItem {
+    /// What VoiceOver says for a row.
+    var spokenLabel: String {
+        switch self {
         case .image(let entry): "Picture, copied \(entry.date.formatted(date: .abbreviated, time: .shortened))"
         case .clip(let clip):
             switch clip.kind {
@@ -157,13 +169,6 @@ struct ClipboardRow: View {
             case .files: clip.files.count == 1 && clip.files[0].isFolder ? "Folder, \(clip.title)" : "File, \(clip.title)"
             }
         }
-    }
-
-    private var spokenState: String {
-        // A picture's row says nothing else about what was found in it.
-        let found = item.isImage ? match.map { $0.before + $0.words + $0.after } : nil
-        return [isCopied ? "Copied" : nil, found, note, item.pin == nil ? nil : "Pinned"]
-            .compactMap(\.self).joined(separator: ", ")
     }
 }
 
@@ -263,8 +268,9 @@ private struct RowPicture: View {
 
     private func size(of image: CGImage) -> CGSize {
         let width = CGFloat(image.width), height = CGFloat(image.height)
-        let scale = min(100 / width, 56 / height)
-        return CGSize(width: max(width * scale, 28), height: max(height * scale, 28))
+        // A long page shows its top instead of all of it as a sliver.
+        let scale = height > 2 * width ? 46 / width : min(140 / width, 56 / height)
+        return CGSize(width: max(width * scale, 28), height: min(max(height * scale, 28), 56))
     }
 }
 
@@ -314,7 +320,7 @@ struct RowAction {
              RowAction(name: "Copy All Text") {
                  Task {
                      // A picture without text, or one that hasn't been read yet, says so in the side pane.
-                     if let text = await model.reader.transcript(of: id), !text.isEmpty { model.copyText(text, from: id) }
+                     if let text = await model.reader.savedText(of: id), !text.isEmpty { model.copyText(text, from: id) }
                      else { model.show(id, hold: true) }
                  }
              },

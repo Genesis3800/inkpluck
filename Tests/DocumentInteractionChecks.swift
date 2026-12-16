@@ -151,7 +151,7 @@ enum DocumentInteractionChecks {
             return (element.accessibilityChildren?() ?? []).contains { hasNotice(text, in: $0 as AnyObject, within: bounds) }
         }
         model.reportUnlocatedText()
-        let notice = "Part of that text couldn’t be located. Use Show Transcript."
+        let notice = "Part of that text couldn’t be located. Use Show Text."
         try await waitUntil("visible and accessible notice alongside Join Wrapped Lines") {
             host.layoutSubtreeIfNeeded()
             guard let bounds = host.window?.convertToScreen(host.convert(host.bounds, to: nil)) else { return false }

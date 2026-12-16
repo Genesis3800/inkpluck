@@ -343,6 +343,11 @@ final class FragmentSelectionView: NSView {
         NotificationCenter.default.post(name: PanelActivation.screenshotClicked, object: window)
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        keyboard?.move(to: self)
+    }
+
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted {
@@ -367,13 +372,13 @@ final class FragmentSelectionView: NSView {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .option, .shift, .control])
         if window?.firstResponder === self, hasCopyTarget,
-           modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
+           modifiers == .command, event.characters?.lowercased() == "c" {
             copyFragments()
             return true
         }
         // A menu bar app has no Edit menu, so ⌘Z on the screenshot puts back the last removed selection here.
         if window?.firstResponder === self, cellDrag == nil, drag == nil,
-           modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "z", restoreRemovedSelection() {
+           modifiers == .command, event.characters?.lowercased() == "z", restoreRemovedSelection() {
             announce("Selection restored")
             return true
         }

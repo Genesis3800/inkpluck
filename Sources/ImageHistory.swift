@@ -48,7 +48,7 @@ final class ImageHistory {
     // Defer draft saves while a storage change holds the archive lock.
     @ObservationIgnored private var storageChangesInFlight = 0
     /// What kind of operation showed the notice. The next success of the same kind takes it away.
-    private enum NoticeSource { case capture, draftRestore, draftSave, activate }
+    private enum NoticeSource { case capture, draftRestore, draftSave, activate, list }
     @ObservationIgnored private var noticeSource: NoticeSource?
     @ObservationIgnored private var deferredDrafts: [UUID: SavedSelection] = [:]
 
@@ -91,6 +91,7 @@ final class ImageHistory {
         case repaired(HistoryStore.Snapshot, CheckedContinuation<Void, any Error>)
         case unavailable(any Error)
         case failure(String)
+        case unreadable(URL, isNew: Bool)
     }
 
     init(store: HistoryStore, pasteboard: NSPasteboard, readers: TextReaders = .system,
@@ -110,6 +111,8 @@ final class ImageHistory {
                onClip: @escaping (ClipCapture, _ isNew: Bool) -> Void = { _, _ in }, isExcluded: @escaping () -> Bool = { false },
                entriesChanged: @escaping () -> Void) {
         guard writer == nil else { return }
+        // The clipboard counts from the start again after logging in, so a later copy could get the number of an old one.
+        if let ignored = try? store.settings().ignoredClipboard, ignored != HistoryClipboardVersion(pasteboard) { try? store.ignore(nil) }
         let (stream, input) = AsyncStream<Command>.makeStream()
         let (updates, output) = AsyncStream<Update>.makeStream()
         commands = input
@@ -131,7 +134,8 @@ final class ImageHistory {
                             output.yield(.inserted(insertion))
                         }
                     } catch is ImageImport.Failure {
-                        // An advertised clipboard image can disappear while being read.
+                        // Still a file that was copied. An advertised clipboard image can disappear while being read.
+                        if case .file(let url) = capture.input { output.yield(.unreadable(url, isNew: capture.promoteExisting)) }
                     } catch {
                         output.yield(.failure("Couldn’t save the image in history. \(error.localizedDescription)"))
                     }
@@ -232,6 +236,8 @@ final class ImageHistory {
                 case .unavailable(let error):
                     reportUnavailable(error, doing: "load image history")
                     entriesChanged()
+                case .unreadable(let url, let isNew):
+                    onClip(.files([url]), isNew)
                 case .failure(let message):
                     if !needsRepair { show(message, from: .capture) }
                     if !isReady { entriesChanged() }
@@ -254,7 +260,13 @@ final class ImageHistory {
         }, onCopy: { [weak self] skipped in
             self?.skippedFromLastCopy = skipped
         }, onAccessChange: { [weak self] access in self?.access = access },
-           captureClip: captureClip, onClip: { version, clip in onClip(clip, version != launchVersion) }, isExcluded: isExcluded)
+           captureClip: captureClip, onClip: { [store] version, clip in
+            // Another running copy may have paused saving.
+            if (try? store.settings().isPaused) != true { onClip(clip, version != launchVersion) }
+        }, onSettled: { [pasteboard] version in
+            // Otherwise the next launch would save a text that was deleted since, or a copy from an excluded app.
+            input.yield(.ignore(HistoryClipboardVersion(pasteboard, version: version)))
+        }, isExcluded: isExcluded)
         // Read the small preference record before the monitor's first synchronous check.
         // This also permits a launch immediately followed by Quit to flush a new clipboard image.
         do {
@@ -286,6 +298,14 @@ final class ImageHistory {
         notice = message
         noticeSource = message == nil ? nil : source
     }
+
+    /// Something asked for in the list has failed. The line about it stays until the window closes.
+    func report(_ failure: String) {
+        // One that stays until a repair is more important.
+        if notice == nil || noticeSource != nil { show(failure, from: .list) }
+    }
+
+    func dismissReport() { clearNotice(from: .list) }
 
     private func clearNotice(from source: NoticeSource) {
         if noticeSource == source { show(nil) }
@@ -437,11 +457,6 @@ final class ImageHistory {
             monitor.checkNow()
             monitor.stop()
             quitting.request()
-            // The next launch finds the same copy on the clipboard. A text that was deleted, or a copy from an excluded app,
-            // would come in then. Pictures are looked at again, as files still waiting to be read are skipped now.
-            if let settled = monitor.settled, !settled.hasPictures, settled.version == pasteboard.changeCount {
-                commands?.yield(.ignore(HistoryClipboardVersion(pasteboard, version: settled.version)))
-            }
             self.monitor = nil
             commands?.finish()
             commands = nil
@@ -510,6 +525,7 @@ final class ImageHistory {
     func image(for id: UUID) async throws -> CGImage { try await store.image(for: id) }
     func savePicture(_ id: UUID, to url: URL) async throws { try await store.saveOriginal(id, to: url) }
     func transcript(of id: UUID) async -> String? { await store.transcript(of: id) }
+    func savedText(of id: UUID) async -> String? { await store.savedText(of: id) }
     func readingEstimate(for id: UUID) -> Double { store.readingEstimate(for: id) }
 
     func draft(for id: UUID) -> SavedSelection {

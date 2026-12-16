@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 
 /// The side pane for a text, a link, a colour or files.
@@ -30,6 +31,7 @@ struct TextPane: View {
         }
         .foregroundStyle(Glass.ink)
         .onChange(of: clip, initial: true) { text = model.clips.text(of: clip.id) }
+        .onChange(of: isEditing, initial: true) { if isEditing { model.editedText = { [editor] in editor.view?.text } } }
     }
 
     private var header: some View {
@@ -42,7 +44,7 @@ struct TextPane: View {
             } else {
                 SymbolButton(symbol: "xmark", name: "Close", symbolSize: 12) { model.closePane() }
                 Spacer()
-                if text != nil { SymbolButton(symbol: "pencil", name: "Edit") { model.edit(clip.id) } }
+                if clip.kind == .text { SymbolButton(symbol: "pencil", name: "Edit") { model.edit(clip.id) } }
                 SymbolButton(symbol: clip.pin == nil ? "pin" : "pin.fill", name: clip.pin == nil ? "Pin" : "Unpin") { model.togglePin(clip.id) }
                 SymbolButton(symbol: "trash", name: "Delete") { model.delete(clip.id) }
             }
@@ -68,8 +70,8 @@ struct TextPane: View {
 
     private func save() {
         guard let edited = editor.view?.text else { return }
-        if !edited.isEmpty { text = edited }
         model.saveEdit(edited)
+        text = model.clips.text(of: clip.id)
     }
 }
 
@@ -139,7 +141,7 @@ struct CopiedFiles: View {
                 HStack(spacing: 8) {
                     Button("Show in Finder") { model.showInFinder(clip.id) }
                     Button("Open") { model.openFile(clip.id) }
-                    Button("Copy Path") { model.copyText(paths, from: clip.id) }
+                    Button("Copy Path") { model.copyText(clip.files.map(\.path).joined(separator: "\n"), from: clip.id) }
                 }
                 .buttonStyle(PanelButtonStyle())
                 .padding(.top, 16)
@@ -159,7 +161,7 @@ struct CopiedFiles: View {
                 .padding(.vertical, 14)
                 .accessibilityHidden(true)
             Text(file.name).font(.system(size: 15, weight: .semibold))
-            Text(isMissing ? "File missing" : Self.details(size: size(0), path: path(0)))
+            Text(isMissing ? "File missing" : Self.details(size: file.byteCount, path: file.path))
                 .font(.system(size: 13)).foregroundStyle(Glass.quietInk).lineLimit(3).padding(.top, 3)
         }
     }
@@ -170,7 +172,7 @@ struct CopiedFiles: View {
             Image(systemName: file.isFolder ? "folder" : "doc").frame(width: 18).foregroundStyle(Glass.quietInk).accessibilityHidden(true)
             Text(file.name).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 8)
-            Text(isMissing(index) ? "File missing" : size(index).map(Self.size) ?? "").font(.system(size: 12)).foregroundStyle(Glass.quietInk)
+            Text(isMissing(index) ? "File missing" : file.byteCount.map(Self.size) ?? "").font(.system(size: 12)).foregroundStyle(Glass.quietInk)
         }
         .frame(height: PanelMetrics.rowHeight)
         .accessibilityElement(children: .combine)
@@ -178,21 +180,6 @@ struct CopiedFiles: View {
 
     private func isMissing(_ index: Int) -> Bool { model.missing.contains(clip.id) || (states.indices.contains(index) && states[index] == .missing) }
     private var isMissing: Bool { clip.files.indices.allSatisfy(isMissing) }
-
-    private func size(_ index: Int) -> Int64? {
-        if states.indices.contains(index), case .available(_, let byteCount?) = states[index] { return byteCount }
-        return clip.files[index].byteCount
-    }
-
-    /// Where a file is now, which can be another place than where it was copied.
-    private func path(_ index: Int) -> String {
-        guard states.indices.contains(index) else { return clip.files[index].path }
-        return switch states[index] {
-        case .available(let url, _), .inCloud(let url): url.path(percentEncoded: false)
-        case .missing: clip.files[index].path
-        }
-    }
-    private var paths: String { clip.files.indices.map(path).joined(separator: "\n") }
 
     private static func size(_ byteCount: Int64) -> String { byteCount.formatted(.byteCount(style: .file)) }
 
@@ -235,6 +222,7 @@ struct ClipText: NSViewRepresentable {
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
         let view = ClipTextView(usingTextLayoutManager: true)
         view.autoresizingMask = .width
         view.isVerticallyResizable = true
@@ -378,17 +366,8 @@ final class ClipTextView: NSTextView {
         }
     }
 
-    /// Finds the query's words the way the search does: in any case, and with any spaces or line breaks between them.
     @concurrent static func matches(of query: String, in text: String) async -> [NSRange] {
-        let words = TranscriptIndex.normalize(query).split(separator: " ").map { NSRegularExpression.escapedPattern(for: String($0)) }
-        guard !words.isEmpty, let pattern = try? NSRegularExpression(pattern: words.joined(separator: "\\s+"), options: .caseInsensitive)
-        else { return [] }
-        var ranges: [NSRange] = []
-        pattern.enumerateMatches(in: text, range: NSRange(location: 0, length: text.utf16.count)) { match, _, stop in
-            if let match { ranges.append(match.range) }
-            if ranges.count == mostMatches || Task.isCancelled { stop.pointee = true }
-        }
-        return ranges
+        TranscriptIndex.ranges(of: query, in: text, limit: mostMatches)
     }
 
     /// Several lines, at least half of them indented or with typical code characters.
@@ -500,13 +479,13 @@ final class ClipTextView: NSTextView {
 
     /// Typing goes to the search, also after a click in the text.
     override func keyDown(with event: NSEvent) {
-        if isEditable { super.keyDown(with: event) } else { nextResponder?.keyDown(with: event) }
+        if isEditable || event.scrollsText || Int(event.keyCode) == kVK_Tab { super.keyDown(with: event) } else { nextResponder?.keyDown(with: event) }
     }
 
     /// Accessory apps may have no Edit menu to dispatch standard editing commands.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
-        let key = event.charactersIgnoringModifiers?.lowercased()
+        let key = event.characters?.lowercased()
         let hasKeyboard = window?.firstResponder === self
         // A selection here is what the user means, also while the search field has the keyboard, unless part of that is selected.
         let isSelectedElsewhere = !hasKeyboard && (window?.firstResponder as? NSTextView)?.selectedRange().length ?? 0 > 0

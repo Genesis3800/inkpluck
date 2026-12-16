@@ -12,8 +12,8 @@ class ClipHistory {
     private(set) var isReady = false
 
     private let store: ClipStore
-    /// Goes up with every change, for searches under way and for views that show a whole text.
-    private var revision = 0
+    /// Goes up with every change, for searches under way.
+    @ObservationIgnored private var revision = 0
     /// Clips whose files Inkpluck is still taking lasting access to. Quitting looks at them without the main thread.
     @ObservationIgnored private nonisolated let filesInProgress = Mutex<[UUID: Task<Void, Never>]>([:])
 
@@ -70,8 +70,10 @@ class ClipHistory {
     func copy(_ id: UUID, plain: Bool, to pasteboard: NSPasteboard) async -> Bool {
         guard let kind = clips.first(where: { $0.id == id })?.kind else { return false }
         if kind == .files {
+            let version = pasteboard.changeCount
             let urls = await fileStates(of: id).compactMap(\.url)
-            guard !urls.isEmpty else { return false }
+            // Something newer may have been copied while a slow disk answered.
+            guard !urls.isEmpty, pasteboard.changeCount == version else { return false }
             // The app that pastes gets the access that Inkpluck has while it writes.
             let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
             defer { accessed.forEach { $0.stopAccessingSecurityScopedResource() } }
@@ -97,8 +99,7 @@ class ClipHistory {
 
     /// The whole text, or nil for files.
     func text(of id: UUID) -> String? {
-        _ = revision // A view that shows the text reads it again after a change.
-        return try? store.contents(of: id).text
+        try? store.contents(of: id).text
     }
 
     /// Replaces a clip's text, without formatting.
@@ -106,7 +107,7 @@ class ClipHistory {
         guard !Clip.title(of: text).isEmpty else { return }
         publish("save the text") {
             try store.update(id) { contents in
-                guard contents.text != nil else { return }
+                guard let old = contents.text, old != text else { return }
                 (contents.text, contents.rtf, contents.html) = (text, nil, nil)
             }
         }

@@ -13,25 +13,21 @@ extension PanelModel {
     var boxText: String { picked == .words ? selectionText : result?.analysis.transcript ?? "" }
 }
 
-/// The picture with the tools below it. It works on its own, without the list.
+/// The picture with the tools below it.
 struct ReaderView: View {
-    let reader: PanelModel
-    var copied: ClipboardModel.Copied?
+    let model: ClipboardModel
     /// The picture is a page of a PDF.
-    var isPage = false
-    /// The search that found the picture, whose words are marked in it.
-    var query = ""
-    var hasKeyboard: Binding<Bool>?
-    var press: (ClipboardModel.Key) -> Bool = { _ in false }
-    var copySelection: (() -> Void)?
-    var copyAllText: (() -> Void)?
-    var drag = TextDrag()
+    let isPage: Bool
 
     @State private var zoom = CanvasZoom()
     @State private var boxHasKeyboard = false
     /// The arrow keys are at work in the picture.
     @State private var usesKeys = false
     @State private var found: (places: [CGRect], image: ObjectIdentifier)?
+
+    private var reader: PanelModel { model.reader }
+    /// The search that found the picture, whose words are marked in it.
+    private var query: String { model.isSearching ? model.query : "" }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -44,7 +40,7 @@ struct ReaderView: View {
                 .overlay(alignment: .top) { Rectangle().fill(Glass.line).frame(height: 1) }
         }
         .background { shortcuts }
-        .task(id: Search(query: query, image: image, usesBackup: reader.result?.usesBackup)) { await findMatches() }
+        .task(id: Search(query: query, image: image, usesBackup: reader.result?.usesBackup, hasPlaces: reader.result?.fragmentMap != nil)) { await findMatches() }
         .onChange(of: message) { _, message in
             if let message { AccessibilityNotification.Announcement(message).post() }
         }
@@ -60,7 +56,7 @@ struct ReaderView: View {
     @ViewBuilder private var picture: some View {
         if let result = reader.result {
             if reader.showsTranscript {
-                TranscriptView(text: result.analysis.transcript, restoredRanges: reader.nativeRanges, copySelection: copyPicked,
+                TranscriptView(text: result.analysis.transcript, restoredRanges: reader.nativeRanges, copySelection: model.copySelection,
                                keyboard: keyboard) { text, ranges in
                     reader.selectNative(text, ranges: ranges, image: result.image, mode: .transcript)
                 }
@@ -87,27 +83,26 @@ struct ReaderView: View {
             removeFragment: reader.removeFragment,
             removeNewestSelection: { isShown() && reader.removeNewestSelection() },
             restoreRemovedSelection: { isShown() && reader.restoreRemovedSelection() },
-            copyFragments: copyPicked, unmappedAddition: reader.reportUnmappedAddition, unlocatedText: reader.reportUnlocatedText,
+            copyFragments: model.copySelection, unmappedAddition: reader.reportUnmappedAddition, unlocatedText: reader.reportUnlocatedText,
             cellSelection: reader.tables.isEmpty ? nil : cells, links: reader.links,
             copyLink: { isShown() && reader.copyLink($0) }, openLink: { isShown() && reader.openLink($0) },
             matches: found?.image == image ? found?.places ?? [] : [],
             keyboard: keyboard, tallestWhole: isPage ? 1.2 : 2.5, pixelsPerPoint: result.pixelsPerPoint, zoom: zoom)
     }
 
-    private var keyboard: CanvasKeyboard? {
-        hasKeyboard.map { hasKeyboard in
-            CanvasKeyboard(isHere: hasKeyboard.wrappedValue, changed: { isHere, showsPlace in
-                if hasKeyboard.wrappedValue != isHere { hasKeyboard.wrappedValue = isHere }
-                // The keyboard can move while this view is being updated.
-                Task { usesKeys = showsPlace }
-            }, press: press)
-        }
+    private var keyboard: CanvasKeyboard {
+        CanvasKeyboard(isHere: model.readerHasKeyboard, changed: { isHere, showsPlace in
+            if model.readerHasKeyboard != isHere { model.readerHasKeyboard = isHere }
+            // The keyboard can move while this view is being updated.
+            Task { usesKeys = showsPlace }
+        }, press: model.press)
     }
 
     private struct Search: Equatable {
         let query: String
         let image: ObjectIdentifier?
         let usesBackup: Bool?
+        let hasPlaces: Bool
     }
 
     private func findMatches() async {
@@ -160,8 +155,8 @@ struct ReaderView: View {
             .padding(.leading, 12).padding(.top, 10)
             .modifier(ReaderBox(isEditing: false))
         } else {
-            ReaderTextBox(reader: reader, actions: ReaderTextActions(copyAll: reader.picked == .words ? copyPicked : copyAll,
-                                                                     stepBack: { _ = press(.escape) }, drag: drag),
+            ReaderTextBox(reader: reader, actions: ReaderTextActions(copyAll: reader.picked == .words ? model.copySelection : model.copyAllText,
+                                                                     stepBack: model.escape, drag: TextDrag(model)),
                           focused: $boxHasKeyboard)
         }
     }
@@ -207,7 +202,7 @@ struct ReaderView: View {
         // Without places for the letters there is nothing to drag over, and while they may still come there is nothing to say.
         guard reader.mode == .verify, !isReading else { return "" }
         guard reader.result?.fragmentMap != nil, !(reader.fragments.isEmpty && reader.picked == .words) else {
-            return reader.isPreparingImage ? "" : "Use Show Transcript to select text"
+            return reader.isPreparingImage ? "" : "Use Show Text to select text"
         }
         if boxHasKeyboard, reader.picked == .words { return "Type to correct it" }
         if usesKeys { return "⇧ and arrows select, ↩ copies" }
@@ -237,7 +232,7 @@ struct ReaderView: View {
     }
 
     private var transcriptButton: some View {
-        SymbolButton(symbol: reader.showsTranscript ? "photo" : "text.alignleft", name: reader.showsTranscript ? "Show Image" : "Show Transcript",
+        SymbolButton(symbol: reader.showsTranscript ? "photo" : "text.alignleft", name: reader.showsTranscript ? "Show Image" : "Show Text",
                      size: 26, symbolSize: 12, action: { reader.changeMode(reader.mode == .transcript ? .verify : .transcript) })
             .disabled(!reader.showsTranscript && !hasText)
             .accessibilityIdentifier("toggleTranscript")
@@ -258,29 +253,25 @@ struct ReaderView: View {
 
     // MARK: Copying
 
-    private func copyPicked() { if let copySelection { copySelection() } else { reader.copy(all: false) } }
-    private func copyAll() { if let copyAllText { copyAllText() } else { reader.copy(all: true) } }
-
-    private var saysCopied: Bool {
-        copied == (reader.picked == .nothing ? .allText : .selection) || message.map(buttonNotices.contains) == true
-    }
+    /// Not for words picked since.
+    private var saysCopied: Bool { !model.hasUncopiedWork && message.map(buttonNotices.contains) == true }
 
     private var buttons: some View {
         VStack(spacing: 2) {
             Group {
                 switch reader.picked {
                 case .nothing:
-                    Button(action: copyAll) { CopyLabel(title: isPage ? "Copy Page Text" : "Copy All Text", isCopied: saysCopied) }
+                    Button(action: model.copyAllText) { CopyLabel(title: isPage ? "Copy Page Text" : "Copy All Text", isCopied: saysCopied) }
                         .buttonStyle(PanelButtonStyle(fills: true))
                         .disabled(!hasText)
                         .accessibilityIdentifier("copyAllText")
                 case .words:
-                    Button(action: copyPicked) { CopyLabel(title: "Copy Selection", isCopied: saysCopied) }
+                    Button(action: model.copySelection) { CopyLabel(title: "Copy Selection", isCopied: saysCopied) }
                         .buttonStyle(PanelButtonStyle(kind: .main, fills: true))
                         .disabled(reader.selectionText.isEmpty)
                         .accessibilityIdentifier("copySelection")
                 case .cells:
-                    Button(action: copyPicked) { CopyLabel(title: "Copy Table", isCopied: saysCopied) }
+                    Button(action: model.copySelection) { CopyLabel(title: "Copy Table", isCopied: saysCopied) }
                         .buttonStyle(PanelButtonStyle(kind: .main, fills: true))
                         .accessibilityIdentifier("copyTable")
                 }
@@ -321,9 +312,10 @@ struct ReaderView: View {
         ZStack {
             Button("Zoom out", action: zoom.zoomOut).keyboardShortcut("-", modifiers: .command)
             Button("Zoom in", action: zoom.zoomIn).keyboardShortcut("=", modifiers: .command)
+            Button("Zoom in", action: zoom.zoomIn).keyboardShortcut("+", modifiers: .command)
             EditingKeys(isActive: boxHasKeyboard, copyWithoutSelection: {
                 guard reader.picked == .cells else { return false }
-                copyPicked()
+                model.copySelection()
                 return true
             })
         }
@@ -344,7 +336,7 @@ private struct EditingKeys: NSViewRepresentable {
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             guard isActive, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
                   let editor = window?.firstResponder as? NSTextView else { return super.performKeyEquivalent(with: event) }
-            switch event.charactersIgnoringModifiers?.lowercased() {
+            switch event.characters?.lowercased() {
             case "c": if editor.selectedRange().length > 0 || !copyWithoutSelection() { editor.copy(nil) }
             case "x" where editor.isEditable: editor.cut(nil)
             case "v" where editor.isEditable: editor.paste(nil)

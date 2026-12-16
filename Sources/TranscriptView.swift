@@ -36,8 +36,10 @@ struct TranscriptView: NSViewRepresentable {
             default: nil
             }
             if let key, keyboard?.press(key) == true { return }
-            super.keyDown(with: event)
+            if event.modifierFlags.contains(.function) { super.keyDown(with: event) } else { nextResponder?.keyDown(with: event) }
         }
+
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); keyboard?.move(to: self) }
 
         override func becomeFirstResponder() -> Bool {
             let accepted = super.becomeFirstResponder()
@@ -56,7 +58,7 @@ struct TranscriptView: NSViewRepresentable {
                   event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command else {
                 return super.performKeyEquivalent(with: event)
             }
-            switch event.charactersIgnoringModifiers?.lowercased() {
+            switch event.characters?.lowercased() {
             case "c": copySelection()
             case "a": selectAll(nil)
             default: return super.performKeyEquivalent(with: event)
@@ -71,6 +73,7 @@ struct TranscriptView: NSViewRepresentable {
         let scroll = TextView.scrollableTextView()
         scroll.drawsBackground = false
         scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
         guard let view = scroll.documentView as? TextView else { return scroll }
         view.drawsBackground = false
         view.isEditable = false

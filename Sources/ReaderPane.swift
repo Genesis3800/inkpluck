@@ -13,14 +13,11 @@ struct ReaderPane: View {
                 if item.isPDF, model.pages.state != .ready {
                     PDFStateView(pages: model.pages).overlay(alignment: .bottom) { pageControls }
                 } else if let message = message(for: item) {
-                    ReaderMessage(text: message).background(Glass.canvas)
+                    ReaderMessage(text: message).background(Glass.firm)
                     Rectangle().fill(Glass.firm).frame(height: PanelMetrics.readerFooterHeight)
                         .overlay(alignment: .top) { Rectangle().fill(Glass.line).frame(height: 1) }
                 } else {
-                    ReaderView(reader: model.reader, copied: model.copied, isPage: item.isPDF, query: model.isSearching ? model.query : "",
-                               hasKeyboard: Binding(get: { model.readerHasKeyboard }, set: { model.readerHasKeyboard = $0 }),
-                               press: model.press, copySelection: model.copySelection, copyAllText: model.copyAllText,
-                               drag: TextDrag(model))
+                    ReaderView(model: model, isPage: item.isPDF)
                         .overlay(alignment: .bottom) { if item.isPDF { pageControls } }
                 }
             }
@@ -53,25 +50,27 @@ struct ReaderHeader: View {
                 .accessibilityAddTraits(.isHeader)
             Text(detail).font(.system(size: 12)).foregroundStyle(Glass.quietInk).fixedSize()
             Spacer(minLength: 0)
-            Group {
-                switch item {
-                case .image(let entry): Button("Save Image…") { PictureFile.save(entry, in: model) }
-                case .clip: Button("Show in Finder") { model.showInFinder(item.id) }
-                }
-            }
-            .buttonStyle(PanelButtonStyle(kind: .quiet, small: true))
-            Button(action: model.copyShown) {
-                CopyLabel(title: item.isPDF ? "Copy File" : "Copy Image", isCopied: isCopied)
-            }
-            .buttonStyle(PanelButtonStyle(kind: model.reader.picked == .nothing ? .main : .second, small: true))
-            .accessibilityIdentifier("copyShown")
+            if !item.isPDF || model.pages.state != .missing { buttons }
         }
         .padding(.horizontal, 12)
         .frame(height: PanelMetrics.headerHeight)
         .background(Glass.firm)
     }
 
-    private var isCopied: Bool { model.copied == .picture || model.copied == .file }
+    @ViewBuilder private var buttons: some View {
+        Group {
+            switch item {
+            case .image(let entry): Button("Save Image…") { PictureFile.save(entry, in: model) }
+            case .clip: Button("Show in Finder") { model.showInFinder(item.id) }
+            }
+        }
+        .buttonStyle(PanelButtonStyle(kind: .quiet, small: true))
+        Button(action: model.copyShown) {
+            CopyLabel(title: item.isPDF ? "Copy File" : "Copy Image", isCopied: model.copied == .shown)
+        }
+        .buttonStyle(PanelButtonStyle(kind: model.reader.picked == .nothing ? .main : .second, small: true))
+        .accessibilityIdentifier("copyShown")
+    }
 
     private var title: String {
         if let file = item.clip?.files.first { return file.name }
@@ -82,8 +81,7 @@ struct ReaderHeader: View {
 
     private var detail: String {
         if let clip = item.clip {
-            let size = clip.files.first?.byteCount ?? clip.byteCount
-            return size > 0 ? size.formatted(.byteCount(style: .file)) : ""
+            return clip.files.first?.byteCount?.formatted(.byteCount(style: .file)) ?? ""
         }
         return Self.time(of: item.date)
     }

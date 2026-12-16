@@ -242,7 +242,7 @@ enum StorageCleanupChecks {
         _ = try other.apply(HistoryChange.remove([entries[1]]).plan(for: entries), clipboard: HistoryClipboardVersion(board),
                             requestedAt: .now)
         await model.removeImages([entries[0]])
-        try check(model.notice?.hasPrefix("Couldn’t delete from history.") == true && model.historyEntries.map(\.id) == [entries[0]] &&
+        try check(model.historyNotice?.hasPrefix("Couldn’t delete from history.") == true && model.historyEntries.map(\.id) == [entries[0]] &&
                   model.activeHistoryID == nil && model.result == nil,
                   "A failed deletion reports its error and closes the open image actually removed by another copy")
         await model.finishHistory()

@@ -49,6 +49,18 @@ extension PanelModel {
     var foundImages: [UUID] { historyEntries.map(\.id).filter { historySearch?.matches.contains($0) == true } }
 }
 
+extension ReaderView {
+    /// The reader without the list and its texts.
+    init(reader: PanelModel) {
+        let heard = reader.historyChanged
+        let nowhere = ClipStore(directory: FileManager.default.temporaryDirectory.appending(path: "no-clips"))
+        let model = ClipboardModel(reader: reader, clips: ClipHistory(store: nowhere), preferences: Preferences(defaults: MemoryDefaults()),
+                                   pasteboard: .forChecks())
+        reader.historyChanged = heard
+        self.init(model: model, isPage: false)
+    }
+}
+
 /// The reader on its own, as large as it is in the clipboard window.
 @MainActor
 func readerAlone(_ model: PanelModel) -> some View {

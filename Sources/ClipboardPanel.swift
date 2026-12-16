@@ -27,7 +27,7 @@ final class ClipboardPanel: NSPanel {
         animationBehavior = .none
         // Hiding Inkpluck would leave the window open but out of sight.
         canHide = false
-        // The window's own sheets, popovers and save panels can lose the keyboard too.
+        // The window's own sheets and popovers can lose the keyboard too.
         NotificationCenter.default.addObserver(self, selector: #selector(keyboardLeft(_:)),
                                                name: NSWindow.didResignKeyNotification, object: nil)
         observing { [weak self] in if self?.model.isDragging == true { self?.makeWayForDrag() } }
@@ -84,8 +84,11 @@ final class ClipboardPanel: NSPanel {
     /// The keyboard can be in the picture or in the text of the pane. The window's own keys work there too, and letters go to
     /// the search.
     override func keyDown(with event: NSEvent) {
-        if let key = ClipboardModel.Key(event), model.press(key) { return }
-        guard let letter = event.characters?.unicodeScalars.first, letter.value >= 0x20, letter.value != 0x7F,
+        let key = ClipboardModel.Key(event)
+        // Holding a key deletes one item, not one after the other.
+        if event.isARepeat, key == .delete || key == .pin { return }
+        if let key, model.press(key) { return }
+        guard let letter = event.characters?.unicodeScalars.first, letter.value > 0x20, letter.value != 0x7F,
               !(0xF700...0xF8FF).contains(letter.value), event.modifierFlags.isDisjoint(with: [.command, .control]),
               model.editing == nil, let searchField, makeFirstResponder(searchField), let editor = searchField.currentEditor() else {
             return super.keyDown(with: event)
@@ -94,11 +97,22 @@ final class ClipboardPanel: NSPanel {
         editor.keyDown(with: event)
     }
 
-    /// ⌘C after a click in the pane, with nothing selected there.
+    /// ⌘C with nothing selected where the keyboard is, ⌘Z while Undo is on view, and ⌘S for a picture.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if super.performKeyEquivalent(with: event) { return true }
-        guard ClipboardModel.Key(event) == .copy, (firstResponder as? NSTextView)?.selectedRange().length ?? 0 == 0 else { return false }
-        return model.press(.copy)
+        guard event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command else { return false }
+        switch event.characters?.lowercased() {
+        case "c" where (firstResponder as? NSTextView)?.selectedRange().length ?? 0 == 0:
+            return model.press(.copy)
+        case "z" where model.deleted != nil && model.editing == nil:
+            model.undoDelete()
+            return true
+        case "s":
+            guard let picture = model.subjectPicture else { return false }
+            PictureFile.save(picture, in: model)
+            return true
+        default: return false
+        }
     }
 
     override func cancelOperation(_ sender: Any?) { model.escape() }
@@ -112,11 +126,6 @@ final class ClipboardPanel: NSPanel {
 
     private func closeIfLeft() {
         guard isVisible, !isKeyWindow, attachedSheet == nil, !model.isDragging, NSApp.keyWindow?.parent !== self else { return }
-        if let panel = NSApp.windows.first(where: { $0 is NSSavePanel && $0.isVisible }) {
-            // Or it would be behind this window.
-            panel.level = level
-            return
-        }
         // A press on the icon closes the window itself. If it were closed already, the press would open it again.
         if NSEvent.pressedMouseButtons != 0, let icon, NSMouseInRect(NSEvent.mouseLocation, icon, false) { return }
         close()

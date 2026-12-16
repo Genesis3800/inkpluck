@@ -40,7 +40,7 @@ struct BottomBar: View {
                     model.closeWindow()
                     updates.check()
                 }
-                .foregroundStyle(.tint)
+                .foregroundStyle(Glass.accentInk)
             }
             MoreMenu(model: model, actions: actions)
         }
@@ -91,16 +91,11 @@ struct MoreMenu: View {
             }
         }
         .disabled(actions.updates?.canCheck == false)
-        Button("Settings…") { open { actions.openSettings(.general) } }.keyboardShortcut(",", modifiers: .command)
-        Button("Changelogs") { open(actions.openChangelogs) }
-        Button("About") { open(actions.openAbout) }
+        Button("Settings…") { actions.openSettings(.general) }.keyboardShortcut(",", modifiers: .command)
+        Button("Changelogs", action: actions.openChangelogs)
+        Button("About", action: actions.openAbout)
         Divider()
         Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
-    }
-
-    private func open(_ window: () -> Void) {
-        model.closeWindow()
-        window()
     }
 }
 
@@ -119,12 +114,9 @@ struct ListNotices: View {
                 NoticeLine(text: "Inkpluck can’t see what you copy", open: model.reader.requestHistoryAccess)
             }
             if let updates = actions.updates, updates.didJustUpdate {
-                UpdatedNotice(close: updates.acknowledgeUpdate) {
-                    model.closeWindow()
-                    actions.openChangelogs()
-                }
-                .lineLimit(1).minimumScaleFactor(0.8)
-                .overlay(alignment: .top) { ListLine() }
+                UpdatedNotice(close: updates.acknowledgeUpdate, openChangelogs: actions.openChangelogs)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .overlay(alignment: .top) { ListLine() }
             }
         }
         .onChange(of: model.reader.historyNotice) { _, notice in
@@ -133,10 +125,7 @@ struct ListNotices: View {
     }
 
     private func line(_ notice: String, opensStorage: Bool = false) -> some View {
-        NoticeLine(text: notice, open: opensStorage ? {
-            model.closeWindow()
-            actions.openSettings(.storage)
-        } : nil)
+        NoticeLine(text: notice, open: opensStorage ? { actions.openSettings(.storage) } : nil)
     }
 }
 
@@ -215,11 +204,7 @@ struct EmptyList: View {
     var body: some View {
         if model.reader.historyNeedsRepair {
             ListPage(title: "History unavailable", text: model.reader.historyNotice ?? "", symbol: "lock") {
-                Button("Open Settings") {
-                    model.closeWindow()
-                    actions.openSettings(.storage)
-                }
-                .buttonStyle(PanelButtonStyle(kind: .main))
+                Button("Open Settings") { actions.openSettings(.storage) }.buttonStyle(PanelButtonStyle(kind: .main))
             }
         } else if model.isBlocked {
             ListPage(title: "Inkpluck can’t see what you copy",
@@ -248,11 +233,9 @@ struct NoMatches: View {
                      status: status) {
                 Button("Search Everything") { model.filter = .all }.buttonStyle(PanelButtonStyle())
             }
-        } else if model.reader.historySearch?.isSearching != true {
+        } else {
             ListPage(title: "No matches for “\(query)”",
                      text: "Search looks through your text, file names and the words in your pictures.", status: status)
-        } else {
-            Color.clear
         }
     }
 }

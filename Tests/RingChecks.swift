@@ -549,6 +549,8 @@ final class PanelWindow {
 
     init(_ view: some View, width: CGFloat) {
         let host = NSHostingView(rootView: view.environment(\.accessibilityEnabled, true))
+        // As in the app, the window decides the size.
+        host.sizingOptions = []
         self.host = host
         panel = NSPanel(contentRect: CGRect(origin: CGPoint(x: -16000, y: -16000), size: CGSize(width: width, height: 660)),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)

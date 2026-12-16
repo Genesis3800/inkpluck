@@ -25,8 +25,6 @@ struct Glass: ShapeStyle {
     /// The words that matched a search, in a row.
     static let match = Self(light: .hex(0xa33100), dark: .hex(0xffa85c))
     static let danger = Self(light: .hex(0xc5221f), dark: .hex(0xff8a82))
-    /// The row whose item is in the side pane.
-    static let openRow = Self(light: .accentColor.opacity(0.24), dark: .accentColor.opacity(0.52))
     /// Text in the accent colour, darkened or lightened until it reads well on glass.
     static let accentInk = Self(light: .accentColor.mix(with: .black, by: 0.35), dark: .accentColor.mix(with: .white, by: 0.5))
 
@@ -58,6 +56,30 @@ struct Glass: ShapeStyle {
         if environment.accessibilityReduceTransparency, let solid = isDark ? darkSolid : lightSolid { return solid }
         if environment.colorSchemeContrast == .increased, let strong = isDark ? darkContrast : lightContrast { return strong }
         return isDark ? dark : light
+    }
+}
+
+/// The accent colour, darkened until white text has a contrast of at least 4.5 on it, or 7 with Increase Contrast.
+struct AccentFill: ShapeStyle {
+    var opacity = 1.0
+    /// More black, under the pointer.
+    var extra = 0.0
+
+    func resolve(in environment: EnvironmentValues) -> Color {
+        func luminance(_ color: Color.Resolved) -> Float {
+            0.2126 * color.linearRed + 0.7152 * color.linearGreen + 0.0722 * color.linearBlue
+        }
+        let most: Float = environment.colorSchemeContrast == .increased ? 0.1 : 0.178
+        var share = 0.06
+        while luminance(Color.accentColor.mix(with: .black, by: share).resolve(in: environment)) > most { share += 0.02 }
+        return Color.accentColor.mix(with: .black, by: share + extra).opacity(opacity)
+    }
+}
+
+/// The row whose item is in the side pane. Its text is dark in light mode and white in dark mode.
+struct OpenRowFill: ShapeStyle {
+    func resolve(in environment: EnvironmentValues) -> Color {
+        environment.colorScheme == .dark ? AccentFill(opacity: 0.52).resolve(in: environment) : .accentColor.opacity(0.24)
     }
 }
 
@@ -135,7 +157,7 @@ struct PanelButtonStyle: ButtonStyle {
         private var back: AnyShapeStyle {
             let active = hovering && isEnabled
             return switch style.kind {
-            case .main: AnyShapeStyle(Color.accentColor.mix(with: .black, by: active ? 0.18 : 0.06))
+            case .main: AnyShapeStyle(AccentFill(extra: active ? 0.12 : 0))
             case .second: AnyShapeStyle(active ? Glass.buttonHover : Glass.button)
             case .quiet: active ? AnyShapeStyle(Glass.rowHover) : AnyShapeStyle(.clear)
             }

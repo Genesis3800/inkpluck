@@ -134,8 +134,6 @@ final class ListMouse {
     /// The drag under way. AppKit doesn't keep its source.
     @ObservationIgnored var drag: ItemDrag?
     @ObservationIgnored private var trail = PointerTrail()
-    /// The row the model was last told about.
-    @ObservationIgnored private var pointed: UUID?
     @ObservationIgnored private var stopping: Task<Void, Never>?
 
     private(set) var hovered: UUID?
@@ -153,49 +151,41 @@ final class ListMouse {
         model.pointerDidMove()
         stopping?.cancel()
         if model.shown != nil, trail.isHeading(to: paneEdge) {
-            model.point(at: id, headingToPane: true)
-            pointed = nil
+            model.stopPointing()
             stopping = Task { [weak self] in
                 try? await Task.sleep(for: Self.stopTime)
                 guard !Task.isCancelled, let self, hovered == id else { return }
-                pointed = id
                 model.point(at: id)
             }
-        } else if pointed != id {
-            pointed = id
+        } else {
             model.point(at: id)
         }
     }
 
     func reachedButtons(at point: NSPoint, time: TimeInterval) {
         _ = trail.add(point, at: time)
-        forgetRow()
+        stopping?.cancel()
         model.stopPointing()
     }
 
     func left(_ id: UUID) {
         guard hovered == id else { return }
         hovered = nil
-        forgetRow()
+        stopping?.cancel()
         model.stopPointing()
     }
 
     func scrolled() {
         hovered = nil
-        forgetRow()
+        stopping?.cancel()
         model.listScrolled()
     }
 
     /// The window opened or closed, or the arrow keys took over. Where the pointer was no longer counts.
     func reset() {
         hovered = nil
-        forgetRow()
-        trail = PointerTrail()
-    }
-
-    private func forgetRow() {
         stopping?.cancel()
-        pointed = nil
+        trail = PointerTrail()
     }
 
     // MARK: Dragging

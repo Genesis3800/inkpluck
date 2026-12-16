@@ -24,6 +24,8 @@ final class Preferences {
 
     /// Nil when the user removed the shortcut.
     var shortcut: Shortcut? { didSet { defaults.set(shortcut.flatMap { try? JSONEncoder().encode($0) } ?? Data(), forKey: "shortcut") } }
+    /// A new shortcut is being typed, so the current one must not open Inkpluck. Not saved.
+    var isTypingShortcut = false
     /// Resting the pointer on a row opens the side pane.
     var opensPaneOnHover: Bool { didSet { defaults.set(opensPaneOnHover, forKey: "opensPaneOnHover") } }
     /// The window opens with the newest copy in the side pane when that copy is a picture.

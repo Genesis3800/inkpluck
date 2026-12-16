@@ -438,6 +438,7 @@ final class PanelModel {
 
     func undoClearFragments() {
         guard case .idle = phase, let clearedSelection, clearedSelection.mode == mode, let result else { return }
+        workCount += 1
         clearNotice()
         if mode == .verify {
             fragments = clearedSelection.fragments
@@ -489,7 +490,7 @@ final class PanelModel {
         guard case .idle = phase, mode == .verify, !isSelectingCells, let result, let map = result.fragmentMap else { return }
         if additive && savedImageRanges != nil {
             clearNotice()
-            notice = "The saved text has no image highlight. Open its transcript, or drag without ⌘ to replace it."
+            notice = "The saved text has no image highlight. Use Show Text, or drag without ⌘ to replace it."
             return
         }
         let drag = nextDrag
@@ -708,6 +709,7 @@ final class PanelModel {
 
     func joinWrappedLines() {
         guard let parts = joinedPreviewParts else { return }
+        workCount += 1
         let previous = previewSnapshot
         restorePreviewParts(parts)
         previewBeforeJoining = previous
@@ -715,6 +717,7 @@ final class PanelModel {
 
     func undoJoinedLines() {
         guard canUndoJoinedLines, let previous = previewBeforeJoining else { return }
+        workCount += 1
         restorePreview(previous)
     }
 
@@ -927,7 +930,7 @@ final class PanelModel {
     func reportUnlocatedText() {
         guard !isPreparingImage else { return }
         clearNotice()
-        notice = "Part of that text couldn’t be located. Use Show Transcript."
+        notice = "Part of that text couldn’t be located. Use Show Text."
     }
 
     func opened() {
@@ -942,6 +945,7 @@ final class PanelModel {
         historySearch?.query = ""
         // Loading and reading carry on while the panel is closed.
         clearNotice()
+        history?.dismissReport()
         applyDocumentTextAfterLeaving()
         // Closing the panel ends the wait. A document result that arrives while it is closed replaces Live Text's text.
         backupInUse = false
@@ -1256,12 +1260,13 @@ final class PanelModel {
         savedImageRanges = savedImageText && fragments.isEmpty && !selection.isEmpty ? draft.nativeRanges : nil
     }
 
-    func copy(all: Bool) {
-        guard case .idle = phase, let result else { return }
-        if !all && isSelectingCells { copyTable(); return }
+    @discardableResult
+    func copy(all: Bool) -> Bool {
+        guard case .idle = phase, let result else { return false }
+        if !all && isSelectingCells { return copyTable() }
         noteBackupInUse()
         let string = all ? result.analysis.transcript : selectionText
-        writeToPasteboard(string, confirmation: all ? "Copied all text." : "Copied selection.")
+        return writeToPasteboard(string, confirmation: all ? "Copied all text." : "Copied selection.")
     }
 
     /// Part of the text in the copy box, which without a selection holds all of the picture's text.
@@ -1322,7 +1327,7 @@ extension PanelModel {
         do {
             return try await history.copyPicture(id)
         } catch {
-            notice = "Couldn’t copy this image. \(error.localizedDescription)"
+            history.report("Couldn’t copy this picture. \(error.localizedDescription)")
             return false
         }
     }
@@ -1331,10 +1336,11 @@ extension PanelModel {
 
     /// The text of an image from its saved reading or, until it has one, as the search keeps it: in lower case and on one line.
     func transcript(of id: UUID) async -> String? { await history?.transcript(of: id) }
+    func savedText(of id: UUID) async -> String? { await history?.savedText(of: id) }
 
     func pinImage(_ id: UUID, at pin: Double?) async {
         do { try await history?.setPin(pin, for: id) }
-        catch { notice = "Couldn’t \(pin == nil ? "unpin" : "pin") this image. \(error.localizedDescription)" }
+        catch { history?.report("Couldn’t \(pin == nil ? "unpin" : "pin") this picture. \(error.localizedDescription)") }
     }
 
     /// Removes images without asking. A removal that has started also happens if Inkpluck quits right after.
@@ -1348,7 +1354,7 @@ extension PanelModel {
                 remaining.formIntersection(historyEntries.map(\.id))
             }
         } catch {
-            notice = "Couldn’t delete from history. \(error.localizedDescription)"
+            history.report("Couldn’t delete from history. \(error.localizedDescription)")
         }
     }
 
@@ -1393,6 +1399,7 @@ extension PanelModel {
 
     func toggleCellSelection() {
         guard case .idle = phase, mode == .verify, let first = tables.first else { return }
+        workCount += 1
         clearNotice()
         if selectedTable == nil {
             tableSelection = tableSelection?.selectingTable(first.id) ?? TableSelection(tableID: first.id)
@@ -1419,8 +1426,7 @@ extension PanelModel {
 
     /// Chosen by hand, Table brings back the cells selected before, or else selects the whole table.
     func selectTable() {
-        guard !isSelectingCells else { return }
-        toggleCellSelection()
+        if !isSelectingCells { toggleCellSelection() }
         guard let table = selectedTable, previewRowIndices.isEmpty else { return }
         commitCells(tableID: table.id, rows: 0...(table.rowBounds.count - 1), columns: 0...(table.columnBounds.count - 1), additive: false)
     }
@@ -1481,6 +1487,7 @@ extension PanelModel {
 
     func setIncludesTableHeaders(_ enabled: Bool) {
         guard isSelectingCells, includesTableHeaders != enabled else { return }
+        workCount += 1
         tableSelection?.includesHeaders = enabled
         saveDraft()
     }
@@ -1528,8 +1535,9 @@ extension PanelModel {
         saveDraft()
     }
 
-    func copyTable() {
-        guard canCopyTable, let selectedTable, let tableSelection else { return }
+    @discardableResult
+    func copyTable() -> Bool {
+        guard canCopyTable, let selectedTable, let tableSelection else { return false }
         let tabular = tableSelection.tsv(in: selectedTable)
         var plain = tabular
         // One cell pastes as its own text, without the quotes that keep a spreadsheet's cells apart. A tab or line break
@@ -1540,7 +1548,7 @@ extension PanelModel {
             let value = tableSelection.text(in: selectedTable, row: row, column: columns.lowerBound)
             if !value.contains(where: { $0 == "\t" || $0.isNewline }) { plain = value }
         }
-        writeToPasteboard(plain, confirmation: "Copied table.", tabular: tabular)
+        return writeToPasteboard(plain, confirmation: "Copied table.", tabular: tabular)
     }
 }
 

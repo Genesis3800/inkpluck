@@ -170,7 +170,7 @@ final class SelectionScrollView: NSScrollView {
         screenshot.imageAlignment = .alignCenter
         screenshot.isEditable = false
         screenshot.allowsCutCopyPaste = false
-        screenshot.setAccessibilityLabel("Displayed image")
+        screenshot.cell?.setAccessibilityLabel("Displayed image")
         screenshot.setAccessibilityHelp(Self.textHelp)
         documentView = screenshot
         fragments.frame = screenshot.bounds

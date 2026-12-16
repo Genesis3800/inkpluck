@@ -147,7 +147,7 @@ enum CopyImageChecks {
         try await stage.open(0)
         let original = try Data(contentsOf: directory.appending(path: "entry-\(stage.ids[0])/image.png"))
         try await stage.press("copyShown")
-        try await waitUntil("the copy") { stage.model.copied == .picture }
+        try await waitUntil("the copy") { stage.model.copied == .shown }
         try await stage.settle()
         try check(stage.board.data(forType: .png) == original && stage.reader.historyEntries.map(\.id) == stage.ids && stage.says("Copied"),
                   "Copy Image above the picture copies its saved PNG, says so, and moves it to the top of history")

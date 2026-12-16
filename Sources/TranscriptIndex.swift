@@ -19,6 +19,26 @@ struct TranscriptIndex: Sendable {
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
+    /// Where a search's words are in a text, found as the search finds them: in any case, across spaces and line breaks, and
+    /// however an accent is written.
+    static func ranges(of query: String, in text: String, limit: Int = .max) -> [NSRange] {
+        let words = normalize(query).split(separator: " ").map { word in
+            word.map { letter in
+                let composed = NSRegularExpression.escapedPattern(for: String(letter))
+                let decomposed = NSRegularExpression.escapedPattern(for: String(letter).decomposedStringWithCanonicalMapping)
+                return composed.utf8.elementsEqual(decomposed.utf8) ? composed : "(?:\(composed)|\(decomposed))"
+            }.joined()
+        }
+        guard !words.isEmpty, let pattern = try? NSRegularExpression(pattern: words.joined(separator: "\\s+") + "(?![\\u0300-\\u036F])", options: .caseInsensitive)
+        else { return [] }
+        var ranges: [NSRange] = []
+        pattern.enumerateMatches(in: text, range: NSRange(location: 0, length: text.utf16.count)) { match, _, stop in
+            if let match { ranges.append(match.range) }
+            if ranges.count == limit || Task.isCancelled { stop.pointee = true }
+        }
+        return ranges
+    }
+
     func indexedIDs(keeping exists: (UUID) -> Bool) throws -> Set<UUID> {
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
         return try withLock {
@@ -37,6 +57,12 @@ struct TranscriptIndex: Sendable {
             guard FileManager.default.fileExists(atPath: url.path) else { return [] }
             return try readIDs(query: query)
         }
+    }
+
+    /// One image's text as the search keeps it.
+    func text(of id: UUID) -> String? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try? withLock { try Database(url).text(of: id) }
     }
 
     private func readIDs(query: String?) throws -> Set<UUID> {
@@ -159,6 +185,14 @@ struct TranscriptIndex: Sendable {
                 let result = sqlite3_step(statement)
                 guard result == SQLITE_ROW || result == SQLITE_DONE else { throw Failure(code: result) }
                 return result == SQLITE_ROW
+            }
+        }
+
+        func text(of id: UUID) throws -> String? {
+            try withStatement("SELECT body FROM transcript WHERE id = ?") { statement in
+                try bind(id.uuidString, at: 1, to: statement)
+                guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+                return sqlite3_column_text(statement, 0).map { String(cString: $0) }
             }
         }
 

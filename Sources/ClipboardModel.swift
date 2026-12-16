@@ -10,8 +10,9 @@ final class ClipboardModel {
     /// What the side pane shows.
     enum Pane: Equatable { case closed, text, reader }
 
-    /// What has just been copied, for the tick on its row or button.
-    enum Copied: Equatable { case row(UUID), selection, allText, picture, file }
+    /// What has just been copied, for the tick on its row or on the button for what the pane shows. The reader says itself
+    /// when it has copied text.
+    enum Copied: Equatable { case row(UUID), shown }
 
     enum Key: Equatable {
         case up, down, enter, space, escape, tab, number(Int), pin, delete, copy
@@ -31,7 +32,7 @@ final class ClipboardModel {
     let reader: PanelModel
     let clips: ClipHistory
     let preferences: Preferences
-    let pages: PDFPages
+    let pages = PDFPages()
     @ObservationIgnored let pasteboard: NSPasteboard
     @ObservationIgnored private let clock: any ReadingClock
     /// Closes the window. The app sets it.
@@ -70,6 +71,8 @@ final class ClipboardModel {
     private(set) var keepsReaderWidth = false
     /// The item whose text is being edited in the pane.
     private(set) var editing: UUID?
+    /// The text in the pane's editor.
+    @ObservationIgnored var editedText: () -> String? = { nil }
 
     /// The row picked with the arrow keys.
     private var picked: UUID?
@@ -108,12 +111,11 @@ final class ClipboardModel {
     @ObservationIgnored private var savedListing: Listing?
     private var listingVersion = 0
 
-    init(reader: PanelModel, clips: ClipHistory, preferences: Preferences, pages: PDFPages = PDFPages(),
+    init(reader: PanelModel, clips: ClipHistory, preferences: Preferences,
          pasteboard: NSPasteboard = .general, clock: any ReadingClock = SystemReadingClock()) {
         self.reader = reader
         self.clips = clips
         self.preferences = preferences
-        self.pages = pages
         self.pasteboard = pasteboard
         self.clock = clock
         reader.historyChanged = { [weak self] in self?.historyChanged() }
@@ -369,6 +371,8 @@ final class ClipboardModel {
     }
 
     private func leaveShown() {
+        // Only Cancel and Esc throw an edit away.
+        if editing != nil, let text = editedText() { saveEdit(text) }
         editing = nil
         readerHasKeyboard = false
         if pages.clip != nil { pages.close() }
@@ -402,11 +406,10 @@ final class ClipboardModel {
         }
     }
 
-    /// The pointer moves on a row, but not on one of the row's own buttons. `headingToPane` says that it is moving towards the
-    /// open pane, so rows crossed on the way don't count. Only the first call for a row starts the wait. So moving on within
-    /// the row doesn't start it again, and a pane closed with Esc stays closed until the pointer reaches another row.
-    func point(at id: UUID, headingToPane: Bool = false) {
-        guard !headingToPane else { return stopPointing() }
+    /// The pointer moves on a row, but not on one of the row's own buttons. Only the first call for a row starts the wait. So
+    /// moving on within the row doesn't start it again, and a pane closed with Esc stays closed until the pointer reaches
+    /// another row.
+    func point(at id: UUID) {
         guard id != pointed else { return }
         pointing?.cancel()
         pointed = id
@@ -454,14 +457,14 @@ final class ClipboardModel {
     private func copy(_ id: UUID, plain: Bool = false, then finish: @escaping () -> Void) {
         guard let item = item(id) else { return }
         pointing?.cancel()
-        let visit = visit
+        let visit = visit, version = pasteboard.changeCount
         Task {
             let done = item.isImage ? await reader.copyPicture(id) : await clips.copy(id, plain: plain, to: pasteboard)
             guard visit == self.visit else { return }
             if done {
                 missing.remove(id)
                 finish()
-            } else if item.clip?.kind == .files {
+            } else if item.clip?.kind == .files, pasteboard.changeCount == version {
                 missing.insert(id)
             }
         }
@@ -471,22 +474,20 @@ final class ClipboardModel {
     func copySelection() { copySelection(closing: false) }
 
     private func copySelection(closing: Bool) {
-        guard reader.canCopySelection else { return }
-        reader.copy(all: false)
-        confirm(.selection, closing: closing)
+        guard reader.canCopySelection, reader.copy(all: false) else { return }
+        confirm(nil, closing: closing)
     }
 
     func copyAllText() {
-        guard reader.canCopyAll else { return }
-        reader.copy(all: true)
-        confirm(.allText)
+        guard reader.canCopyAll, reader.copy(all: true) else { return }
+        confirm(nil)
     }
 
     /// The whole picture, or the PDF's file.
     func copyShown() {
         guard let item = item(shown) else { return }
         copy(item.id) { [weak self] in
-            self?.confirm(item.isImage ? .picture : item.clip?.kind == .files ? .file : .row(item.id))
+            self?.confirm(item.isImage || item.isPDF ? .shown : .row(item.id))
         }
     }
 
@@ -498,10 +499,10 @@ final class ClipboardModel {
         if pasteboard.setString(text, forType: .string) { confirm(.row(id), closing: true) }
     }
 
-    private func confirm(_ what: Copied, closing: Bool = false) {
+    private func confirm(_ what: Copied?, closing: Bool = false) {
         feedback?.cancel()
         copied = what
-        if case .row = what {} else {
+        if case .row? = what {} else {
             isHeld = false
             workAtCopying = reader.workCount
         }
@@ -541,7 +542,7 @@ final class ClipboardModel {
         case .escape:
             escape()
         case .tab:
-            guard pane == .reader else { return false }
+            guard readerHasKeyboard || showsPicture else { return false }
             readerHasKeyboard.toggle()
         case .number(let number):
             guard numberedRows.indices.contains(number - 1) else { return false }
@@ -550,8 +551,7 @@ final class ClipboardModel {
             guard let id = subject ?? rowUnderPointer else { return false }
             togglePin(id)
         case .delete:
-            // While the user types, ⌥⌫ deletes a word.
-            guard query.isEmpty || isChoosing, let id = subject ?? rowUnderPointer else { return false }
+            guard let id = subject ?? rowUnderPointer else { return false }
             delete(id)
         case .copy:
             if isSelectionCurrent {
@@ -565,6 +565,20 @@ final class ClipboardModel {
             }
         }
         return true
+    }
+
+    /// The picture that ⌘S saves.
+    var subjectPicture: HistoryEntry? {
+        guard editing == nil, case .image(let entry)? = subject.flatMap(item) else { return nil }
+        return entry
+    }
+
+    /// The picture in the pane is there or on its way, so it can take the keyboard.
+    private var showsPicture: Bool {
+        guard pane == .reader else { return false }
+        if item(shown)?.isPDF == true { return pages.state == .ready }
+        if case .reading = reader.phase { return true }
+        return reader.activeHistoryID == shown
     }
 
     /// The item that keys act on: the chosen row, or else the one in the pane.
@@ -694,6 +708,7 @@ final class ClipboardModel {
         deleted = nil
         guard isStillDeleted else { return }
         if item.isImage {
+            PictureFile.removeTemporary()
             leaving.insert(item.id)
             Task.immediate {
                 await reader.removeImages([item.id])

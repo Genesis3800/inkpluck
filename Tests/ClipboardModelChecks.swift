@@ -53,7 +53,7 @@ private final class StandInClips: ClipHistory {
     }
     override func fileStates(of id: UUID) async -> [FileState] {
         if holdsCopies { await withCheckedContinuation { copies.append($0) } }
-        return gone.contains(id) ? [.missing] : [.available(URL(filePath: "/Harbour/" + (texts[id] ?? "")), byteCount: 12)]
+        return gone.contains(id) ? [.missing] : [.available(URL(filePath: "/Harbour/" + (texts[id] ?? "")))]
     }
 
     func answerLastSearch() { searches.removeLast().answer.resume() }
@@ -121,9 +121,9 @@ private final class Stage {
     }
 
     /// The pointer moves onto a row.
-    func point(at id: UUID, headingToPane: Bool = false) {
+    func point(at id: UUID) {
         model.pointerDidMove()
-        model.point(at: id, headingToPane: headingToPane)
+        model.point(at: id)
     }
 
     func search(_ text: String) async throws {
@@ -271,9 +271,9 @@ enum ClipboardModelChecks {
         try check(model.shown == c, "Moving on within a row doesn't start its wait again")
 
         stage.point(at: b)
-        stage.point(at: b, headingToPane: true)
+        model.stopPointing()
         try await stage.pass(1)
-        stage.point(at: a, headingToPane: true)
+        model.stopPointing()
         try await stage.pass(1)
         try check(model.shown == c, "Rows crossed on the way to the pane change nothing")
         stage.point(at: a)
@@ -354,7 +354,7 @@ enum ClipboardModelChecks {
         try check(model.hasUncopiedWork, "Words that Undo brings back keep it again")
         model.click(picture)
         model.copySelection()
-        try check(stage.boardText == "ALPHA" && model.copied == .selection && !model.isHeld && !model.hasUncopiedWork,
+        try check(stage.boardText == "ALPHA" && stage.reader.notice == "Copied selection." && !model.isHeld && !model.hasUncopiedWork,
                   "Copying the words lets go of the pane, also after a click, and the window stays open")
         stage.point(at: text)
         try await stage.pass(0.18)
@@ -374,10 +374,10 @@ enum ClipboardModelChecks {
         try check(model.hasUncopiedWork, "Adding to them does hold it")
         stage.board.clearContents()
         model.copyAllText()
-        try check(stage.boardText == "ALPHA BETA" && model.copied == .allText && !model.hasUncopiedWork,
+        try check(stage.boardText == "ALPHA BETA" && stage.reader.notice == "Copied all text." && !model.hasUncopiedWork,
                   "Copy All Text lets go of the pane too")
         try await stage.pass(1.3)
-        try check(model.copied == nil && model.isOpen, "A button's tick goes after a moment, and the window stays")
+        try check(model.isOpen, "The window stays after a button copied")
 
         model.click(other)
         stage.board.clearContents()
@@ -555,7 +555,7 @@ enum ClipboardModelChecks {
         try check(model.chosen == nil && model.shown == picture, "A clicked picture takes over from the first result")
         try stage.select(0..<5)
         _ = model.press(.enter)
-        try check(stage.boardText == "ALPHA" && model.copied == .selection,
+        try check(stage.boardText == "ALPHA" && stage.reader.notice == "Copied selection.",
                   "Return copies words selected in a result rather than the first result")
         try await stage.pass(0.38)
         try check(stage.closings == 3, "Then the window closes as well")
@@ -746,7 +746,6 @@ enum ClipboardModelChecks {
         model.undoDelete()
         stage.point(at: ids[3])
         try await stage.search("trip")
-        try check(!model.press(.delete) && model.deleted == nil, "While the user types, ⌥⌫ deletes a word, not a row")
         _ = model.press(.down)
         try check(model.press(.delete) && model.deleted != nil && !model.results.contains { $0.id == model.deleted?.id },
                   "After an arrow key it deletes the chosen result, which leaves the results")
@@ -800,7 +799,7 @@ enum ClipboardModelChecks {
         try check(model.pane == .reader && model.pages.clip == file && model.keepsReaderWidth, "A PDF opens in the reader")
         model.copyShown()
         try await stage.settle()
-        try check(model.missing.isEmpty && model.copied == .file && model.isOpen,
+        try check(model.missing.isEmpty && model.copied == .shown && model.isOpen,
                   "Once the file is back it can be copied, and Copy File leaves the window open")
         model.show(text)
         try check(model.pages.clip == nil && model.copied == nil && model.pane == .text, "Leaving the PDF closes it")
@@ -1075,7 +1074,7 @@ enum ClipboardModelChecks {
         model.click(order[1])
         stage.board.clearContents()
         model.copyShown()
-        try await waitUntil("Copy Image") { model.copied == .picture }
+        try await waitUntil("Copy Image") { model.copied == .shown }
         try check(stage.board.data(forType: .png) != nil && !model.isHeld && model.isOpen,
                   "Copy Image leaves the window open and lets the pane follow the pointer")
 

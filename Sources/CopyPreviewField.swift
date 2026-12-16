@@ -101,7 +101,6 @@ private struct PreviewEditor: NSViewRepresentable {
         view.textContainerInset = NSSize(width: 12, height: 9)
         view.textContainer?.lineFragmentPadding = 0
         view.setAccessibilityIdentifier("copyPreviewField")
-        view.setAccessibilityHelp("Edit the text to copy. Command-C copies your selected text or the whole preview.")
         return scroll
     }
 
@@ -109,10 +108,13 @@ private struct PreviewEditor: NSViewRepresentable {
         guard let view = scroll.documentView as? PreviewTextView else { return }
         view.model = model
         view.actions = actions
-        view.focusChanged = { focused = $0 }
+        // The keyboard can move while this view is being updated.
+        view.focusChanged = { hasKeyboard in Task { focused = hasKeyboard } }
         view.synchronize(text, source: source)
         view.isEditable = editable
         view.setAccessibilityLabel(editable ? "Selected text" : "All of the text")
+        view.setAccessibilityHelp(editable ? "Edit the text to copy. Command-C copies your selected text or the whole preview."
+                                           : "Command-C copies your selected text or all of it.")
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: ()) {
@@ -238,11 +240,6 @@ private final class PreviewTextView: NSTextView {
         }
     }
 
-    /// Typing goes to the search while there is nothing to correct.
-    override func keyDown(with event: NSEvent) {
-        if isEditable { super.keyDown(with: event) } else { nextResponder?.keyDown(with: event) }
-    }
-
     override func doCommand(by selector: Selector) {
         // Esc would otherwise offer words to complete the one being typed.
         if selector == #selector(cancelOperation(_:)), let actions { actions.stepBack() } else { super.doCommand(by: selector) }
@@ -258,10 +255,15 @@ private final class PreviewTextView: NSTextView {
         actions?.drag.ended(with: operation, at: screenPoint, from: window)
     }
 
+    /// While the box only shows text, typing goes to the search and the arrow keys to the list.
+    override func keyDown(with event: NSEvent) {
+        if isEditable || event.scrollsText { super.keyDown(with: event) } else { nextResponder?.keyDown(with: event) }
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard let window else { return super.performKeyEquivalent(with: event) }
         let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
-        let key = event.charactersIgnoringModifiers?.lowercased()
+        let key = event.characters?.lowercased()
         // The box answers only for itself: ⌘C elsewhere may mean a row of the list.
         if flags == .command && key == "c", window.firstResponder === self {
             copy(nil)

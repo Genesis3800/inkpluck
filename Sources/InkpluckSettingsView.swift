@@ -25,8 +25,6 @@ struct InkpluckSettingsView: View {
     let loginItem: LoginItem
     let navigation: SettingsNavigation
     var updates: (any UpdateChecking)?
-    /// Told when the user starts and stops typing a new shortcut.
-    var recordingShortcut: (Bool) -> Void = { _ in }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -40,8 +38,7 @@ struct InkpluckSettingsView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     switch navigation.pane {
                     case .general:
-                        GeneralSettingsView(model: model, preferences: preferences, loginItem: loginItem, updates: updates,
-                                            recordingShortcut: recordingShortcut)
+                        GeneralSettingsView(model: model, preferences: preferences, loginItem: loginItem, updates: updates)
                     case .storage:
                         StorageSettingsView(storage: StorageSettings(model: model, preferences: preferences, clips: clips))
                     case .privacy:
@@ -130,7 +127,6 @@ private struct GeneralSettingsView: View {
     @Bindable var preferences: Preferences
     let loginItem: LoginItem
     let updates: (any UpdateChecking)?
-    let recordingShortcut: (Bool) -> Void
 
     var body: some View {
         if model.historySettingsReady && !model.automaticCollection {
@@ -154,7 +150,7 @@ private struct GeneralSettingsView: View {
             }
         }
         SettingsCard {
-            ShortcutRecorder(shortcut: $preferences.shortcut, recording: recordingShortcut)
+            ShortcutRecorder(preferences: preferences)
             VStack(alignment: .leading, spacing: 8) {
                 Toggle(isOn: Binding(get: { loginItem.isEnabled }, set: { loginItem.setEnabled($0) })) {
                     SettingsLabel("Open at login", note: loginNote, isProblem: loginItem.errorMessage != nil)
@@ -238,6 +234,7 @@ final class StorageSettings {
             clips.trim(to: limit)
         case .everything:
             clips.remove(Set(clips.clips.map(\.id)))
+            PictureFile.removeTemporary()
             if model.storageConfirmation == nil { await model.requestClearHistory() }
         }
         await model.confirmStorageChange()

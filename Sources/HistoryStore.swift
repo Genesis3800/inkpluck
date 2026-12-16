@@ -3,7 +3,6 @@ import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
-import SQLite3
 import Synchronization
 import UniformTypeIdentifiers
 
@@ -185,6 +184,8 @@ final class HistoryStore: Sendable {
         var activeID: UUID?
         var preferences: HistorySettings?
         var pendingRemoval: RemovalIntent?
+        /// The user's limit while anything is pinned. 1.0.0 ignores it, and would remove the pinned images to keep to its own.
+        var limit: Int?
         var settings: HistorySettings { preferences ?? HistorySettings() }
         /// The images that the limit counts, newest first. Pinned ones are kept on top of these.
         var unpinned: [Record] { entries.filter { $0.pin == nil } }
@@ -469,9 +470,11 @@ final class HistoryStore: Sendable {
 
     /// The image's text from its saved reading. Until it has one, the text that the search found, in lower case and on one line.
     @concurrent
-    func transcript(of id: UUID) async -> String? {
-        if case .reading(let reading)? = try? savedReading(for: id) { return reading.text }
-        return transcripts.text(of: id)
+    func transcript(of id: UUID) async -> String? { await savedText(of: id) ?? transcripts.text(of: id) }
+
+    @concurrent
+    func savedText(of id: UUID) async -> String? {
+        if case .reading(let reading)? = try? savedReading(for: id) { reading.text } else { nil }
     }
 
     func indexedTranscriptIDs() throws -> Set<UUID> {
@@ -674,7 +677,7 @@ final class HistoryStore: Sendable {
     }
 
     /// This copy isn't collected at the next launch.
-    func ignore(_ clipboard: HistoryClipboardVersion) throws {
+    func ignore(_ clipboard: HistoryClipboardVersion?) throws {
         _ = try changeSettings { $0.ignoredClipboard = clipboard }
     }
 
@@ -930,6 +933,7 @@ final class HistoryStore: Sendable {
         var index: Index
         do { index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL)) }
         catch is DecodingError { throw Self.damaged("The history index can’t be read.") }
+        if let limit = index.limit { index.preferences?.limit = limit }
         // Only an edited or damaged index repeats an ID. Keep its first record; the shared folder stays.
         var seen = Set<UUID>()
         let count = index.entries.count
@@ -1010,6 +1014,14 @@ final class HistoryStore: Sendable {
     }
 
     private func writeIndex(_ index: Index) throws {
+        var index = index
+        index.limit = nil
+        if index.entries.contains(where: { $0.pin != nil }) {
+            var settings = index.settings
+            index.limit = settings.limit
+            settings.limit = HistorySettings.imageLimits.upperBound
+            index.preferences = settings
+        }
         try JSONEncoder().encode(index).write(to: indexURL, options: .atomic)
     }
 
@@ -1063,7 +1075,7 @@ final class HistoryStore: Sendable {
     private static func thumbnail(of url: URL) throws -> CGImage {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: 200,
+            kCGImageSourceThumbnailMaxPixelSize: 280,
             kCGImageSourceShouldCacheImmediately: true
         ]
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -1087,24 +1099,6 @@ final class HistoryStore: Sendable {
             hash.update(data: Data(bytesNoCopy: buffer, count: stride * image.height, deallocator: .none))
         }
         return Data(hash.finalize()).base64EncodedString()
-    }
-}
-
-extension TranscriptIndex {
-    /// One image's text as the search keeps it.
-    func text(of id: UUID) -> String? {
-        try? withFileLock(directory.appending(path: ".search-lock")) { _ in
-            var database, statement: OpaquePointer?
-            defer {
-                sqlite3_finalize(statement)
-                sqlite3_close(database)
-            }
-            let query = "SELECT body FROM transcript WHERE id = '\(id)'"
-            guard sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
-                  sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK,
-                  sqlite3_step(statement) == SQLITE_ROW, let body = sqlite3_column_text(statement, 0) else { return nil }
-            return String(cString: body)
-        }
     }
 }
 

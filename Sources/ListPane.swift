@@ -9,6 +9,7 @@ struct ListPane: View {
     let paneEdge: HorizontalEdge
     @State private var mouse: ListMouse
     @State private var holdsCommand = false
+    @State private var hasDeleted = false
 
     init(model: ClipboardModel, actions: WindowActions = WindowActions(), paneEdge: HorizontalEdge = .trailing) {
         self.model = model
@@ -23,7 +24,7 @@ struct ListPane: View {
                 .overlay { page }
                 .safeAreaPadding(.top, headerHeight)
                 // The chosen row stays above the Undo line.
-                .safeAreaPadding(.bottom, model.deleted == nil ? 6 : 52)
+                .safeAreaPadding(.bottom, model.deleted == nil && !hasDeleted ? 6 : 52)
                 .overlay(alignment: .top) { header }
                 .overlay(alignment: .bottom) {
                     if model.deleted != nil { UndoLine(undo: model.undoDelete).padding(8) }
@@ -38,21 +39,23 @@ struct ListPane: View {
         .onChange(of: paneEdge, initial: true) { mouse.paneEdge = paneEdge }
         .onChange(of: model.isOpen) {
             holdsCommand = false
+            hasDeleted = false
             mouse.reset()
         }
         .onChange(of: model.copied) { if model.copied != nil { announce("Copied") } }
-        .onChange(of: model.deleted?.id) { if model.deleted != nil { announce("Deleted") } }
+        .onChange(of: model.deleted?.id) { if model.deleted != nil { hasDeleted = true; announce("Deleted") } }
         .onChange(of: model.missing) { if !model.missing.isEmpty { announce("File missing") } }
+        .onChange(of: model.isLookingUp) {
+            if !model.isLookingUp, model.isSearching, model.results.isEmpty { announce("No matches") }
+        }
     }
 
     private func announce(_ text: String) { AccessibilityNotification.Announcement(text).post() }
 
     // MARK: The search bar
 
-    /// Not when nothing at all was found. They stay while the next results are on their way.
-    private var showsTabs: Bool {
-        model.isSearching && (!model.results.isEmpty || model.filter != .all || model.reader.historySearch?.isSearching == true)
-    }
+    /// Not when nothing at all was found. While the next results are on their way, the last ones count.
+    private var showsTabs: Bool { model.isSearching && (!model.results.isEmpty || model.filter != .all) }
 
     private var headerHeight: CGFloat { PanelMetrics.headerHeight + (showsTabs ? 36 : 0) }
 
@@ -117,8 +120,12 @@ struct ListPane: View {
             .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, _ in mouse.scrolled() }
             .onChange(of: model.chosen) { _, chosen in
                 guard let chosen else { return }
-                scroll.scrollTo(chosen)
                 mouse.reset()
+                guard model.isChoosing else { return }
+                if let item = model.item(chosen) { announce(item.spokenLabel) }
+                scroll.scrollTo(chosen)
+                // The lazy stack can miss a row that it hasn't made yet.
+                Task { scroll.scrollTo(chosen) }
             }
             .onChange(of: model.isOpen) { scroll.scrollTo("rows", anchor: .top) }
             .onChange(of: query) { scroll.scrollTo("rows", anchor: .top) }

@@ -24,9 +24,7 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
     private let updates: (any UpdateChecking)? = nil
     #endif
     private lazy var settings = SettingsWindowPresenter(
-        model: reader, preferences: preferences, clips: clips, updates: updates,
-        // The shortcut in use would otherwise open the window instead of being typed.
-        recordingShortcut: { [unowned self] in hotKey.register($0 ? nil : preferences.shortcut) })
+        model: reader, preferences: preferences, clips: clips, updates: updates)
     private let about = AboutWindowController()
     private let changelogs = ChangelogWindowController()
     private lazy var panel = ClipboardPanel(model: model, actions: WindowActions(
@@ -59,6 +57,7 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = makeMenu()
+        PictureFile.removeTemporary()
         model.closeWindow = { [panel] in panel.close() }
         reader.captureClip = ClipImport.capture(from:)
         reader.onClip = { [clips, preferences] capture, isNew in
@@ -75,7 +74,7 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
         updates?.start()
         #endif
         _ = statusItem
-        observing { [hotKey, preferences] in hotKey.register(preferences.shortcut) }
+        observing { [hotKey, preferences] in hotKey.register(preferences.isTypingShortcut ? nil : preferences.shortcut) }
     }
 
     /// Inkpluck was opened again, in Finder for example.
@@ -137,8 +136,8 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func finishQuit() {
-        // A deleted picture has to leave the history before the history stops taking changes.
-        model.commitDeletion()
+        // This saves a text being edited. A deleted picture has to leave the history before that stops taking changes.
+        panel.close()
         Task(name: "Finish saving before quitting") {
             await reader.stopHistoryCapture()?.value
             await clips.finish()

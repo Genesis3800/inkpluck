@@ -185,7 +185,7 @@ enum PinChecks {
         try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: index.path)
         await reopened.pinImage(third, at: nil)
         try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: index.path)
-        try check(reopened.historyEntries.first { $0.id == third }?.pin == 3 && reopened.notice?.hasPrefix("Couldn’t unpin this image.") == true,
+        try check(reopened.historyEntries.first { $0.id == third }?.pin == 3 && reopened.historyNotice?.hasPrefix("Couldn’t unpin this picture.") == true,
                   "A pin that can't be removed on disk stays in the list too, with a message")
         await reopened.finishHistory()
     }

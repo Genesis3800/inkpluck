@@ -118,7 +118,7 @@ final class SearchTextField: NSTextField {
         cell?.isScrollable = true
         setContentHuggingPriority(.defaultLow, for: .horizontal)
         cell?.setAccessibilityLabel("Search")
-        editor.press = { [weak self] in self?.press($0) ?? false }
+        editor.press = { [weak self] in self?.press($0, isRepeat: $1) ?? false }
     }
 
     @available(*, unavailable)
@@ -144,19 +144,19 @@ final class SearchTextField: NSTextField {
     }
 
     /// Returns whether the window used the key, so it never reaches the text.
-    private func press(_ key: ClipboardModel.Key) -> Bool {
+    private func press(_ key: ClipboardModel.Key, isRepeat: Bool) -> Bool {
         // While a search is being typed, Option-Delete removes its last word as anywhere else.
         if key == .delete, !model.query.isEmpty, !model.isChoosing { return false }
-        // Option-P would type a letter such as π.
-        return model.press(key) || key == .pin
+        // A key held to delete words goes on after the last one.
+        if isRepeat, key == .delete || key == .pin { return true }
+        // Option-P would type a letter such as π. Without a picture to go to, Tab would select what was typed.
+        return model.press(key) || key == .pin || (key == .tab && !NSApp.isFullKeyboardAccessEnabled)
     }
 
     /// Command-1 to 9 work wherever the keyboard is. Command-C copies the row, unless some of the search's own text is selected.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         switch ClipboardModel.Key(event) {
         case .number(let number)?: model.press(.number(number)) || super.performKeyEquivalent(with: event)
-        case .copy? where currentEditor()?.selectedRange.length == 0:
-            model.press(.copy) || super.performKeyEquivalent(with: event)
         default: edit(event) || super.performKeyEquivalent(with: event)
         }
     }
@@ -165,9 +165,9 @@ final class SearchTextField: NSTextField {
     private func edit(_ event: NSEvent) -> Bool {
         guard let editor = currentEditor(),
               event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command else { return false }
-        switch event.charactersIgnoringModifiers?.lowercased() {
+        switch event.characters?.lowercased() {
         case "a": editor.selectAll(nil)
-        case "c": editor.copy(nil)
+        case "c" where editor.selectedRange.length > 0: editor.copy(nil)
         case "v": editor.paste(nil)
         case "x": editor.cut(nil)
         default: return false
@@ -182,9 +182,8 @@ private final class SearchCell: NSTextFieldCell {
 
 /// The text view the search is typed in. It searches for exactly what was typed, so nothing corrects it.
 private final class SearchEditor: NSTextView {
-    var press: (ClipboardModel.Key) -> Bool = { _ in false }
+    var press: (ClipboardModel.Key, _ isRepeat: Bool) -> Bool = { _, _ in false }
     var commandChanged: (Bool) -> Void = { _ in }
-    private var holdsCommand = false { didSet { if holdsCommand != oldValue { commandChanged(holdsCommand) } } }
 
     convenience init() {
         self.init(frame: .zero)
@@ -201,29 +200,35 @@ private final class SearchEditor: NSTextView {
 
     override func keyDown(with event: NSEvent) {
         // An input method that is composing text keeps its keys.
-        if !hasMarkedText(), let key = ClipboardModel.Key(event), press(key) { return }
+        if !hasMarkedText(), let key = ClipboardModel.Key(event), press(key, event.isARepeat) { return }
         super.keyDown(with: event)
     }
 
     override func flagsChanged(with event: NSEvent) {
-        holdsCommand = event.modifierFlags.contains(.command)
+        commandChanged(event.modifierFlags.contains(.command))
         super.flagsChanged(with: event)
     }
 
     /// The key can be let go elsewhere, as after a Command-click in the picture.
     override func resignFirstResponder() -> Bool {
-        holdsCommand = false
+        commandChanged(false)
         return super.resignFirstResponder()
     }
+}
+
+extension NSEvent {
+    /// Page Up, Page Down, Home or End. The window has no use for them, so a text with the keyboard scrolls.
+    var scrollsText: Bool { [kVK_PageUp, kVK_PageDown, kVK_Home, kVK_End].contains(Int(keyCode)) }
 }
 
 extension ClipboardModel.Key {
     private static let digits = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8,
                                  kVK_ANSI_9]
 
-    /// The window's own keys. They go by their place on the keyboard, as Option-P types something else on most layouts and
-    /// the digits need Shift on some.
+    /// The window's own keys. The digits go by their place on the keyboard, as they need Shift on some. So does P where
+    /// the keyboard has no Latin letters.
     init?(_ event: NSEvent) {
+        let letter = event.charactersIgnoringModifiers?.lowercased()
         switch (Int(event.keyCode), event.modifierFlags.intersection([.command, .option, .control, .shift])) {
         case (kVK_UpArrow, []): self = .up
         case (kVK_DownArrow, []): self = .down
@@ -231,9 +236,9 @@ extension ClipboardModel.Key {
         case (kVK_Space, []): self = .space
         case (kVK_Escape, []): self = .escape
         case (kVK_Tab, []): self = .tab
-        case (kVK_ANSI_P, .option): self = .pin
+        case (let code, .option) where letter == "p" || (code == kVK_ANSI_P && letter?.first?.isASCII == false): self = .pin
         case (kVK_Delete, .option): self = .delete
-        case (_, .command) where event.charactersIgnoringModifiers?.lowercased() == "c": self = .copy
+        case (_, .command) where event.characters?.lowercased() == "c": self = .copy
         case (let code, .command):
             guard let index = Self.digits.firstIndex(of: code) else { return nil }
             self = .number(index + 1)

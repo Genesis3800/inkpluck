@@ -4,39 +4,36 @@ import SwiftUI
 
 /// The setting for the shortcut that opens Inkpluck. Its button shows the shortcut and, once clicked, takes the next key.
 struct ShortcutRecorder: View {
-    @Binding var shortcut: Shortcut?
-    /// Told when typing starts and ends. The shortcut doesn't work meanwhile, so that pressing it reaches this button.
-    let recording: (Bool) -> Void
-    @State private var isRecording = false
+    let preferences: Preferences
     @State private var problem: String?
 
     var body: some View {
         HStack(spacing: 16) {
             SettingsLabel("Open Inkpluck", note: problem.map { Text(verbatim: $0) }, isProblem: true)
-            Button { setRecording(!isRecording) } label: {
-                Text(verbatim: isRecording ? "Type a shortcut" : shortcut?.displayName ?? "None")
+            Button { setRecording(!preferences.isTypingShortcut) } label: {
+                Text(verbatim: preferences.isTypingShortcut ? "Type a shortcut" : preferences.shortcut?.displayName ?? "None")
             }
             .buttonStyle(PanelButtonStyle(small: true))
             .accessibilityLabel("Shortcut that opens Inkpluck")
-            .accessibilityValue(isRecording ? "Type a shortcut" : shortcut?.spokenName ?? "None")
+            .accessibilityValue(preferences.isTypingShortcut ? "Type a shortcut" : preferences.shortcut?.spokenName ?? "None")
             .accessibilityIdentifier("recordShortcut")
-            .background { if isRecording { KeyCatcher(pressed: pressed).accessibilityHidden(true) } }
+            .background { if preferences.isTypingShortcut { KeyCatcher(pressed: pressed).accessibilityHidden(true) } }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in setRecording(false) }
         .onDisappear { setRecording(false) }
     }
 
     private func setRecording(_ starts: Bool) {
-        guard starts != isRecording else { return }
-        isRecording = starts
+        // Every window that loses the keyboard gets here, also long after a reason was shown.
+        guard starts != preferences.isTypingShortcut else { return }
+        preferences.isTypingShortcut = starts
         problem = nil
-        recording(starts)
     }
 
     private func pressed(_ key: Shortcut) {
         switch key.entry {
-        case .accepted: shortcut = key
-        case .removal: shortcut = nil
+        case .accepted: preferences.shortcut = key
+        case .removal: preferences.shortcut = nil
         case .cancellation: break
         case .refused(let reason):
             problem = reason

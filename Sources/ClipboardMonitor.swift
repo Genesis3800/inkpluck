@@ -20,6 +20,8 @@ final class ClipboardMonitor {
     /// Reads a copied text or files.
     private let captureClip: (NSPasteboard) -> ClipCapture?
     private let onClip: (Int, ClipCapture) -> Void
+    /// A copy without pictures is done with, so the next launch needn't look at it again.
+    private let onSettled: (Int) -> Void
     /// Whether the app in front is one whose copies are never saved.
     private let isExcluded: () -> Bool
     private var polling: Task<Void, Never>?
@@ -41,6 +43,7 @@ final class ClipboardMonitor {
         onAccessChange: @escaping (NSPasteboard.AccessBehavior) -> Void,
         captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
         onClip: @escaping (Int, ClipCapture) -> Void = { _, _ in },
+        onSettled: @escaping (Int) -> Void = { _ in },
         isExcluded: @escaping () -> Bool = { false }
     ) {
         self.pasteboard = pasteboard
@@ -49,6 +52,7 @@ final class ClipboardMonitor {
         self.onAccessChange = onAccessChange
         self.captureClip = captureClip
         self.onClip = onClip
+        self.onSettled = onSettled
         self.isExcluded = isExcluded
     }
 
@@ -77,7 +81,7 @@ final class ClipboardMonitor {
         if version != seenVersion {
             seenVersion = version
             // The app that copied is still in front. It may not be once the copy can be read.
-            if isExcluded() { settled = (version, hasPictures: false) }
+            if isExcluded() { settled = (version, hasPictures: false); onSettled(version) }
         }
         guard !suspendedForUpdate else { return }
         let access = pasteboard.accessBehavior
@@ -102,7 +106,7 @@ final class ClipboardMonitor {
         guard pasteboard.changeCount == version, !ImageImport.isPrivate(pasteboard) else { return }
         settled = (version, hasPictures: !inputs.isEmpty)
         if let clip { onClip(version, clip) }
-        guard !inputs.isEmpty else { return }
+        guard !inputs.isEmpty else { return onSettled(version) }
         onCopy(skipped)
         // History puts new captures at the top. Deliver the first copied item last.
         for input in inputs.reversed() { onImage(version, input) }

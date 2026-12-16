@@ -20,6 +20,7 @@ struct ClipboardView: View {
             if paneWidth > 0, layout.side == .left { pane; divider }
             ListPane(model: model, actions: actions, paneEdge: layout.side == .left ? .leading : .trailing)
                 .frame(width: PanelMetrics.listWidth)
+                .accessibilityElement(children: .contain).accessibilityLabel("Clipboard")
             if paneWidth > 0, layout.side == .right { divider; pane }
         }
         .animation(growth) { $0.modifier(GrowingGlass(width: width, edge: edge)) }
@@ -39,6 +40,7 @@ struct ClipboardView: View {
             }
         }
         .frame(width: paneWidth)
+        .accessibilityElement(children: .contain).accessibilityLabel("Side pane")
     }
 }
 

@@ -37,7 +37,7 @@ final class PDFPages {
             do {
                 let file: PDFFile
                 switch await locate() {
-                case .available(let url, _):
+                case .available(let url):
                     file = try await PDFFile.open(url)
                 case .inCloud(let url):
                     try Task.checkCancellation()
@@ -231,6 +231,6 @@ struct PDFStateView: View {
         .font(.system(size: 13))
         .foregroundStyle(Glass.quietInk)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Glass.canvas)
+        .background(Glass.firm)
     }
 }

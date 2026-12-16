@@ -74,7 +74,7 @@ final class ClipStore: Sendable {
         try JSONDecoder().decode(Contents.self, from: Data(contentsOf: clipURL(id)))
     }
 
-    /// The clips whose whole text or file paths contain a query that TranscriptIndex.normalize has prepared.
+    /// The clips whose whole text or file names contain a query that TranscriptIndex.normalize has prepared.
     @concurrent
     func matches(_ normalizedQuery: String) async -> Set<UUID> {
         guard let index = try? locked({ try readIndex() }) else { return [] }
@@ -87,9 +87,8 @@ final class ClipStore: Sendable {
     }
 
     private func searchableText(of row: Index.Row) -> Data {
-        // A path ends with the file's name.
         guard let digest = row.digest else {
-            return Data(TranscriptIndex.normalize(row.clip.files.map(\.path).joined(separator: "\n")).utf8)
+            return Data(TranscriptIndex.normalize(row.clip.files.map(\.name).joined(separator: "\n")).utf8)
         }
         if let known = searchable.object(forKey: digest as NSData) { return known as Data }
         guard let text = try? contents(of: row.clip.id).text else { return Data() }
@@ -127,7 +126,10 @@ final class ClipStore: Sendable {
             let saved = try contents(of: id)
             var contents = saved
             body(&contents)
-            if contents != saved { index.rows[position] = try save(&contents) }
+            guard contents != saved else { return }
+            let row = try save(&contents)
+            index.rows[position] = row
+            if row.digest != nil { index.rows.removeAll { $0.clip.id != id && $0.digest == row.digest && $0.clip.pin == nil } }
         }
     }
 
@@ -166,10 +168,7 @@ final class ClipStore: Sendable {
     private func readIndex() throws -> Index {
         if FileManager.default.fileExists(atPath: indexURL.path) {
             do { return try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL)) }
-            catch is DecodingError {
-                let aside = "index-damaged-\(UUID().uuidString).json"
-                try FileManager.default.moveItem(at: indexURL, to: directory.appending(path: aside))
-            }
+            catch is DecodingError {}
         }
         // Without an index, the clips' own files tell everything. One that can't be decoded loses only that clip.
         var index = Index()
@@ -205,6 +204,7 @@ final class ClipStore: Sendable {
     /// Replaces a file in one step, so that a crash leaves either the old one or the new one.
     private func write(_ data: Data, to url: URL) throws {
         let draft = directory.appending(path: url.lastPathComponent + Self.draftSuffix)
+        defer { try? FileManager.default.removeItem(at: draft) }
         try data.write(to: draft)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: draft.path)
         guard rename(draft.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -226,12 +226,8 @@ extension ClipStore.Contents {
         if let text {
             clip.kind = ClipKind.kind(of: text)
             clip.title = Clip.title(of: text)
-            clip.hasFormatting = rtf != nil || html != nil
-            clip.byteCount = Int64(text.utf8.count + (rtf?.count ?? 0) + (html?.count ?? 0))
         } else {
             clip.title = Clip.title(of: clip.files)
-            let sizes = clip.files.compactMap(\.byteCount)
-            clip.byteCount = sizes.count == clip.files.count ? sizes.reduce(0, +) : 0
         }
     }
 }
@@ -321,7 +317,7 @@ extension CopiedFile {
         // A folder keeps the size it had when it was copied, as finding that again can take a while.
         if values.isDirectory != true { byteCount = values.fileSize.map(Int64.init) }
         if values.isUbiquitousItem == true, values.ubiquitousItemDownloadingStatus == .notDownloaded { return .inCloud(url) }
-        return .available(url, byteCount: byteCount)
+        return .available(url)
     }
 
     /// How much a folder holds. Nil if this isn't a folder, or if not all of it can be counted in time. Links aren't followed,

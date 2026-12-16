@@ -444,7 +444,7 @@ enum ReaderPaneChecks {
         try check(stage.says("Drag over words or cells in the picture") && (try stage.filledButtons()) == ["copyShown"] &&
                   stage.button("clearAllFragments") == nil, "With nothing selected, only Copy Image is filled")
         try await stage.press("copyAllText")
-        try check(stage.board.string(forType: .string) == picture.reading.text && stage.model.copied == .allText && stage.says("Copied") &&
+        try check(stage.board.string(forType: .string) == picture.reading.text && stage.says("Copied") &&
                   !stage.says("Copied all text."), "Copy All Text copies all of it, and only its button says so")
         try await waitUntil("the button's own name again") { stage.says("Copy All Text") }
 
@@ -458,7 +458,7 @@ enum ReaderPaneChecks {
         try await stage.press("undoJoinWrappedLines")
         try check(reader.selectionText == wrapped, "Its Undo restores the line break")
         try await stage.press("copySelection")
-        try check(stage.board.string(forType: .string) == wrapped && stage.model.copied == .selection && !stage.model.hasUncopiedWork,
+        try check(stage.board.string(forType: .string) == wrapped && !stage.model.hasUncopiedWork,
                   "Copy Selection copies the words and lets the pane follow the pointer again")
         try check(stage.says("Copied") && !stage.says("Copied selection."), "Its button says Copied, and nothing else does")
         try await stage.press("clearAllFragments")
@@ -564,7 +564,7 @@ enum ReaderPaneChecks {
         try await stage.settle()
         try await stage.key(kVK_LeftArrow)
         try await stage.key(kVK_Return)
-        try check(stage.board.string(forType: .string) == "Island" && model.copied == .selection,
+        try check(stage.board.string(forType: .string) == "Island" && reader.notice == "Copied selection.",
                   "Return copies the word the arrow keys are at when nothing is selected")
         try await waitUntil("the window closing after Return") { closed == 1 }
         await stage.finish()

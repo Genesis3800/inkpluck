@@ -232,7 +232,7 @@ enum ClipChecks {
         let saved = second.clips[2]
         try check(saved.title.hasPrefix("Can we move Thursday’s review to 3:30? 👨‍👩‍👧 word word") && saved.title.count == 300,
                   "The title is the start of the text on one line, without control characters")
-        try check(second.text(of: saved.id) == text && saved.hasFormatting && !second.clips[0].hasFormatting, "The whole text is kept as it was copied")
+        try check(second.text(of: saved.id) == text, "The whole text is kept as it was copied")
         try check(try mode(directory) == 0o700 && names(in: directory, prefix: "").allSatisfy { try mode(directory.appending(path: $0)) == 0o600 },
                   "Only the user can read the folder and its files")
 
@@ -251,8 +251,9 @@ enum ClipChecks {
         second.edit(saved.id, text: "#F97C10")
         let third = history(directory)
         let edited = third.clips[2]
-        try check(edited.id == saved.id && edited.kind == .color && edited.title == "#F97C10" && !edited.hasFormatting && edited.date == saved.date &&
-                  third.text(of: saved.id) == "#F97C10", "An edited text keeps its place and loses its formatting")
+        try check(edited.id == saved.id && edited.kind == .color && edited.title == "#F97C10" && edited.date == saved.date &&
+                  third.text(of: saved.id) == "#F97C10" && third.pasteboardItem(for: saved.id, plain: false)?.types == [.string],
+                  "An edited text keeps its place and loses its formatting")
         third.edit(saved.id, text: " \n")
         try check(third.text(of: saved.id) == "#F97C10", "A text can't be edited to nothing")
         third.remove([saved.id, pinned])
@@ -308,7 +309,9 @@ enum ClipChecks {
 
         try Data("{\"rows\":[{".utf8).write(to: index)
         try check(history(directory).clips == before, "A damaged index is rebuilt with every date and pin")
-        try check(try names(in: directory, prefix: "index-damaged-").count == 1, "The damaged index is set aside")
+        clips.setPin(3, for: clips.clips[3].id)
+        try check(try names(in: directory, prefix: "index").count == 1 && history(directory).clips == before,
+                  "The next change replaces the damaged index, whose titles would otherwise stay after clearing")
         try FileManager.default.removeItem(at: index)
         clips.add(.text("Crossing 5"), at: date(5), limit: 200)
         try check(Array(clips.clips.dropFirst()) == before, "An index that is lost while Inkpluck runs is rebuilt too")
@@ -316,8 +319,8 @@ enum ClipChecks {
         try Data("damaged".utf8).write(to: index)
         try Data("damaged".utf8).write(to: file(before[1]))
         let rebuilt = history(directory)
-        try check(rebuilt.clips == clips.clips.filter { $0.id != before[1].id } && names(in: directory, prefix: "index-damaged-").count == 2 &&
-                  rebuilt.notice == nil, "With a damaged clip beside it, only that clip is lost")
+        try check(rebuilt.clips == clips.clips.filter { $0.id != before[1].id } && rebuilt.notice == nil,
+                  "With a damaged clip beside it, only that clip is lost")
 
         // What a crash leaves behind: a clip that never reached the index, and half-written files.
         let leftover = directory.appending(path: "clip-\(UUID().uuidString).json")
@@ -327,8 +330,8 @@ enum ClipChecks {
         try FileManager.default.removeItem(at: file(before[2]))
         let swept = history(directory)
         try check(swept.clips == rebuilt.clips.filter { $0.id != before[2].id }, "A row whose file is gone goes too")
-        try check(try names(in: directory, prefix: "clip-").count == swept.clips.count && names(in: directory, prefix: "index").count == 3,
-                  "Leftovers of an interrupted save are removed, and the damaged indexes are kept")
+        try check(try names(in: directory, prefix: "clip-").count == swept.clips.count && names(in: directory, prefix: "index").count == 1,
+                  "Leftovers of an interrupted save are removed")
 
         let blocked = directory.appending(path: "blocked")
         try Data().write(to: blocked)
@@ -378,7 +381,7 @@ enum ClipChecks {
         let deep = await found("cafe\u{301} glaze IS")
         try check(deep == [long], "Search looks through the whole text, whatever its case, its line breaks and the way its accents are stored")
         let byName = await found("rota.TXT"), byPath = await found("open weekend")
-        try check(byName == [files] && byPath == [files], "Search finds files by name and by folder")
+        try check(byName == [files] && byPath.isEmpty, "Search finds files by name, and not by folder")
         let shared = await found("O"), nothing = await found(" "), missing = await found("kiln")
         try check(shared == [files, quay, long] && nothing.isEmpty && missing.isEmpty, "Search finds every match, and nothing without a query")
         clips.edit(long, text: "The kiln room")
@@ -445,7 +448,7 @@ enum ClipChecks {
         let lease = try makeFile("Studio lease.pdf", in: documents)
         let clips = history(store)
         let id = try await add([lease], to: clips, at: 1)
-        try await waitUntil("the file's size") { clips.clips[0].byteCount == 1200 }
+        try await waitUntil("the file's size") { clips.clips[0].files[0].byteCount == 1200 }
         try check(clips.clips[0].title == "Studio lease.pdf" && clips.clips[0].files[0].isPDF && clips.clips[0].files[0].byteCount == 1200,
                   "A copied file shows its name and size")
         let kept = try Data(contentsOf: store.appending(path: "clip-\(id.uuidString).json"))
@@ -465,10 +468,10 @@ enum ClipChecks {
         try Data(repeating: 37, count: 1500).write(to: moved)
         let restarted = history(store)
         var states = await restarted.fileStates(of: id)
-        guard case .available(let found, 1500)? = states.first else { throw CheckFailure("A moved file is found: \(states)") }
+        guard case .available(let found)? = states.first else { throw CheckFailure("A moved file is found: \(states)") }
         try check(found.resolvingSymlinksInPath().path == moved.resolvingSymlinksInPath().path, "After a restart a moved and renamed file is found")
         let renamed = restarted.clips[0]
-        try check(renamed.title == "Signed lease.pdf" && renamed.files[0].path.hasSuffix("Archive/Signed lease.pdf") && renamed.byteCount == 1500 &&
+        try check(renamed.title == "Signed lease.pdf" && renamed.files[0].path.hasSuffix("Archive/Signed lease.pdf") && renamed.files[0].byteCount == 1500 &&
                   history(store).clips == restarted.clips, "Its row gets the new name, place and size")
         var done = await restarted.copy(id, plain: false, to: board)
         try check(done && paths(on: board) == ["Signed lease.pdf"], "Copying it gives back the file")
@@ -498,7 +501,7 @@ enum ClipChecks {
         let urls = try ["Studio lease.pdf", "Rota.txt", "Floor plan.pdf"].map { try makeFile($0, in: documents, bytes: 100) }
         let clips = history(directory.appending(path: "store"))
         let id = try await add(urls, to: clips, at: 1)
-        try await waitUntil("the files' sizes") { clips.clips[0].byteCount == 300 }
+        try await waitUntil("the files' sizes") { clips.clips[0].files.compactMap(\.byteCount).reduce(0, +) == 300 }
         try check(clips.clips[0].title == "Studio lease.pdf and 2 more", "Several files show the first one's name and how many more there are")
         try FileManager.default.removeItem(at: urls[0])
         let states = await clips.fileStates(of: id)
@@ -518,10 +521,12 @@ enum ClipChecks {
         try FileManager.default.createSymbolicLink(at: photos.appending(path: "link"), withDestinationURL: elsewhere.deletingLastPathComponent())
         let clips = history(directory.appending(path: "store"))
         let id = try await add([photos], to: clips, at: 1)
-        try await waitUntil("the folder's size") { clips.clips[0].byteCount > 0 }
-        try check(clips.clips[0].files[0].isFolder && clips.clips[0].byteCount == 1500, "A folder's size counts everything in it, without following links")
+        try await waitUntil("the folder's size") { clips.clips[0].files[0].byteCount != nil }
+        try check(clips.clips[0].files[0].isFolder && clips.clips[0].files[0].byteCount == 1500, "A folder's size counts everything in it, without following links")
         let states = await clips.fileStates(of: id)
-        guard case .available(_, 1500)? = states.first else { throw CheckFailure("A folder keeps its size: \(states)") }
+        guard case .available? = states.first, clips.clips[0].files[0].byteCount == 1500 else {
+            throw CheckFailure("A folder keeps its size: \(states)")
+        }
         try check(CopiedFile.folderSize(at: photos, before: .now) == nil && CopiedFile.folderSize(at: elsewhere, before: .now + .seconds(5)) == nil,
                   "A folder that takes too long to count has no size, and neither has a file")
     }
@@ -557,7 +562,7 @@ enum ClipChecks {
         try check(clips.clips.map(\.title) == expected, "Files and texts copied in quick succession keep their order")
         clips.remove([clips.clips[1].id])
         await clips.finish()
-        try await waitUntil("the files' sizes") { clips.clips.allSatisfy { $0.byteCount > 0 } }
+        try await waitUntil("the files' sizes") { clips.clips.allSatisfy { $0.files.allSatisfy { $0.byteCount != nil } } }
         try check(clips.clips.map(\.title) == expected.filter { $0 != "Crossing 20.txt" } && history(directory.appending(path: "store")).clips == clips.clips,
                   "Looking at the files changes neither the order nor what was deleted meanwhile")
     }

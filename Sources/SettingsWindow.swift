@@ -19,20 +19,16 @@ final class SettingsWindowPresenter: NSObject, NSWindowDelegate {
     private let clips: ClipHistory
     private let loginItem: LoginItem
     private let updates: (any UpdateChecking)?
-    private let recordingShortcut: (Bool) -> Void
     private let navigation = SettingsNavigation()
     private var window: NSWindow?
 
-    /// `recordingShortcut` is told when the user starts and stops typing a new shortcut, as the current one must not open
-    /// Inkpluck meanwhile.
     init(model: PanelModel, preferences: Preferences, clips: ClipHistory, loginItem: LoginItem = LoginItem(),
-         updates: (any UpdateChecking)? = nil, recordingShortcut: @escaping (Bool) -> Void = { _ in }) {
+         updates: (any UpdateChecking)? = nil) {
         self.model = model
         self.preferences = preferences
         self.clips = clips
         self.loginItem = loginItem
         self.updates = updates
-        self.recordingShortcut = recordingShortcut
     }
 
     func show(_ pane: SettingsPane) {
@@ -59,7 +55,7 @@ final class SettingsWindowPresenter: NSObject, NSWindowDelegate {
         window.isRestorable = false
         window.contentView = NSHostingView(rootView: InkpluckSettingsView(model: model, preferences: preferences, clips: clips,
                                                                           loginItem: loginItem, navigation: navigation,
-                                                                          updates: updates, recordingShortcut: recordingShortcut))
+                                                                          updates: updates))
         window.setContentSize(size)
         window.contentMinSize = CGSize(width: min(365, size.width), height: min(290, size.height))
         window.delegate = self

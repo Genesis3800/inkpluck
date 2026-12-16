@@ -47,7 +47,7 @@ enum PDFChecks {
     }
 
     private static func open(_ url: URL, as clip: UUID = UUID(), in pages: PDFPages) {
-        pages.open(clip) { .available(url, byteCount: nil) }
+        pages.open(clip) { .available(url) }
     }
 
     // MARK: Pages
@@ -171,7 +171,7 @@ enum PDFChecks {
         pages.open(UUID()) { for await answer in answers { return answer }; return .missing }
         try check(pages.state == .opening, "While the file is looked for, it is opening")
         pages.close()
-        finding.yield(.available(cloud, byteCount: nil))
+        finding.yield(.available(cloud))
         try await ReadingChecks.settle(0.4)
         try check(pages.state == .closed && shown == 1, "A PDF closed while it opens shows nothing later")
     }

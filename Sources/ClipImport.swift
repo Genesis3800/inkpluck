@@ -27,16 +27,19 @@ enum ClipImport {
 
     @MainActor
     private static func text(on pasteboard: NSPasteboard) -> ClipCapture? {
+        let start = ContinuousClock.now
         let items = (pasteboard.pasteboardItems ?? []).compactMap { item in
-            item.string(forType: .string).flatMap { $0.isEmpty ? nil : (item: item, text: $0) }
+            (item.string(forType: .string) ?? item.string(forType: .URL)).flatMap { $0.isEmpty ? nil : (item: item, text: $0) }
         }
+        // The app that copied can take its time to produce each format, and Inkpluck waits for it. One wait is enough.
+        let isSlow = start.duration(to: .now) > .milliseconds(500)
         let text = items.map(\.text).joined(separator: "\n")
         guard text.utf8.count <= textLimit, !Clip.title(of: text).isEmpty else { return nil }
         // Browsers put a copied picture's address or file name beside it. The picture is what was copied.
         if namesPicture(text), ImageImport.historyInputs(from: pasteboard, limit: 0).skipped > 0 { return nil }
         func formatting(_ type: NSPasteboard.PasteboardType) -> Data? {
             // The formatting of one of several texts would leave out the others.
-            guard items.count == 1, let data = items[0].item.data(forType: type) else { return nil }
+            guard items.count == 1, !isSlow, let data = items[0].item.data(forType: type) else { return nil }
             return data.isEmpty || data.count > formattingLimit ? nil : data
         }
         return .text(text, rtf: formatting(.rtf), html: formatting(.html))

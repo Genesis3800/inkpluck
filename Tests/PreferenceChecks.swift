@@ -70,8 +70,7 @@ enum PreferenceChecks {
 
     private static func checkRecorder() async throws {
         let preferences = Preferences(defaults: MemoryDefaults())
-        let events = EventList()
-        let window = PanelWindow(RecorderHost(preferences: preferences) { events.add($0 ? "starts" : "ends") }, width: 392)
+        let window = PanelWindow(RecorderHost(preferences: preferences), width: 392)
         defer { window.close() }
         func press(_ key: Int, _ modifiers: NSEvent.ModifierFlags = []) throws {
             let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
@@ -81,9 +80,11 @@ enum PreferenceChecks {
             guard let event else { throw CheckFailure("No key event.") }
             if !window.panel.performKeyEquivalent(with: event) { window.panel.sendEvent(event) }
         }
+        /// Inkpluck's own shortcut has to rest exactly while a new one is typed.
         func shows(_ text: String) async throws {
             try await waitUntil("the shortcut button showing \(text)", timeout: .seconds(4)) {
                 window.host.layoutSubtreeIfNeeded()
+                guard preferences.isTypingShortcut == (text == "Type a shortcut") else { return false }
                 let value: String? = accessibilityButton("recordShortcut", in: window.host)?.accessibilityValue?()
                 return value == text
             }
@@ -121,8 +122,7 @@ enum PreferenceChecks {
         try await record()
         preferences.excludedApps = []  // Takes the recorder out of the window, as choosing another pane does.
         try await waitUntil("the recorder going away") { accessibilityButton("recordShortcut", in: window.host) == nil }
-        try check(events.all == Array(repeating: ["starts", "ends"], count: 5).flatMap(\.self),
-                  "Inkpluck's own shortcut rests exactly while a new one is typed")
+        try check(!preferences.isTypingShortcut, "Inkpluck's own shortcut rests exactly while a new one is typed")
     }
 
     private static func checkExcludedApps(directory: URL) async throws {
@@ -275,10 +275,9 @@ enum PreferenceChecks {
 
 /// The shortcut's setting, which goes away once no app is excluded.
 private struct RecorderHost: View {
-    @Bindable var preferences: Preferences
-    let recording: (Bool) -> Void
+    let preferences: Preferences
 
     var body: some View {
-        if !preferences.excludedApps.isEmpty { ShortcutRecorder(shortcut: $preferences.shortcut, recording: recording) }
+        if !preferences.excludedApps.isEmpty { ShortcutRecorder(preferences: preferences) }
     }
 }
