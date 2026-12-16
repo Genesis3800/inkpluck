@@ -292,7 +292,7 @@ enum HistoryFlowChecks {
             let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: folder))
             model.startHistory()
             try await waitUntil("damaged history") { model.historyNeedsRepair }
-            try check(!model.historySettingsReady && !model.automaticCollection && model.historyNotice?.contains("Manage History") == true,
+            try check(!model.historySettingsReady && !model.automaticCollection && model.historyNotice?.contains("Open Settings") == true,
                       "\(unreadable ? "An unreadable" : "A missing") index explains that new copies aren’t saved")
             await model.repairHistory()
             try check(model.historySettingsReady && !model.historyNeedsRepair && !model.automaticCollection && model.settingsError == nil &&
