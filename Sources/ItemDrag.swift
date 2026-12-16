@@ -120,11 +120,13 @@ enum PictureFile {
     /// For a drag. The app it is dropped on may read it later, so it stays until the next picture is dragged, this one leaves
     /// the history or Inkpluck starts again.
     static func temporary(_ entry: HistoryEntry, from reader: PanelModel) async -> URL? {
-        let file = folder.appending(path: name(for: entry.date))
+        // Two pictures copied in the same minute share a name, and an app that reads the first one late must not get the second.
+        let place = folder.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let file = place.appending(path: name(for: entry.date))
         do {
             removeTemporary()
             dragged = entry.id
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
             try await reader.savePicture(entry.id, to: file)
             return file
         } catch {

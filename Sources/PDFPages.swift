@@ -109,6 +109,7 @@ private actor PDFFile {
     private let access: FileAccess
 
     private init(_ access: FileAccess) throws {
+        try Task.checkCancellation()
         guard let document = PDFDocument(url: access.url) else {
             throw (try? access.url.checkResourceIsReachable()) == true ? Failure.unreadable : .missing
         }

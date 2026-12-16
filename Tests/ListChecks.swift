@@ -369,6 +369,13 @@ enum ListChecks {
         let again = try await dropped(picture).readObjects(forClasses: [NSURL.self]) as? [URL]
         guard let copy = again?.first, let other = model.recentItems.last(where: \.isImage), other.id != picture.id
         else { throw CheckFailure("No file or no other picture.") }
+        guard let date = model.item(picture.id)?.date,
+              let late = await PictureFile.temporary(HistoryEntry(id: other.id, date: date, thumbnail: nil), from: model.reader),
+              case let replaced = !FileManager.default.fileExists(atPath: copy.path),
+              let copy = await PictureFile.temporary(HistoryEntry(id: picture.id, date: date, thumbnail: nil), from: model.reader)
+        else { throw CheckFailure("No file for another drag.") }
+        try check(replaced && late.lastPathComponent == copy.lastPathComponent && late != copy,
+                  "An app that reads a dragged picture late never gets another one copied in the same minute")
         model.delete(other.id)
         model.commitDeletion()
         try await waitUntil("the other picture to leave") { model.reader.historyEntries.map(\.id) == [picture.id] }
