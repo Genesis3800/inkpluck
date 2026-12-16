@@ -279,6 +279,11 @@ private final class PreviewTextView: NSTextView {
         }
     }
 
+    /// Typing goes to the search while there is nothing to correct.
+    override func keyDown(with event: NSEvent) {
+        if isEditable { super.keyDown(with: event) } else { nextResponder?.keyDown(with: event) }
+    }
+
     override func doCommand(by selector: Selector) {
         // Esc would otherwise offer words to complete the one being typed.
         if selector == #selector(cancelOperation(_:)), let actions { actions.stepBack() } else { super.doCommand(by: selector) }

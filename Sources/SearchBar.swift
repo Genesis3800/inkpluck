@@ -99,7 +99,7 @@ final class SearchTextField: NSTextField {
         var editing: UUID?
     }
 
-    var keyboard = Keyboard() { didSet { if keyboard != oldValue { takeKeyboard() } } }
+    var keyboard = Keyboard() { didSet { if keyboard != oldValue, !wentToWords(from: oldValue) { takeKeyboard() } } }
     private let model: ClipboardModel
     fileprivate let editor = SearchEditor()
 
@@ -128,6 +128,13 @@ final class SearchTextField: NSTextField {
         super.viewDidMoveToWindow()
         (window as? ClipboardPanel)?.searchField = self
         takeKeyboard()
+    }
+
+    /// A click in the words below the picture takes the keyboard from the picture, but not for the search.
+    private func wentToWords(from old: Keyboard) -> Bool {
+        var old = old
+        old.isInReader = keyboard.isInReader
+        return old == keyboard && window?.firstResponder is NSTextView && !(window?.firstResponder is TranscriptView.TextView)
     }
 
     private func takeKeyboard() {

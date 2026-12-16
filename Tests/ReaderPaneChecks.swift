@@ -615,6 +615,9 @@ enum ReaderPaneChecks {
         try check(board.string(forType: .string) == picture.reading.text, "⌘C with nothing selected in it copies all of the text")
         box.insertText("x", replacementRange: NSRange(location: 0, length: 0))
         try check(box.string == picture.reading.text && reader.picked == .nothing, "Typing in it changes nothing")
+        let passedOn = stage.panel.unhandledKeys
+        try await stage.key(kVK_ANSI_H)
+        try check(stage.panel.firstResponder === box && stage.panel.unhandledKeys == passedOn + 1, "It leaves what is typed to the window, for the search")
 
         // What a drag out of the box carries.
         let dragged = NSPasteboard.forChecks()
