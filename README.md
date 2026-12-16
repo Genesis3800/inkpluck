@@ -4,7 +4,9 @@
 
 # Inkpluck
 
-Search screenshots by their text. Select and edit text in any order, join wrapped lines into paragraphs, copy selected cells into a spreadsheet, or copy and open links. Recognition runs on your Mac.
+Everything you copy, in one small window: text, links, colours, files and pictures. Press ⇧⌘C, then click something to copy it again, or type to search.
+
+Inkpluck also reads the text in your screenshots. Select words in any order, join wrapped lines into paragraphs, copy selected cells into a spreadsheet, or copy and open links. Copied PDFs open the same way, page by page. Everything stays on your Mac.
 
 > [!NOTE]
 > Requires **macOS 26 or later on Apple silicon**.

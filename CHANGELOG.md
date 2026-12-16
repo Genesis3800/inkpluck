@@ -9,6 +9,16 @@ bullet points. Scripts/release refuses to release a version without its section.
 # What’s New
 Every Inkpluck release, newest first.
 
+## 1.1.0 · One window for everything you copy
+
+- Text, links, colours and files now sit beside your pictures in one list. Click one to copy it again.
+- Press ⇧⌘C from any app to open Inkpluck, then type to search everything, including the words in your pictures.
+- Point at a row to see all of it in a side pane. Pictures open in the reader, and so do copied PDFs, page by page.
+- Pin what you use often, drag items into other apps, and save pictures as files.
+- Pause saving at any time, and choose apps whose copies are never saved.
+
+---
+
 ## 1.0.0 · First public release
 
 - Copy an image and extract text out of it, with Apple’s on-board AI.
