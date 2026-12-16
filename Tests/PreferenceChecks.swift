@@ -231,6 +231,8 @@ enum PreferenceChecks {
         }
         try await answer("Cancel", on: window.panel)
         try check(clips.clips.count == 3 && stage.model.historyEntries.count == 3, "Cancelling Clear Everything keeps everything")
+        guard let dragged = await PictureFile.temporary(stage.model.historyEntries[0], from: stage.model),
+              FileManager.default.fileExists(atPath: dragged.path) else { throw CheckFailure("No file for a dragged picture.") }
         try await pressButton("clearEverything", in: window.host)
         try await answer("Clear Everything", on: window.panel)
         try await waitUntil("an empty Inkpluck") {
@@ -239,6 +241,7 @@ enum PreferenceChecks {
         let left = try await stage.store.snapshot().entries
         try check(left.isEmpty && storage.removal == nil && preferences.textLimit == 2 && stage.model.imageLimit == 3,
                   "Clear Everything asks once, then removes pictures, texts and pins, but no settings")
+        try check(!FileManager.default.fileExists(atPath: dragged.path), "A picture that was dragged out leaves no file behind either")
         clips.add(.text("Studio lease.pdf"), at: .now, limit: 2)
         try await waitUntil("a new text", timeout: .seconds(5)) { clips.clips.count == 1 }
         try await pressButton("clearEverything", in: window.host)

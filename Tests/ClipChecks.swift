@@ -8,6 +8,7 @@ enum ClipChecks {
         try checkLinks()
         try checkColors()
         try checkImport()
+        try checkSlowApps()
         try checkPrivateCopies()
         try checkPictures(directory: directory.appending(path: "pictures"))
         try await checkRoundTrip(directory: directory.appending(path: "round-trip"))
@@ -19,6 +20,7 @@ enum ClipChecks {
         try await checkLargeText(directory: directory.appending(path: "large"))
         try await checkFiles(directory: directory.appending(path: "files"))
         try await checkSeveralFiles(directory: directory.appending(path: "several"))
+        try await checkSlowDisk(directory: directory.appending(path: "slow-disk"))
         try await checkFolders(directory: directory.appending(path: "folders"))
         try checkQuitAfterCopy(directory: directory.appending(path: "quit"))
         try await checkQuickCopies(directory: directory.appending(path: "quick"))
@@ -125,6 +127,40 @@ enum ClipChecks {
             item([.string: Data("Harbour".utf8), .rtf: Data(repeating: 65, count: 4 * 1024 * 1024 + 1), .html: html])
         ]) else { throw CheckFailure("Formatting over 4 MB is left out and the text is kept.") }
         try check(true, "Formatting over 4 MB is left out and the text is kept")
+
+        guard let address = URL(string: "https://harbourferries.example/bookings"),
+              case .text("https://harbourferries.example/bookings", nil, nil)? = try capture([address as NSURL]) else {
+            throw CheckFailure("A link copied without a text is kept as its address.")
+        }
+        try check(true, "A link copied without a text is kept as its address")
+    }
+
+    /// Produces a text and its formatting when asked for them, each after a while.
+    private final class BusyApp: NSObject, NSPasteboardItemDataProvider {
+        private let delay: TimeInterval
+        private(set) var asked: [NSPasteboard.PasteboardType] = []
+
+        init(delay: TimeInterval) { self.delay = delay }
+
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            asked.append(type)
+            Thread.sleep(forTimeInterval: delay)
+            item.setData(Data("Harbour Ferries".utf8), forType: type)
+        }
+    }
+
+    private static func checkSlowApps() throws {
+        func copied(after delay: TimeInterval) throws -> (hasFormatting: Bool, asked: [NSPasteboard.PasteboardType]) {
+            let app = BusyApp(delay: delay), item = NSPasteboardItem()
+            item.setDataProvider(app, forTypes: [.string, .rtf, .html])
+            guard case .text("Harbour Ferries", let rtf, let html)? = try capture([item]) else { throw CheckFailure("No text.") }
+            return (rtf != nil && html != nil, app.asked)
+        }
+        let quick = try copied(after: 0.1), slow = try copied(after: 0.6)
+        try check(quick.hasFormatting && quick.asked == [.string, .rtf, .html],
+                  "An app that produces a copy when asked is asked for its formatting too")
+        try check(!slow.hasFormatting && slow.asked == [.string],
+                  "One that takes over half a second for the text isn't asked for more, and the text is kept without formatting")
     }
 
     /// Provides a text when asked, and marks the copy as concealed only then.
@@ -164,6 +200,8 @@ enum ClipChecks {
                      "poster.JPG"] {
             try check(try capture([item([.png: png, .string: Data(text.utf8)])]) == nil, "A copied picture's \(text.debugDescription) is ignored")
         }
+        try check(try capture([item([.png: png, .URL: Data("https://harbourferries.example/poster".utf8)])]) == nil,
+                  "So is its address when that comes without a text")
         guard case .text("Old Quay\t08:15", _, _)? = try capture([item([.png: png, .string: Data("Old Quay\t08:15".utf8)])]),
               case .text("https://harbourferries.example/poster", _, _)? =
                 try capture([item([.string: Data("https://harbourferries.example/poster".utf8)])]) else {
@@ -283,6 +321,18 @@ enum ClipChecks {
         clips.add(.text("Booking reference QK7F 2291"), at: date(6), limit: 200)
         try check(clips.clips[0].id == id && clips.clips[0].pin == 2 && clips.text(of: id) == "Booking reference QK7F 2291",
                   "Copying the text again repairs it")
+
+        let edits = directory.appending(path: "edits"), piers = history(edits)
+        for number in 4...6 { piers.add(.text("Pier \(number)"), at: date(Double(number)), limit: 200) }
+        piers.add(.files([URL(filePath: "/Harbour/Rota.txt"), URL(filePath: "/Harbour/Studio lease.pdf")]), at: date(7), limit: 200)
+        let six = piers.clips[1].id, five = piers.clips[2].id
+        piers.edit(five, text: "Pier 4")
+        try check(piers.clips.map(\.title) == ["Rota.txt and 1 more", "Pier 6", "Pier 4"] && piers.clips[2].id == five &&
+                  history(edits).clips.count == 3 && names(in: edits, prefix: "clip-").count == 3,
+                  "A text edited to say the same as another one replaces it, on disk too")
+        piers.setPin(0, for: five)
+        piers.edit(six, text: "Pier 4")
+        try check(piers.clips.filter { $0.title == "Pier 4" }.map(\.id) == [six, five], "A pinned one stays beside it")
     }
 
     private static func checkLimits(directory: URL) throws {
@@ -332,6 +382,14 @@ enum ClipChecks {
         try check(swept.clips == rebuilt.clips.filter { $0.id != before[2].id }, "A row whose file is gone goes too")
         try check(try names(in: directory, prefix: "clip-").count == swept.clips.count && names(in: directory, prefix: "index").count == 1,
                   "Leftovers of an interrupted save are removed")
+
+        // The index can't be replaced, as on a full disk.
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: index.path)
+        swept.add(.text("Crossing 7"), at: date(7), limit: 200)
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: index.path)
+        try check(swept.notice?.hasPrefix("Couldn’t save what you copied.") == true &&
+                  names(in: directory, prefix: "index") == ["index.json"],
+                  "A save that fails leaves no half-written file behind")
 
         let blocked = directory.appending(path: "blocked")
         try Data().write(to: blocked)
@@ -511,6 +569,45 @@ enum ClipChecks {
         for url in urls.dropFirst() { try FileManager.default.removeItem(at: url) }
         done = await clips.copy(id, plain: false, to: board)
         try check(!done && paths(on: board).count == 2, "Once all are gone nothing is copied")
+    }
+
+    /// Files on a disk that answers once the check lets it.
+    private final class SleepingDisk: ClipHistory {
+        private(set) var asked: CheckedContinuation<Void, Never>?
+
+        override func fileStates(of id: UUID) async -> [FileState] {
+            await withCheckedContinuation { asked = $0 }
+            return await super.fileStates(of: id)
+        }
+
+        func wake() {
+            asked?.resume()
+            asked = nil
+        }
+    }
+
+    private static func checkSlowDisk(directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let store = directory.appending(path: "store")
+        let id = try await add([try makeFile("Studio lease.pdf", in: directory)], to: history(store), at: 1)
+        let clips = SleepingDisk(store: ClipStore(directory: store))
+        clips.start()
+        func copy(meanwhile act: () -> Void) async throws -> Bool {
+            let copy = Task { await clips.copy(id, plain: false, to: board) }
+            try await waitUntil("the disk being asked") { clips.asked != nil }
+            act()
+            clips.wake()
+            return await copy.value
+        }
+        let late = try await copy {
+            board.clearContents()
+            board.setString("Old Quay", forType: .string)
+        }
+        try check(!late && board.string(forType: .string) == "Old Quay" && paths(on: board).isEmpty,
+                  "A file whose disk answers late doesn't replace what was copied meanwhile")
+        let undisturbed = try await copy {}
+        try check(undisturbed && paths(on: board) == ["Studio lease.pdf"], "With nothing copied meanwhile it is copied, however late")
     }
 
     private static func checkFolders(directory: URL) async throws {

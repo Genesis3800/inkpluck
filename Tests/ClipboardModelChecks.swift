@@ -163,7 +163,8 @@ enum ClipboardModelChecks {
             ("cells", checkCells), ("escape", checkEscape), ("arrows", checkArrows), ("return", checkReturn),
             ("numbers", checkNumbers), ("order", checkOrder), ("pins", checkPins), ("deleting", checkDeleting),
             ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
-            ("late-results", checkLateResults), ("pausing", checkPausing), ("pictures", checkPictures), ("speed", checkSpeed)
+            ("late-results", checkLateResults), ("pausing", checkPausing), ("pictures", checkPictures),
+            ("picture-text", checkPictureText), ("failures", checkFailures), ("speed", checkSpeed)
         ]
         for (name, part) in parts { try await part(directory.appending(path: name)) }
     }
@@ -839,6 +840,17 @@ enum ClipboardModelChecks {
         stage.clips.finishCopy()
         try await stage.settle()
         try check(stage.opened.isEmpty && model.isOpen, "Nor does a file open that was found after the window closed")
+
+        // ClipHistory gives up on a file that a slow disk brings after something newer was copied.
+        stage.clips.gone = [file]
+        model.click(file)
+        try await waitUntil("file being looked for") { !stage.clips.copies.isEmpty }
+        stage.board.clearContents()
+        stage.board.setString("Old Quay", forType: .string)
+        stage.clips.finishCopy()
+        try await stage.settle()
+        try check(model.copied == nil && model.missing.isEmpty && model.isOpen,
+                  "A file that wasn't copied because something newer was is neither Copied nor missing")
         await stage.finish()
     }
 
@@ -1126,6 +1138,48 @@ enum ClipboardModelChecks {
         await stage.reader.stopHistoryCapture()?.value
         let left = try await stage.pictures.store.snapshot().entries
         try check(left.isEmpty, "Quitting right after removing a picture still removes it")
+        await stage.finish()
+    }
+
+    private static func checkPictureText(_ root: URL) async throws {
+        let stage = try await Stage(root, pictures: 2)
+        let model = stage.model, picture = stage.pictures.ids[0]
+        stage.preferences.startsWithNewestPicture = false
+        try await stage.open()
+        func copyAllText() async throws {
+            let actions = model.item(picture).map { RowAction.groups(for: $0, in: model).flatMap(\.self) }
+            guard let action = actions?.first(where: { $0.name == "Copy All Text" }) else { throw CheckFailure("No Copy All Text.") }
+            action.run()
+            try await stage.settle()
+        }
+        let searched = await stage.reader.transcript(of: picture)
+        try await copyAllText()
+        try check(searched == "indexed" && stage.boardText == nil && model.copied == nil && model.shown == picture && model.isHeld,
+                  "Copy All Text opens a picture that has only the search's text, instead of copying that")
+        try await stage.read(0)
+        try await waitUntil("the saved reading") { stage.pictures.hasSavedReading(0) }
+        try await copyAllText()
+        try check(stage.boardText == "ALPHA BETA" && model.copied == .row(picture),
+                  "Once the picture has been read it copies the text as printed")
+        await stage.finish()
+    }
+
+    private static func checkFailures(_ root: URL) async throws {
+        let stage = try await Stage(root, pictures: 1)
+        let model = stage.model, picture = stage.pictures.ids[0]
+        let image = stage.pictures.folder(0).appending(path: "image.png")
+        func lock(_ isLocked: Bool) throws { try FileManager.default.setAttributes([.immutable: isLocked], ofItemAtPath: image.path) }
+        try await stage.open()
+        try lock(true)
+        model.delete(picture)
+        model.closed()
+        try await waitUntil("the failure") { stage.reader.historyNotice != nil }
+        try lock(false)
+        try await stage.open()
+        try check(model.item(picture) != nil && stage.reader.historyNotice?.hasPrefix("Couldn’t delete from history.") == true,
+                  "A picture that couldn't be deleted as the window closed is back at the next opening, with the reason")
+        model.closed()
+        try check(stage.reader.historyNotice == nil, "The reason is said once")
         await stage.finish()
     }
 

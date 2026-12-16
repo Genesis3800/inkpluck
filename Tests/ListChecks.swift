@@ -15,6 +15,7 @@ enum ListChecks {
         try await checkDragging(directory.appending(path: "dragging"))
         try await checkMovingPins(directory.appending(path: "pins"))
         try await checkStates(directory.appending(path: "states"))
+        try await checkFailedCopy(directory.appending(path: "failed"))
         try await checkBottomBar(directory.appending(path: "bar"))
         try await checkLongList(directory.appending(path: "long"))
     }
@@ -364,6 +365,14 @@ enum ListChecks {
         try await stage.settle()
         try await Task.sleep(for: .milliseconds(300))
         try check(lifted == nil && !model.isDragging, "An item whose button is let go before it is ready stays in its row")
+
+        let again = try await dropped(picture).readObjects(forClasses: [NSURL.self]) as? [URL]
+        guard let copy = again?.first else { throw CheckFailure("No file.") }
+        model.delete(picture.id)
+        let isKept = FileManager.default.fileExists(atPath: copy.path)
+        model.commitDeletion()
+        try check(isKept && !FileManager.default.fileExists(atPath: copy.path),
+                  "Once a dragged picture is deleted for good, the file made for the drag is gone too")
     }
 
     private static func checkMovingPins(_ directory: URL) async throws {
@@ -447,6 +456,22 @@ enum ListChecks {
         try await stage.settle()
         try check(!stage.spoken.contains("Deleted") && stage.rows.contains { $0.id == file.id }, "Undo brings it back")
 
+        let several = ["Rota.txt", "Floor plan.pdf", "Open weekend.txt"].map { directory.appending(path: $0) }
+        for url in several { try Data(count: 400).write(to: url) }
+        stage.clips.add(.files(several), at: .now, limit: 200)
+        await stage.clips.finish()
+        for (file, words) in zip(several, ["1 file missing", "2 files missing"]) {
+            try FileManager.default.removeItem(at: file)
+            stage.model.closed()
+            try await stage.settle()
+            stage.model.opened()
+            try await waitUntil(words, timeout: .seconds(5)) {
+                stage.host.layoutSubtreeIfNeeded()
+                return stage.values.contains(words)
+            }
+        }
+        try check(true, "A row of several files says how many of them are missing")
+
         // Without a history Inkpluck can't see the clipboard either.
         let blocked = try await Stage(directory.appending(path: "blocked"), hasPictures: false)
         defer { blocked.close() }
@@ -457,6 +482,24 @@ enum ListChecks {
         defer { alone.close() }
         try check(alone.spoken.contains("Open Settings, find Paste from Other Apps, and choose Allow for Inkpluck."),
                   "With an empty list it explains what to allow")
+    }
+
+    private static func checkFailedCopy(_ directory: URL) async throws {
+        let stage = try await Stage(directory, pictures: 1)
+        defer { stage.close() }
+        let model = stage.model, picture = try stage.pictureRow().id
+        let image = directory.appending(path: "history/entry-\(picture)/image.png")
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: image.path)
+        model.copyAndClose(picture)
+        try await waitUntil("the failure") { model.reader.historyNotice != nil }
+        try await stage.settle()
+        func says() -> Bool { stage.spoken.contains { $0.hasPrefix("Couldn’t copy this picture.") } }
+        try check(says() && model.copied == nil && stage.closings == 0,
+                  "A picture that can't be copied says why above the bottom bar, and the window stays")
+        model.closed()
+        model.opened()
+        try await stage.settle()
+        try check(!says(), "The line is gone when the window opens again")
     }
 
     private static func checkBottomBar(_ directory: URL) async throws {
