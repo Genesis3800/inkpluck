@@ -101,14 +101,16 @@ final class ClipStore: Sendable {
     // MARK: Changing
 
     /// Saves a copy. A text or files copied before keep their identity and their pin.
-    func add(_ capture: ClipCapture, at date: Date, limit: Int) throws -> (id: UUID, snapshot: Snapshot) {
+    func add(_ capture: ClipCapture, from source: CopySource? = nil, at date: Date, limit: Int) throws -> (id: UUID, snapshot: Snapshot) {
         var contents = Contents(capture, at: date)
+        contents.clip.source = source
         let snapshot = try change { index in
             let digest = contents.text.map(Self.digest), paths = contents.clip.files.map(\.path)
             if let position = index.rows.firstIndex(where: { $0.digest == digest && $0.clip.files.map(\.path) == paths }) {
                 let known = index.rows.remove(at: position).clip
                 var saved = (try? self.contents(of: known.id)) ?? Contents(clip: known, text: contents.text)
                 saved.clip.date = date
+                saved.clip.source = .updated(saved.clip.source, by: source)
                 // A copy without formatting leaves the saved one as it is. Copy as Plain Text makes such a copy too.
                 if contents.rtf != nil || contents.html != nil { (saved.rtf, saved.html) = (contents.rtf, contents.html) }
                 contents = saved

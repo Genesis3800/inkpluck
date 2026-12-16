@@ -31,6 +31,11 @@ final class MemoryDefaults: UserDefaults, @unchecked Sendable {
     override func set(_ value: Int, forKey key: String) { values[key] = value }
 }
 
+/// So that checks can name an app by its identifier alone.
+extension CopySource: ExpressibleByStringLiteral {
+    init(stringLiteral value: String) { self.init(rawValue: value) }
+}
+
 extension NSPasteboard {
     /// The system's unique names come from the clock, so checks that run side by side could share one.
     static func forChecks() -> NSPasteboard { NSPasteboard(name: .init("inkpluck-checks-\(UUID().uuidString)")) }

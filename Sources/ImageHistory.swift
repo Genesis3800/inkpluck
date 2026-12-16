@@ -48,6 +48,7 @@ final class ImageHistory {
         let version: HistoryClipboardVersion
         let date: Date
         let promoteExisting: Bool
+        let source: CopySource?
         let submittedAt: HistoryMoment
     }
 
@@ -82,7 +83,7 @@ final class ImageHistory {
         case repaired(HistoryStore.Snapshot, CheckedContinuation<Void, any Error>)
         case unavailable(any Error)
         case failure(String)
-        case unreadable(URL)
+        case unreadable(URL, CopySource?)
     }
 
     init(store: HistoryStore, pasteboard: NSPasteboard, readers: TextReaders = .system,
@@ -99,14 +100,15 @@ final class ImageHistory {
     }
 
     func start(captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
-               onClip: @escaping (ClipCapture) -> Void = { _ in }, isExcluded: @escaping () -> Bool = { false },
+               onClip: @escaping (ClipCapture, CopySource?) -> Void = { _, _ in }, frontApp: @escaping () -> CopySource? = { nil },
+               isExcluded: @escaping (CopySource) -> Bool = { _ in false },
                entriesChanged: @escaping () -> Void) {
         guard writer == nil else { return }
         // The clipboard counts from the start again after logging in, so a later copy could get the number of an old one.
         if let ignored = try? store.settings().ignoredClipboard, ignored != HistoryClipboardVersion(pasteboard) { try? store.ignore(nil) }
-        let deliver = { [store] (clip: ClipCapture) in
+        let deliver = { [store] (clip: ClipCapture, source: CopySource?) in
             // Another running copy may have paused saving. If that can't be told, nothing is saved.
-            if (try? store.settings().isPaused) == false { onClip(clip) }
+            if (try? store.settings().isPaused) == false { onClip(clip, source) }
         }
         let (stream, input) = AsyncStream<Command>.makeStream()
         let (updates, output) = AsyncStream<Update>.makeStream()
@@ -125,12 +127,12 @@ final class ImageHistory {
                         let decoded = try await ImageImport.decodeKeepingSize(capture.input)
                         if let insertion = try await store.capture(decoded.image, at: capture.date, promoteExisting: capture.promoteExisting,
                                                                    automaticClipboard: capture.version, submittedAt: capture.submittedAt,
-                                                                   pixelsPerPoint: decoded.pixelsPerPoint) {
+                                                                   pixelsPerPoint: decoded.pixelsPerPoint, source: capture.source) {
                             output.yield(.inserted(insertion))
                         }
                     } catch is ImageImport.Failure {
                         // Still a file that was copied. An advertised clipboard image can disappear while being read.
-                        if case .file(let url) = capture.input, capture.promoteExisting { output.yield(.unreadable(url)) }
+                        if case .file(let url) = capture.input, capture.promoteExisting { output.yield(.unreadable(url, capture.source)) }
                     } catch {
                         output.yield(.failure("Couldn’t save the image in history. \(error.localizedDescription)"))
                     }
@@ -231,8 +233,8 @@ final class ImageHistory {
                 case .unavailable(let error):
                     reportUnavailable(error, doing: "load image history")
                     entriesChanged()
-                case .unreadable(let url):
-                    deliver(.files([url]))
+                case .unreadable(let url, let source):
+                    deliver(.files([url]), source)
                 case .failure(let message):
                     if !needsRepair { show(message, from: .capture) }
                     if !isReady { entriesChanged() }
@@ -242,7 +244,7 @@ final class ImageHistory {
         let launchVersion = pasteboard.changeCount
         var lastVersion: Int?
         var lastDate = Date.distantPast
-        let watcher = ClipboardMonitor(pasteboard: pasteboard, onImage: { [pasteboard] version, data in
+        let watcher = ClipboardMonitor(pasteboard: pasteboard, onImage: { [pasteboard] version, data, source in
             var date = Date()
             if version == lastVersion, date <= lastDate {
                 date = Date(timeIntervalSinceReferenceDate: lastDate.timeIntervalSinceReferenceDate.nextUp)
@@ -251,7 +253,7 @@ final class ImageHistory {
             lastDate = date
             let stamp = HistoryClipboardVersion(pasteboard, version: version)
             input.yield(.capture(Capture(input: data, version: stamp, date: date, promoteExisting: version != launchVersion,
-                                         submittedAt: .now)))
+                                         source: source, submittedAt: .now)))
         }, onCopy: { [weak self] skipped in
             self?.skippedFromLastCopy = skipped
         }, onAccessChange: { [weak self] access in self?.access = access },
@@ -260,7 +262,7 @@ final class ImageHistory {
             $0.changeCount == launchVersion ? nil : captureClip($0)
         }, onClip: deliver, onExcluded: { [pasteboard] version in
             input.yield(.ignore(HistoryClipboardVersion(pasteboard, version: version)))
-        }, isExcluded: isExcluded)
+        }, frontApp: frontApp, isExcluded: isExcluded)
         // Read the small preference record before the monitor's first synchronous check.
         // This also permits a launch immediately followed by Quit to flush a new clipboard image.
         do {

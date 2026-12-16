@@ -7,7 +7,7 @@ struct ClipboardRow: View {
     let mouse: ListMouse
     /// The search, as TranscriptIndex prepares it. Empty when there is none.
     let query: String
-    /// 1 to 9 on the rows that ⌘1 to ⌘9 copy, while Command is held.
+    /// 1 to 9 on the rows that ⌘1 to ⌘9 copy.
     let number: Int?
     /// The files as they are now, once that is known.
     @State private var files: [FileState] = []
@@ -30,7 +30,7 @@ struct ClipboardRow: View {
                 Text("Copied")
                 Spacer(minLength: 0)
             } else {
-                RowLabel(item: item, match: match, isMissing: isMissing, isInCloud: isInCloud, isSolid: isSolid)
+                RowLabel(item: item, match: match, isMissing: isMissing, isSolid: isSolid)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .allowsHitTesting(false)
                 trailing
@@ -70,30 +70,23 @@ struct ClipboardRow: View {
     private static let buttonSize: CGFloat = 26
 
     @ViewBuilder private var trailing: some View {
-        if let number {
-            Text(verbatim: "⌘\(number)")
-                .font(.system(size: 11)).padding(.trailing, 6).allowsHitTesting(false)
+        let showsButtons = isHovered || isChosen
+        // A size gives way to the row's buttons.
+        if let note, !showsButtons || isMissing || isChosen {
+            Text(verbatim: note)
+                .font(.system(size: 12)).fixedSize().allowsHitTesting(false)
                 .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(Glass.quietInk))
-        } else {
-            let showsButtons = isHovered || isChosen
-            // A size gives way to the row's buttons.
-            if let note, !showsButtons || isMissing || isChosen {
-                Text(verbatim: note)
-                    .font(.system(size: 12)).fixedSize().allowsHitTesting(false)
-                    .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(Glass.quietInk))
-            }
-            if showsButtons {
-                HStack(spacing: 0) {
-                    ForEach(buttons, id: \.name) { button in
-                        SymbolButton(symbol: button.symbol, name: LocalizedStringKey(button.name), size: Self.buttonSize,
-                                     action: button.run)
-                    }
+        }
+        if showsButtons {
+            HStack(spacing: 0) {
+                ForEach(buttons, id: \.name) { button in
+                    SymbolButton(symbol: button.symbol, name: LocalizedStringKey(button.name), size: Self.buttonSize,
+                                 action: button.run)
                 }
-            } else if item.pin != nil {
-                Image(systemName: "pin.fill")
-                    .font(.system(size: 11)).foregroundStyle(Glass.quietInk)
-                    .frame(width: Self.buttonSize).allowsHitTesting(false)
             }
+        } else {
+            RowMarks(isLink: item.clip?.kind == .link, isPinned: item.pin != nil, number: number, isOpen: isOpen)
+                .allowsHitTesting(false)
         }
     }
 
@@ -117,8 +110,6 @@ struct ClipboardRow: View {
     }
 
     // MARK: Files and matches
-
-    private var isInCloud: Bool { files.contains { if case .inCloud = $0 { true } else { false } } }
 
     private func checkFiles() async {
         guard model.isOpen, item.clip?.kind == .files else { return }
@@ -152,7 +143,7 @@ struct ClipboardRow: View {
     private var spokenState: String {
         // A picture's row says nothing else about what was found in it.
         let found = item.isImage ? match.map { $0.before + $0.words + $0.after } : nil
-        return [isCopied ? "Copied" : nil, found, note, item.pin == nil ? nil : "Pinned"]
+        return [isCopied ? "Copied" : nil, found, note, item.pin == nil ? nil : "Pinned", item.source?.phrase]
             .compactMap(\.self).joined(separator: ", ")
     }
 }
@@ -178,17 +169,17 @@ struct RowLabel: View {
     let item: ClipboardItem
     var match: SearchMatch?
     var isMissing = false
-    var isInCloud = false
     var isSolid = false
 
     var body: some View {
         HStack(spacing: 8) {
+            SourceIcon(source: item.source, isSolid: isSolid)
             switch item {
             case .image(let entry):
                 RowPicture(image: entry.thumbnail)
                 if let match { text(match).lineLimit(2).lineSpacing(1) }
             case .clip(let clip):
-                lead(of: clip)
+                if clip.kind == .color { RowSwatch(text: clip.title) }
                 Group {
                     if let match { text(match) } else { Text(verbatim: clip.rowTitle) }
                 }
@@ -200,30 +191,64 @@ struct RowLabel: View {
         .font(.system(size: 13))
     }
 
-    @ViewBuilder private func lead(of clip: Clip) -> some View {
-        switch clip.kind {
-        case .text: EmptyView()
-        case .link: symbol("link")
-        case .color: RowSwatch(text: clip.title)
-        case .files: symbol(fileSymbol(of: clip))
-        }
-    }
-
-    private func symbol(_ name: String) -> some View {
-        RowSymbol(name: name).foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(Glass.quietInk))
-    }
-
-    private func fileSymbol(of clip: Clip) -> String {
-        if isMissing { return "questionmark.square.dashed" }
-        if isInCloud { return "icloud.and.arrow.down" }
-        if clip.files.count > 1 { return "document.on.document" }
-        return clip.files.first?.isFolder == true ? "folder" : "document"
-    }
-
     private func text(_ match: SearchMatch) -> Text {
         let words = Text(verbatim: match.words).bold()
         let marked = isSolid ? words.underline() : words.foregroundStyle(Glass.match)
         return Text("\(Text(verbatim: match.before))\(marked)\(Text(verbatim: match.after))")
+    }
+}
+
+/// The app that something was copied in, or a cloud for another device.
+private struct SourceIcon: View {
+    let source: CopySource?
+    let isSolid: Bool
+
+    var body: some View {
+        // Without a source the place stays empty, so that the texts line up.
+        ZStack {
+            Color.clear
+            if source == .otherDevice {
+                symbol("icloud")
+            } else if let app = source.map({ AppIdentity.of($0.rawValue) }) {
+                if app.isInstalled { app.icon.resizable().interpolation(.high).scaledToFit() } else { symbol("app.dashed") }
+            }
+        }
+        .frame(width: 20, height: 20).accessibilityHidden(true)
+    }
+
+    private func symbol(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 13))
+            .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(Glass.quietInk))
+    }
+}
+
+/// At the right of a row: a symbol for a link, then the number that copies the row with Command, or a pin. Each has a column
+/// of its own, and they differ in colour as well as in shape, because ⌘ and the link symbol look alike when small.
+private struct RowMarks: View {
+    let isLink: Bool
+    let isPinned: Bool
+    let number: Int?
+    /// On the accent colour of the row in the side pane, both are in the same clear ink.
+    let isOpen: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if isLink {
+                Image(systemName: "link").font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(isOpen ? Glass.quietInk : Glass.link)
+            }
+            // A link's symbol stays in its column on rows without a number.
+            if isLink || isPinned || number != nil {
+                Group {
+                    if let number {
+                        Text(verbatim: "⌘\(number)").monospacedDigit()
+                    } else {
+                        Image(systemName: "pin.fill").opacity(isPinned ? 1 : 0)
+                    }
+                }
+                .font(.system(size: 11)).foregroundStyle(isOpen ? Glass.quietInk : Glass.faintInk).frame(width: 26)
+            }
+        }
     }
 }
 

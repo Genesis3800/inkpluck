@@ -16,6 +16,8 @@ enum PinChecks {
         try await checkReports(directory.appending(path: "reports"))
         try checkMonitor(directory.appending(path: "files"))
         try checkExcludedApps()
+        try checkSources()
+        try await checkSavedSources(directory.appending(path: "sources"))
         try await checkPausesAndRestarts(directory.appending(path: "collect"))
         try await checkOwnCopies(directory.appending(path: "own"))
         try await checkNewLogin(directory.appending(path: "login"))
@@ -430,22 +432,28 @@ enum PinChecks {
         var events: [String] = []
         var reads = 0
         var isExcluded = false
+        var front: CopySource? = "com.apple.Safari"
+        private(set) var sources: [CopySource?] = []
         var whileReading: () -> Void = {}
         private(set) var monitor: ClipboardMonitor!
 
         init() {
-            monitor = ClipboardMonitor(pasteboard: board, onImage: { [unowned self] _, _ in events.append("picture") }, onCopy: { _ in },
+            monitor = ClipboardMonitor(pasteboard: board, onImage: { [unowned self] _, _, source in
+                events.append("picture")
+                sources.append(source)
+            }, onCopy: { _ in },
                                        onAccessChange: { _ in }, captureClip: { [unowned self] board in
                 reads += 1
                 defer { whileReading() }
                 let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
                 return files.isEmpty ? texts(board) : .files(files)
-            }, onClip: { [unowned self] clip in
+            }, onClip: { [unowned self] clip, source in
+                sources.append(source)
                 switch clip {
                 case .text(let text, _, _): events.append(text)
                 case .files(let files): events.append("\(files.count) files")
                 }
-            }, isExcluded: { [unowned self] in isExcluded })
+            }, frontApp: { [unowned self] in isExcluded ? "com.example.secrets" : front }, isExcluded: { $0 == "com.example.secrets" })
         }
 
         /// Checks the clipboard now and returns what that delivered.
@@ -566,22 +574,47 @@ enum PinChecks {
         try check(suspended.isEmpty && collector.check().isEmpty, "A copy from an excluded app during an update stays out afterwards")
     }
 
+    private static func checkSources() throws {
+        let collector = Collector()
+        let board = collector.board
+        defer { board.releaseGlobally() }
+        func source() -> CopySource? {
+            _ = collector.check()
+            return collector.sources.last ?? "none"
+        }
+        copyText("before the launch", to: board)
+        try check(source() == nil, "Nobody knows where a copy from before the launch was made")
+        copyText("Harbour Ferries", to: board)
+        try check(source() == "com.apple.Safari", "A copy comes from the app in front")
+        copyText("Old Quay", to: board)
+        collector.front = "com.apple.mail"
+        try check(source() == "com.apple.Safari", "If that changed since the last check, it comes from the app that was left")
+        try copyPicture(1, to: board)
+        try check(source() == "com.apple.mail", "So does a picture")
+        copyText("Skerry Island", to: board)
+        board.addTypes([.init(CopySource.otherDevice.rawValue)], owner: nil)
+        try check(source() == .otherDevice, "A copy that Universal Clipboard brought comes from another device")
+    }
+
     /// The app's connections, with the texts and files that arrived.
     @MainActor
     private final class Connection {
         private(set) var texts: [String] = []
         private(set) var files: [String] = []
+        private(set) var sources: [CopySource?] = []
         var isExcluded = false
 
         func connect(_ model: PanelModel) {
             model.captureClip = ClipImport.capture(from:)
-            model.onClip = { [unowned self] clip in
+            model.onClip = { [unowned self] clip, source in
+                sources.append(source)
                 switch clip {
                 case .text(let text, _, _): texts.append(text)
                 case .files(let urls): files += urls.map(\.lastPathComponent)
                 }
             }
-            model.isExcluded = { [unowned self] in isExcluded }
+            model.frontApp = { [unowned self] in isExcluded ? "com.example.secrets" : "com.apple.finder" }
+            model.isExcluded = { $0 == "com.example.secrets" }
         }
 
         /// Starts Inkpluck and gives it time to look at the clipboard.
@@ -593,6 +626,28 @@ enum PinChecks {
             try await ReadingChecks.settle(0.5)
             return model
         }
+    }
+
+    private static func checkSavedSources(_ directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        func copied(_ number: Int, from source: CopySource?) async throws -> HistoryEntry? {
+            let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: number)))
+            return try await store.capture(pixels, at: .now, promoteExisting: true, automaticClipboard: nil, submittedAt: .now, source: source)?.entry
+        }
+        func saved() async throws -> [CopySource?] { try await HistoryStore(directory: directory).snapshot().entries.map(\.source) }
+        let first = try await copied(1, from: "com.apple.Safari")
+        var sources = try await saved()
+        try check(first?.source == "com.apple.Safari" && sources == ["com.apple.Safari"], "Where a picture was copied is saved with it")
+        let second = try await copied(2, from: nil)
+        sources = try await saved()
+        try check(sources == [nil, "com.apple.Safari"], "Another picture's source can be unknown")
+        let again = try await copied(1, from: "com.apple.Preview")
+        sources = try await saved()
+        try check(again?.id == first?.id && again?.source == "com.apple.Preview" && sources == ["com.apple.Preview", nil],
+                  "Copied again in another app, it comes from there")
+        if let second, let first { _ = (try store.promote(second.id), try store.promote(first.id)) }
+        sources = try await saved()
+        try check(sources == ["com.apple.Preview", nil], "Copying pictures from the list changes nothing about that")
     }
 
     private static func checkPausesAndRestarts(_ directory: URL) async throws {
@@ -774,7 +829,8 @@ enum PinChecks {
         board.clearContents()
         board.writeObjects([damaged, large, good] as [NSURL])
         try await waitUntil("two files and a picture") { app.files.count == 2 && model.historyEntries.count == 1 }
-        try check(Set(app.files) == ["Paper birds.png", "Poster.tiff"],
+        try check(Set(app.files) == ["Paper birds.png", "Poster.tiff"] && app.sources == ["com.apple.finder", "com.apple.finder"] &&
+                  model.historyEntries[0].source == "com.apple.finder",
                   "Copied later it is kept as a file, as is one that is too large, while the others of the same copy become pictures")
         await model.finishHistory()
 

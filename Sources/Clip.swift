@@ -13,6 +13,8 @@ struct Clip: Identifiable, Codable, Equatable, Sendable {
     var files: [CopiedFile] = []
     /// The place among the pinned items, smallest first. Nil when the item isn't pinned.
     var pin: Double?
+    /// Nil when nobody knows, as for clips saved before this was recorded.
+    var source: CopySource?
 
     /// The title as a row shows it: a link goes without the start that nearly all links share.
     var rowTitle: String { kind == .link ? title.replacing(/^https?:\/\//.ignoresCase(), with: "") : title }
@@ -92,6 +94,12 @@ enum ClipboardItem: Identifiable, Sendable {
         switch self {
         case .image(let entry): entry.pin
         case .clip(let clip): clip.pin
+        }
+    }
+    var source: CopySource? {
+        switch self {
+        case .image(let entry): entry.source
+        case .clip(let clip): clip.source
         }
     }
     var isImage: Bool { if case .image = self { true } else { false } }

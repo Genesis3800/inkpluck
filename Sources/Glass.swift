@@ -6,6 +6,10 @@ import SwiftUI
 struct Glass: ShapeStyle {
     static let ink = Self(light: .hex(0x1b1c20), dark: .hex(0xf3f4f7), lightContrast: .black, darkContrast: .white)
     static let quietInk = Self(light: .hex(0x3b3e48), dark: .hex(0xcfd2dc), lightContrast: .hex(0x24262e), darkContrast: .hex(0xe9ebf2))
+    /// The numbers and pins in the list. They repeat on every row, so they stay behind the texts.
+    static let faintInk = Self(light: .hex(0x5b5f6a), dark: .hex(0x9a9eaa), lightContrast: .hex(0x3b3e48), darkContrast: .hex(0xcfd2dc))
+    /// The symbol of a link, the same blue with every accent colour.
+    static let link = Self(light: .hex(0x1a5fd6), dark: .hex(0x6cabff), lightContrast: .hex(0x0a3f9c), darkContrast: .hex(0xa5ccff))
     static let line = Self(light: .night(0.17), dark: .white.opacity(0.17), lightContrast: .night(0.6), darkContrast: .white.opacity(0.6))
     static let fieldLine = Self(light: .night(0.26), dark: .white.opacity(0.28), lightContrast: .night(0.7), darkContrast: .white.opacity(0.7))
     static let button = Self(light: .night(0.11), dark: .white.opacity(0.15))

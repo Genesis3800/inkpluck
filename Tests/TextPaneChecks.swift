@@ -30,14 +30,17 @@ enum TextPaneChecks {
         func moment(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Date {
             calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute)) ?? .distantPast
         }
-        func line(_ date: Date, pin: Double? = nil, now: Date = moment(2026, 12, 16, 10, 42)) -> String {
-            Clip(id: UUID(), date: date, kind: .text, title: "", pin: pin).copiedLine(now: now, calendar: calendar)
+        func line(_ date: Date, pin: Double? = nil, from source: CopySource? = nil, now: Date = moment(2026, 12, 16, 10, 42)) -> String {
+            Clip(id: UUID(), date: date, kind: .text, title: "", pin: pin).copiedLine(from: source?.phrase, now: now, calendar: calendar)
         }
         try check(line(moment(2026, 12, 16, 10, 31)) == "Copied today at 10:31" && line(moment(2026, 12, 15, 14, 15)) == "Copied yesterday at 14:15",
                   "The bottom line names today and yesterday")
         try check(line(moment(2026, 12, 15, 23, 59), now: moment(2026, 12, 16, 0, 1)) == "Copied yesterday at 23:59",
                   "A copy made two minutes ago, before midnight, was made yesterday")
         try check(line(moment(2026, 12, 13, 12, 38), pin: 1) == "Pinned. Copied on Sunday at 12:38", "Within a week it names the day, after Pinned")
+        try check(line(moment(2026, 12, 16, 10, 31), from: "com.apple.Safari") == "Copied from Safari today at 10:31" &&
+                  line(moment(2026, 12, 13, 12, 38), pin: 1, from: .otherDevice) == "Pinned. Copied from another device on Sunday at 12:38",
+                  "It names the app, or another device")
         try check(line(moment(2026, 12, 9, 9, 10)) == "Copied on 9 December at 09:10", "A week ago it names the date, as the same weekday would mean today")
         try check(line(moment(2025, 12, 3, 9, 10)) == "Copied on 3 December 2025 at 09:10", "A copy from another year names the year")
 

@@ -13,6 +13,7 @@ Every Inkpluck release, newest first.
 
 - Text, links, colours and files now sit beside your pictures in one list. Click one to copy it again.
 - Press ⇧⌘C from any app to open Inkpluck, then type to search everything, including the words in your pictures.
+- See which app each item came from, and press ⌘1 to ⌘9 to copy one of the first nine.
 - Point at a row to see all of it in a side pane. Pictures open in the reader, and so do copied PDFs, page by page.
 - Pin what you use often, drag items into other apps, and save pictures as files.
 - Pause saving at any time, and choose apps whose copies are never saved.

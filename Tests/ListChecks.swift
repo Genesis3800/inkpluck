@@ -254,14 +254,18 @@ enum ListChecks {
         model.query = ""
         try await stage.settle()
 
-        let newest = try stage.row("Can we move"), plain = stage.host.drawing(of: newest)
-        try stage.key(55, "", .command, type: .flagsChanged)
+        func hasMark(_ row: RowMouseView, from left: CGFloat, width: CGFloat) -> Bool {
+            stage.host.hasInk(in: CGRect(x: left < 0 ? row.bounds.maxX + left : left, y: 6, width: width, height: row.bounds.height - 12), of: row)
+        }
+        let link = try stage.row("https://harbour"), colour = try stage.row("#0A2EC4")
+        try check(try ["Can we move", "https://harbour", "Studio lease", "#0A2EC4", "Two ferries", "Booking"].allSatisfy { hasMark(try stage.row($0), from: -34, width: 30) },
+                  "The first nine rows always show their number")
+        try check(hasMark(link, from: -60, width: 22) && !hasMark(colour, from: -60, width: 22), "A link's symbol has a place of its own beside it")
+        try check(!hasMark(colour, from: 8, width: 22), "A row whose app nobody knows keeps the icon's place free")
+        stage.clips.add(.text("#0A2EC4"), from: "com.apple.Safari", at: Date().addingTimeInterval(-4), limit: 200)
         try await stage.settle()
-        let numbered = stage.host.drawing(of: newest)
-        try stage.key(55, "", type: .flagsChanged)
-        try await stage.settle()
-        try check(numbered != plain && stage.host.drawing(of: newest) == plain,
-                  "The row shows its number while Command is held, and only then")
+        try check(hasMark(try stage.row("#0A2EC4"), from: 8, width: 22) && stage.values.contains { $0.contains("from Safari") },
+                  "Otherwise it shows the app's icon, and VoiceOver says the name")
         _ = field.performKeyEquivalent(with: try event(18, .command, "&"))
         try await waitUntil("Command-1") { model.copied == .row(model.recentItems[0].id) }
         try check(stage.board.string(forType: .string) == Stage.message, "Command-1 copies the newest item")
@@ -585,6 +589,15 @@ extension NSView {
         guard let bitmap = bitmapImageRepForCachingDisplay(in: frame) else { return nil }
         cacheDisplay(in: frame, to: bitmap)
         return bitmap.tiffRepresentation
+    }
+
+    /// Whether anything is drawn in an area of a part of this view, going by whether all of it has one colour.
+    func hasInk(in area: CGRect, of part: NSView) -> Bool {
+        let frame = part.convert(area, to: self)
+        guard let bitmap = bitmapImageRepForCachingDisplay(in: frame) else { return false }
+        cacheDisplay(in: frame, to: bitmap)
+        let first = bitmap.colorAt(x: 0, y: 0)
+        return (0..<bitmap.pixelsWide).contains { x in (0..<bitmap.pixelsHigh).contains { bitmap.colorAt(x: x, y: $0) != first } }
     }
 }
 

@@ -776,7 +776,7 @@ enum ClipboardModelChecks {
         let stage = try await Stage(root)
         let model = stage.model, clips = stage.clips
         stage.reader.captureClip = ClipImport.capture(from:)
-        stage.reader.onClip = { if case .text(let text, _, _) = $0 { clips.copied(text, at: 1) } }
+        stage.reader.onClip = { clip, _ in if case .text(let text, _, _) = clip { clips.copied(text, at: 1) } }
         try await stage.open()
         let item = NSPasteboardItem()
         item.setString("Old Quay at 08:15", forType: .string)
@@ -791,7 +791,7 @@ enum ClipboardModelChecks {
         var arrived = 0
         let restarted = PinChecks.makeModel(root, stage.board)
         restarted.captureClip = ClipImport.capture(from:)
-        restarted.onClip = { _ in arrived += 1 }
+        restarted.onClip = { _, _ in arrived += 1 }
         restarted.startHistory()
         try await waitUntil("restart") { restarted.historySettingsReady }
         try await ReadingChecks.settle(0.5)

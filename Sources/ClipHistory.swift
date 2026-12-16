@@ -37,9 +37,9 @@ class ClipHistory {
 
     /// Saves what was copied. The same thing copied again moves to the top instead of appearing twice. Beyond `limit` the
     /// oldest clips that aren't pinned go.
-    func add(_ capture: ClipCapture, at date: Date, limit: Int) {
+    func add(_ capture: ClipCapture, from source: CopySource? = nil, at date: Date, limit: Int) {
         publish("save what you copied") {
-            let (id, snapshot) = try store.add(capture, at: date, limit: limit)
+            let (id, snapshot) = try store.add(capture, from: source, at: date, limit: limit)
             if case .files(let urls) = capture { keepAccess(to: urls, for: id) }
             return snapshot
         }

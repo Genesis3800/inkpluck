@@ -14,23 +14,27 @@ final class ClipboardMonitor {
     private static let batchLimit = 5
 
     private let pasteboard: NSPasteboard
-    private let onImage: (Int, ImageImport.Input) -> Void
+    private let onImage: (Int, ImageImport.Input, CopySource?) -> Void
     private let onCopy: (_ skipped: Int) -> Void
     private let onAccessChange: (NSPasteboard.AccessBehavior) -> Void
     /// Reads a copied text or files.
     private let captureClip: (NSPasteboard) -> ClipCapture?
-    private let onClip: (ClipCapture) -> Void
+    private let onClip: (ClipCapture, CopySource?) -> Void
     /// A copy from an excluded app, which the next launch mustn't save either.
     private let onExcluded: (Int) -> Void
-    /// Whether the app in front is one whose copies are never saved.
-    private let isExcluded: () -> Bool
+    /// The app in front. macOS doesn't tell which app copied something.
+    private let frontApp: () -> CopySource?
+    /// Whether copies from this app are never saved.
+    private let isExcluded: (CopySource) -> Bool
     private var polling: Task<Void, Never>?
     private var previousAccess: NSPasteboard.AccessBehavior?
     private var seenVersion: Int?
     private var examinedVersion: Int?
     /// The copy that was delivered, or left out because of the app it came from. It is never read again.
     private(set) var settled: Int?
-    private var wasExcluded = false
+    private var lastFrontApp: CopySource?
+    /// The app that is taken for the one that made the copy on the clipboard.
+    private var source: CopySource?
     private var checking = false
     var paused = false
     var suspendedForUpdate = false
@@ -39,13 +43,14 @@ final class ClipboardMonitor {
 
     init(
         pasteboard: NSPasteboard,
-        onImage: @escaping (Int, ImageImport.Input) -> Void,
+        onImage: @escaping (Int, ImageImport.Input, CopySource?) -> Void,
         onCopy: @escaping (_ skipped: Int) -> Void,
         onAccessChange: @escaping (NSPasteboard.AccessBehavior) -> Void,
         captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
-        onClip: @escaping (ClipCapture) -> Void = { _ in },
+        onClip: @escaping (ClipCapture, CopySource?) -> Void = { _, _ in },
         onExcluded: @escaping (Int) -> Void = { _ in },
-        isExcluded: @escaping () -> Bool = { false }
+        frontApp: @escaping () -> CopySource? = { nil },
+        isExcluded: @escaping (CopySource) -> Bool = { _ in false }
     ) {
         self.pasteboard = pasteboard
         self.onImage = onImage
@@ -54,6 +59,7 @@ final class ClipboardMonitor {
         self.captureClip = captureClip
         self.onClip = onClip
         self.onExcluded = onExcluded
+        self.frontApp = frontApp
         self.isExcluded = isExcluded
     }
 
@@ -79,12 +85,15 @@ final class ClipboardMonitor {
         checking = true
         defer { checking = false }
         let version = pasteboard.changeCount
-        let isExcluded = isExcluded()
-        defer { wasExcluded = isExcluded }
+        let frontApp = frontApp()
+        defer { lastFrontApp = frontApp }
         if version != seenVersion {
+            // The app that copied was in front at the last check, or it is now. It may not be once the copy can be read.
+            let apps = [lastFrontApp, frontApp].compactMap(\.self)
+            // Of a copy from before the launch, nobody knows.
+            source = seenVersion == nil ? nil : apps.first
             seenVersion = version
-            // The app that copied is in front now, or it was at the last check. It may not be once the copy can be read.
-            if isExcluded || wasExcluded { settled = version; onExcluded(version) }
+            if apps.contains(where: isExcluded) { settled = version; onExcluded(version) }
         }
         guard !suspendedForUpdate else { return }
         let access = pasteboard.accessBehavior
@@ -109,9 +118,11 @@ final class ClipboardMonitor {
         guard pasteboard.changeCount == version, !ImageImport.isPrivate(pasteboard) else { return }
         settled = version
         onCopy(skipped)
-        if let clip { onClip(clip) }
+        let isRemote = pasteboard.types?.contains { $0.rawValue == CopySource.otherDevice.rawValue } == true
+        let source = isRemote ? .otherDevice : source
+        if let clip { onClip(clip, source) }
         // History puts new captures at the top. Deliver the first copied item last.
-        for input in inputs.reversed() { onImage(version, input) }
+        for input in inputs.reversed() { onImage(version, input, source) }
     }
 
     func requestAccess() {

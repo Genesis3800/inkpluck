@@ -13,6 +13,8 @@ struct HistoryEntry: Identifiable, Sendable {
     var byteCount: Int64 = 0
     /// The place among the pinned items, smallest first. Nil when the image isn't pinned.
     var pin: Double?
+    /// Nil when nobody knows, as for images saved by 1.0.0.
+    var source: CopySource?
 }
 
 struct SelectedFragment: Codable, Identifiable, Sendable {
@@ -174,8 +176,9 @@ final class HistoryStore: Sendable {
         let id: UUID
         var date: Date
         let fingerprint: String
-        /// Added after 1.0.0, which ignores it and leaves it out when it rewrites the index.
+        /// Added after 1.0.0, which ignores both and leaves them out when it rewrites the index.
         var pin: Double?
+        var source: CopySource?
     }
 
     private struct Index: Codable {
@@ -290,7 +293,7 @@ final class HistoryStore: Sendable {
                 try zip(index.entries, loaded).map { record, image in
                     let bytes = try image.imageBytes + fileSize(atPath: image.draftPath) + fileSize(atPath: image.readingPath)
                     return HistoryEntry(id: record.id, date: record.date, thumbnail: image.preview, byteCount: bytes,
-                                        pin: record.pin)
+                                        pin: record.pin, source: record.source)
                 }
             }
             var entries = try readDraftSizes()
@@ -337,14 +340,14 @@ final class HistoryStore: Sendable {
     @concurrent
     func capture(_ pixels: CGImage, at date: Date, promoteExisting: Bool,
                  automaticClipboard: HistoryClipboardVersion?, submittedAt: HistoryMoment,
-                 pixelsPerPoint: Double = 1) async throws -> Insertion? {
+                 pixelsPerPoint: Double = 1, source: CopySource? = nil) async throws -> Insertion? {
         try Task.checkCancellation()
         let fingerprint = try Self.fingerprint(pixels)
         let promotionDate = promoteExisting ? date : nil
         let duplicate = try withIndexLock {
             var index = try readIndex()
             guard accepts(index.settings, automaticClipboard, submittedAt) else { return (false, nil as HistoryEntry?) }
-            let existing = try existingEntry(fingerprint, promotingTo: promotionDate, index: &index)
+            let existing = try existingEntry(fingerprint, promotingTo: promotionDate, from: source, index: &index)
             return (existing != nil || index.unpinned.count <= HistorySettings.imageLimits.upperBound, existing)
         }
         guard duplicate.0 else { return nil }
@@ -365,12 +368,12 @@ final class HistoryStore: Sendable {
             try Task.checkCancellation()
             var index = try readIndex()
             guard accepts(index.settings, automaticClipboard, submittedAt) else { return nil }
-            if let duplicate = try existingEntry(fingerprint, promotingTo: promotionDate, index: &index) {
+            if let duplicate = try existingEntry(fingerprint, promotingTo: promotionDate, from: source, index: &index) {
                 return Insertion(entry: duplicate)
             }
             // An oversized archive from an earlier build stays intact until the user approves a trim.
             guard index.unpinned.count <= HistorySettings.imageLimits.upperBound else { return nil }
-            let record = Record(id: UUID(), date: date, fingerprint: fingerprint)
+            let record = Record(id: UUID(), date: date, fingerprint: fingerprint, source: source)
             index.entries.append(record)
             index.sortByRecency()
             let evicted = Set(index.unpinned.dropFirst(index.settings.limit).map(\.id))
@@ -408,7 +411,7 @@ final class HistoryStore: Sendable {
         if let version = try? fileVersion(of: thumbnailURL(record.id)) {
             cachedThumbnails.withLock { $0[record.id] = CachedThumbnail(version: version, image: thumbnail) }
         }
-        let entry = HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: bytes)
+        let entry = HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: bytes, source: record.source)
         return Insertion(entry: entry, evicted: evicted)
     }
 
@@ -999,22 +1002,25 @@ final class HistoryStore: Sendable {
         try JSONEncoder().encode(index).write(to: indexURL, options: .atomic)
     }
 
-    private func existingEntry(_ fingerprint: String, promotingTo date: Date?, index: inout Index) throws -> HistoryEntry? {
+    private func existingEntry(_ fingerprint: String, promotingTo date: Date?, from source: CopySource?,
+                               index: inout Index) throws -> HistoryEntry? {
         guard let position = index.entries.firstIndex(where: { $0.fingerprint == fingerprint }) else { return nil }
-        return try entry(at: position, promotingTo: date, index: &index)
+        return try entry(at: position, promotingTo: date, from: source, index: &index)
     }
 
-    private func entry(at position: Int, promotingTo date: Date?, index: inout Index) throws -> HistoryEntry {
+    private func entry(at position: Int, promotingTo date: Date?, from source: CopySource? = nil,
+                       index: inout Index) throws -> HistoryEntry {
         var record = index.entries[position]
         let thumbnail = try storedThumbnail(for: record.id)
         if let date, date > record.date {
             record.date = date
+            record.source = .updated(record.source, by: source)
             index.entries[position] = record
             index.sortByRecency()
             try writeIndex(index)
         }
         return HistoryEntry(id: record.id, date: record.date, thumbnail: thumbnail, byteCount: try byteCount(for: record.id),
-                            pin: record.pin)
+                            pin: record.pin, source: record.source)
     }
 
     // Separate app launches and store instances can share the directory. Only short filesystem

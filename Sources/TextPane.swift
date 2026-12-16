@@ -22,7 +22,7 @@ struct TextPane: View {
             .background(Glass.firm)
             // Below a short text the pane stays clear, so the apps behind it show.
             Spacer(minLength: 0)
-            Text(clip.copiedLine())
+            Text(clip.copiedLine(from: clip.source?.phrase))
                 .font(.system(size: 12)).foregroundStyle(Glass.quietInk).lineLimit(1)
                 .padding(.horizontal, 22)
                 .frame(maxWidth: .infinity, minHeight: PanelMetrics.barHeight, maxHeight: PanelMetrics.barHeight, alignment: .leading)
@@ -73,8 +73,8 @@ struct TextPane: View {
 }
 
 extension Clip {
-    /// When it was copied, such as "Pinned. Copied on Sunday at 12:38".
-    func copiedLine(now: Date = .now, calendar: Calendar = .current) -> String {
+    /// Where and when it was copied, such as "Pinned. Copied from Safari on Sunday at 12:38".
+    func copiedLine(from source: String? = nil, now: Date = .now, calendar: Calendar = .current) -> String {
         let style = Date.FormatStyle(locale: calendar.locale ?? .current, calendar: calendar, timeZone: calendar.timeZone)
         let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0
         let monthAndDay = style.day().month(.wide)
@@ -84,7 +84,7 @@ extension Clip {
         case 2...6: "on " + date.formatted(style.weekday(.wide))
         default: "on " + date.formatted(calendar.isDate(date, equalTo: now, toGranularity: .year) ? monthAndDay : monthAndDay.year())
         }
-        return (pin == nil ? "" : "Pinned. ") + "Copied \(day) at " + date.formatted(style.hour().minute())
+        return (pin == nil ? "" : "Pinned. ") + "Copied \(source.map { $0 + " " } ?? "")\(day) at " + date.formatted(style.hour().minute())
     }
 }
 

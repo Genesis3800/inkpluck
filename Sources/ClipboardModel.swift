@@ -285,6 +285,8 @@ final class ClipboardModel {
 
     func closed() {
         guard isOpen else { return }
+        // What was copied in the window right before it closes was still copied in Inkpluck.
+        reader.checkClipboard()
         for watcher in watchers { watcher.cancel() }
         watchers = []
         feedback?.cancel()

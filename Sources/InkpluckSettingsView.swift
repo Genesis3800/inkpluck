@@ -441,7 +441,7 @@ struct PrivacySettingsView: View {
         SettingsCard {
             SettingsLabel("Don’t save copies from these apps",
                           note: preferences.excludedApps.isEmpty ? Text("No apps. Inkpluck saves copies from all of them.") : nil)
-            ForEach(preferences.excludedApps.map(ExcludedApp.init)) { app in
+            ForEach(preferences.excludedApps.map(AppIdentity.of)) { app in
                 HStack(spacing: 10) {
                     app.icon.resizable().scaledToFit().frame(width: 20, height: 20).accessibilityHidden(true)
                     Text(verbatim: app.name).frame(maxWidth: .infinity, alignment: .leading)
@@ -457,28 +457,6 @@ struct PrivacySettingsView: View {
                 }
                 .fileDialogDefaultDirectory(.applicationDirectory)
                 .fileDialogConfirmationLabel("Add")
-        }
-    }
-}
-
-/// An app whose copies aren't saved, as Privacy shows it.
-struct ExcludedApp: Identifiable {
-    /// The bundle identifier.
-    let id: String
-    let name: String
-    let icon: Image
-
-    /// An app that isn't installed goes by the last part of its identifier.
-    @MainActor
-    init(_ id: String) {
-        self.id = id
-        if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-            let name = FileManager.default.displayName(atPath: app.path)
-            self.name = name.hasSuffix(".app") ? String(name.dropLast(4)) : name
-            icon = Image(nsImage: NSWorkspace.shared.icon(forFile: app.path))
-        } else {
-            name = (id.split(separator: ".").last.map(String.init) ?? id).capitalized
-            icon = Image(systemName: "app.dashed")
         }
     }
 }

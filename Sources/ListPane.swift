@@ -8,7 +8,6 @@ struct ListPane: View {
     /// The side of the list the pane opens on.
     let paneEdge: HorizontalEdge
     @State private var mouse: ListMouse
-    @State private var holdsCommand = false
     @State private var hasDeleted = false
 
     init(model: ClipboardModel, actions: WindowActions = WindowActions(), paneEdge: HorizontalEdge = .trailing) {
@@ -38,7 +37,6 @@ struct ListPane: View {
         .background(Glass.firm)
         .onChange(of: paneEdge, initial: true) { mouse.paneEdge = paneEdge }
         .onChange(of: model.isOpen) {
-            holdsCommand = false
             hasDeleted = false
             mouse.reset()
         }
@@ -61,7 +59,7 @@ struct ListPane: View {
 
     private var header: some View {
         VStack(spacing: 8) {
-            SearchBar(model: model, paneEdge: paneEdge, holdsCommand: $holdsCommand)
+            SearchBar(model: model, paneEdge: paneEdge)
             if showsTabs { SearchTabs(model: model).padding(.leading, 2) }
         }
         .padding([.horizontal, .top], 8)
@@ -91,7 +89,7 @@ struct ListPane: View {
 
     private var rows: some View {
         let query = TranscriptIndex.normalize(model.query)
-        let numbers = holdsCommand ? model.numberedRows : []
+        let numbers = model.numberedRows
         let entries = entries
         return ScrollViewReader { scroll in
             ScrollView {

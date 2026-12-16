@@ -60,10 +60,12 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
         PictureFile.removeTemporary()
         model.closeWindow = { [panel] in panel.close() }
         reader.captureClip = ClipImport.capture(from:)
-        reader.onClip = { [clips, preferences] in clips.add($0, at: Date(), limit: preferences.textLimit) }
-        reader.isExcluded = { [preferences] in
-            NSWorkspace.shared.frontmostApplication?.bundleIdentifier.map(preferences.excludedApps.contains) == true
+        reader.onClip = { [clips, preferences] in clips.add($0, from: $1, at: Date(), limit: preferences.textLimit) }
+        // The window doesn't make Inkpluck the app in front, but while it is open, copies come from there.
+        reader.frontApp = { [model] in
+            model.isOpen ? .inkpluck : NSWorkspace.shared.frontmostApplication?.bundleIdentifier.map(CopySource.init)
         }
+        reader.isExcluded = { [preferences] in preferences.excludedApps.contains($0.rawValue) }
         clips.start()
         reader.startHistory()
         #if DEBUG || INKPLUCK_DIRECT_DOWNLOAD
@@ -72,6 +74,11 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
         updates?.start()
         #endif
         _ = statusItem
+        // The window never has to wait for an app's icon.
+        observing { [reader, clips] in
+            let sources = Set(clips.clips.compactMap(\.source) + reader.historyEntries.compactMap(\.source))
+            for source in sources { _ = AppIdentity.of(source.rawValue) }
+        }
         observing { [hotKey, preferences] in hotKey.register(preferences.isTypingShortcut ? nil : preferences.shortcut) }
     }
 

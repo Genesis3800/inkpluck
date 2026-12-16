@@ -127,8 +127,8 @@ enum PreferenceChecks {
 
     private static func checkExcludedApps(directory: URL) async throws {
         let finderName = FileManager.default.displayName(atPath: "/System/Applications/Passwords.app").replacing(".app", with: "")
-        try check(ExcludedApp("com.apple.Passwords").name == finderName &&
-                  ExcludedApp("com.example.1password").name == "1Password",
+        try check(AppIdentity.of("com.apple.Passwords").name == finderName &&
+                  AppIdentity.of("com.example.1password").name == "1Password",
                   "Apps go by their name in Finder, or by the end of their identifier when they aren't installed")
         let app = directory.appending(path: "Ledger.app/Contents")
         try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
@@ -150,7 +150,7 @@ enum PreferenceChecks {
         }
         try await remove("Desk")
         try check(preferences.excludedApps == Preferences.usualExcludedApps, "Remove takes one app off the list")
-        for id in Preferences.usualExcludedApps { try await remove(ExcludedApp(id).name) }
+        for id in Preferences.usualExcludedApps { try await remove(AppIdentity.of(id).name) }
         try await waitUntil("the empty list's line") {
             texts(in: window.host).contains("No apps. Inkpluck saves copies from all of them.")
         }

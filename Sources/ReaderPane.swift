@@ -83,7 +83,7 @@ struct ReaderHeader: View {
         if let clip = item.clip {
             return clip.files.first?.byteCount?.formatted(.byteCount(style: .file)) ?? ""
         }
-        return Self.time(of: item.date)
+        return [item.source?.phrase, Self.time(of: item.date)].compactMap(\.self).joined(separator: ", ")
     }
 
     /// A Retina capture has two pixels per point, and one of a whole ordinary screen has that screen's size.

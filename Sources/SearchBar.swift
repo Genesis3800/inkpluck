@@ -6,13 +6,12 @@ import SwiftUI
 struct SearchBar: View {
     let model: ClipboardModel
     let paneEdge: HorizontalEdge
-    @Binding var holdsCommand: Bool
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").font(.system(size: 14, weight: .medium)).frame(width: 16)
                 .accessibilityHidden(true)
-            SearchField(model: model, holdsCommand: $holdsCommand)
+            SearchField(model: model)
             HStack(spacing: 0) {
                 if !model.query.isEmpty {
                     SymbolButton(symbol: "xmark", name: "Clear search", symbolSize: 11) { model.query = "" }
@@ -54,15 +53,12 @@ struct SearchTabs: View {
 /// AppKit's text field, because the window's own keys have to be seen before the text does something with them.
 struct SearchField: NSViewRepresentable {
     let model: ClipboardModel
-    @Binding var holdsCommand: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator(model) }
 
     func makeNSView(context: Context) -> SearchTextField {
         let field = SearchTextField(model)
         field.delegate = context.coordinator
-        // The keyboard can move while a view is being updated.
-        field.editor.commandChanged = { isHeld in Task { holdsCommand = isHeld } }
         return field
     }
 
@@ -187,7 +183,6 @@ private final class SearchCell: NSTextFieldCell {
 /// The text view the search is typed in. It searches for exactly what was typed, so nothing corrects it.
 private final class SearchEditor: NSTextView {
     var press: (ClipboardModel.Key, _ isRepeat: Bool) -> Bool = { _, _ in false }
-    var commandChanged: (Bool) -> Void = { _ in }
 
     convenience init() {
         self.init(frame: .zero)
@@ -206,17 +201,6 @@ private final class SearchEditor: NSTextView {
         // An input method that is composing text keeps its keys.
         if !hasMarkedText(), let key = ClipboardModel.Key(event), press(key, event.isARepeat) { return }
         super.keyDown(with: event)
-    }
-
-    override func flagsChanged(with event: NSEvent) {
-        commandChanged(event.modifierFlags.contains(.command))
-        super.flagsChanged(with: event)
-    }
-
-    /// The key can be let go elsewhere, as after a Command-click in the picture.
-    override func resignFirstResponder() -> Bool {
-        commandChanged(false)
-        return super.resignFirstResponder()
     }
 }
 

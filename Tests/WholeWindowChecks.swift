@@ -36,7 +36,6 @@ enum WholeWindowChecks {
         try await checkTab(directory.appending(path: "tab"))
         try await checkShowText(directory.appending(path: "text"))
         try await checkScrolling(directory.appending(path: "scrolling"))
-        try await checkNumbers(directory.appending(path: "numbers"))
         try await checkDeleting(directory.appending(path: "deleting"))
         try await checkHeldKeys(directory.appending(path: "held"))
         try await checkPlaceInList(directory.appending(path: "place"))
@@ -324,25 +323,6 @@ enum WholeWindowChecks {
     }
 
     // MARK: The list
-
-    private static func checkNumbers(_ directory: URL) async throws {
-        let stage = try await open(directory)
-        let id = try await stage.copy(.text("Harbour Ferries"))
-        func look(holdingCommand: Bool? = nil) async throws -> Data? {
-            if let holdingCommand {
-                stage.panel.sendEvent(try ListChecks.event(UInt16(kVK_Command), holdingCommand ? .command : [], "", window: stage.panel.windowNumber,
-                                                           type: .flagsChanged))
-            }
-            try await stage.settle()
-            return stage.host.drawing(of: try stage.row(id))
-        }
-        let plain = try await look(), numbered = try await look(holdingCommand: true)
-        // As ⇧⌘C closes it. The search never hears that ⌘ is let go.
-        try await stage.reopen()
-        let reopened = try await look(), again = try await look(holdingCommand: true)
-        try check(numbered != plain && reopened == plain && again == numbered,
-                  "The numbers show the first time ⌘ is held, also after the window was closed with ⌘ down")
-    }
 
     private static func checkDeleting(_ directory: URL) async throws {
         let stage = try await open(directory, [try ReaderPictures.ferries()])
