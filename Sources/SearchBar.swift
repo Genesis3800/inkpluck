@@ -72,8 +72,8 @@ struct SearchField: NSViewRepresentable {
             .font: SearchTextField.textFont, .foregroundColor: NSColor(Glass.quietInk.resolve(in: context.environment))
         ])
         if field.stringValue != model.query { field.stringValue = model.query }
-        field.keyboard = .init(isOpen: model.isOpen, isInReader: model.readerHasKeyboard, shown: model.shown,
-                               editing: model.editing)
+        field.keyboard = .init(isOpen: model.isOpen, isInReader: model.readerHasKeyboard, showsCells: model.reader.picked == .cells,
+                               shown: model.shown, editing: model.editing)
     }
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
@@ -95,6 +95,8 @@ final class SearchTextField: NSTextField {
     struct Keyboard: Equatable {
         var isOpen = false
         var isInReader = false
+        /// Cells take the place of the text box, or the box theirs. What goes had the keyboard if the user was typing there.
+        var showsCells = false
         var shown: UUID?
         var editing: UUID?
     }

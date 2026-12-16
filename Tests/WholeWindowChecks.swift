@@ -93,6 +93,17 @@ enum WholeWindowChecks {
         try await stage.type("9")
         try check(stage.reader.tableCellText(row: 1, column: 1) == "9" && stage.model.query.isEmpty && stage.model.shown == stage.ids[0],
                   "After a drag across cells, the first click in a cell does the same (pane on the \(side))")
+
+        // The cells and the text box take turns, and each goes with the keyboard in it.
+        try await stage.key(kVK_Escape, [], "\u{1b}")
+        try await stage.settle()
+        try check(stage.reader.picked == .nothing && stage.searchHasKeyboard,
+                  "Esc in a cell clears the cells, and the search has the keyboard again (pane on the \(side))")
+        try await stage.clickText(stage.box)
+        try await stage.press("selectTable")
+        try await stage.settle()
+        try check(stage.reader.picked == .cells && stage.searchHasKeyboard,
+                  "So it has when cells take the place of the text box (pane on the \(side))")
     }
 
     private static func checkSelectedWords(_ directory: URL, _ side: PanelLayout.Side) async throws {
