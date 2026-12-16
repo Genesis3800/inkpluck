@@ -228,6 +228,7 @@ struct FragmentCopyChecks {
         // Each line reaches the mode's log at once, also when the output goes to a file and the mode then crashes.
         setvbuf(stdout, nil, _IOLBF, 0)
         NSApplication.shared.setActivationPolicy(.prohibited)
+        KeyboardGuard.start()
         if CommandLine.arguments.count == 4 {
             PictureFile.folder = URL(fileURLWithPath: CommandLine.arguments[2]).appending(path: "Dragged Picture", directoryHint: .isDirectory)
         }

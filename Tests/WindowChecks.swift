@@ -141,7 +141,7 @@ enum WindowChecks {
         let panel = ClipboardPanel(model: model)
         defer { panel.close() }
         model.closeWindow = { [weak panel] in panel?.close() }
-        try check(panel.styleMask.contains(.nonactivatingPanel) && panel.canBecomeKey && !panel.isOpaque
+        try check(panel.styleMask.contains(.nonactivatingPanel) && KeyboardGuard.takesKeyboard(panel) && !panel.isOpaque
                   && panel.collectionBehavior.isSuperset(of: [.canJoinAllSpaces, .fullScreenAuxiliary]),
                   "The window takes the keyboard without activating Inkpluck, on every space and over full-screen apps")
 
