@@ -126,6 +126,7 @@ final class SearchTextField: NSTextField {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        (window as? ClipboardPanel)?.searchField = self
         takeKeyboard()
     }
 

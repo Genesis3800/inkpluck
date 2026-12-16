@@ -82,7 +82,7 @@ enum PinChecks {
     // MARK: Pins
 
     private static func checkLimits(_ directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let ids = try await seed(4, in: directory)
         let store = HistoryStore(directory: directory)
@@ -138,7 +138,7 @@ enum PinChecks {
     }
 
     private static func checkLargestLimit(_ directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: 0)))
         let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 501, limit: 499)
@@ -160,7 +160,7 @@ enum PinChecks {
     }
 
     private static func checkTwoStores(_ directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let ids = try await seed(2, in: directory)
         let model = try await started(directory, board)
@@ -235,7 +235,7 @@ enum PinChecks {
     // MARK: Copying, saving and deleting
 
     private static func checkCopyPicture(_ directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let ids = try await seed(3, in: directory)
         let store = HistoryStore(directory: directory)
@@ -288,7 +288,7 @@ enum PinChecks {
     }
 
     private static func checkSavingAndText(_ directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let ids = try await seed(2, in: directory)
         let store = HistoryStore(directory: directory)
@@ -313,7 +313,7 @@ enum PinChecks {
     }
 
     private static func checkRemoval(_ directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         var ids = try await seed(5, in: directory)
         let model = try await started(directory, board)
@@ -355,7 +355,7 @@ enum PinChecks {
     /// What a monitor delivered from its own clipboard.
     @MainActor
     private final class Collector {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         var events: [String] = []
         var reads = 0
         var isExcluded = false
@@ -369,7 +369,7 @@ enum PinChecks {
                 defer { whileReading() }
                 let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
                 return files.isEmpty ? texts(board) : .files(files)
-            }, onClip: { [unowned self] clip, _ in
+            }, onClip: { [unowned self] _, clip in
                 switch clip {
                 case .text(let text, _, _): events.append(text)
                 case .files(let files): events.append("\(files.count) files")
@@ -492,21 +492,21 @@ enum PinChecks {
     @MainActor
     private final class Connection {
         private(set) var texts: [String] = []
-        private(set) var dates: [Date] = []
+        private(set) var isNew: [Bool] = []
         var isExcluded = false
 
         func connect(_ model: PanelModel) {
             model.captureClip = { PinChecks.texts($0) }
-            model.onClip = { [unowned self] clip, date in
+            model.onClip = { [unowned self] clip, isNew in
                 if case .text(let text, _, _) = clip { texts.append(text) }
-                dates.append(date)
+                self.isNew.append(isNew)
             }
             model.isExcluded = { [unowned self] in isExcluded }
         }
     }
 
     private static func checkPausesAndRestarts(_ directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let app = Connection()
         copyText("before launch", to: board)
@@ -522,8 +522,8 @@ enum PinChecks {
         try await ReadingChecks.settle(0.5)
         copyText("after resuming", to: board)
         try await waitUntil("text after resuming") { app.texts.last == "after resuming" }
-        try check(app.texts == ["before launch", "after resuming"] && app.dates[1].timeIntervalSinceNow > -5,
-                  "Texts copied while paused stay out after resuming")
+        try check(app.texts == ["before launch", "after resuming"] && app.isNew == [false, true],
+                  "Texts copied while paused stay out after resuming, and only the one from before the launch isn't new")
 
         let picture = try await collect(0, in: model, from: board)
         copyText("cleared", to: board)
@@ -569,7 +569,7 @@ enum PinChecks {
     }
 
     private static func checkOwnCopies(_ directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let ids = try await seed(2, in: directory)
         let app = Connection()

@@ -35,11 +35,11 @@ class ClipHistory {
         }
     }
 
-    /// Saves what was copied. The same thing copied again moves to the top instead of appearing twice. Beyond `limit` the
-    /// oldest clips that aren't pinned go.
-    func add(_ capture: ClipCapture, at date: Date, limit: Int) {
+    /// Saves what was copied. The same thing copied again moves to the top instead of appearing twice, unless it is only what
+    /// the clipboard already held when Inkpluck opened. Beyond `limit` the oldest clips that aren't pinned go.
+    func add(_ capture: ClipCapture, at date: Date, limit: Int, isNew: Bool = true) {
         publish("save what you copied") {
-            let (id, snapshot) = try store.add(capture, at: date, limit: limit)
+            let (id, snapshot) = try store.add(capture, at: date, limit: limit, isNew: isNew)
             if case .files(let urls) = capture { keepAccess(to: urls, for: id) }
             return snapshot
         }
@@ -78,16 +78,21 @@ class ClipHistory {
             pasteboard.clearContents()
             return pasteboard.writeObjects(urls as [NSURL])
         }
-        guard let contents = try? store.contents(of: id), let text = contents.text else { return false }
-        let item = NSPasteboardItem()
-        item.setString(text, forType: .string)
-        if !plain {
-            if let rtf = contents.rtf { item.setData(rtf, forType: .rtf) }
-            if let html = contents.html { item.setData(html, forType: .html) }
-            if kind == .link, let address = ClipKind.webAddress(text) { item.setString(address.absoluteString, forType: .URL) }
-        }
+        guard let item = pasteboardItem(for: id, plain: plain) else { return false }
         pasteboard.clearContents()
         return pasteboard.writeObjects([item])
+    }
+
+    /// A text, link or colour as other apps receive it, by pasting or dragging. Nil for files.
+    func pasteboardItem(for id: UUID, plain: Bool = false) -> NSPasteboardItem? {
+        guard let contents = try? store.contents(of: id), let text = contents.text else { return nil }
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        guard !plain else { return item }
+        if let rtf = contents.rtf { item.setData(rtf, forType: .rtf) }
+        if let html = contents.html { item.setData(html, forType: .html) }
+        if contents.clip.kind == .link, let address = ClipKind.webAddress(text) { item.setString(address.absoluteString, forType: .URL) }
+        return item
     }
 
     /// The whole text, or nil for files.

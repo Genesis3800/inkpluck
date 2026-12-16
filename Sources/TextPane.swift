@@ -5,7 +5,6 @@ import SwiftUI
 struct TextPane: View {
     let model: ClipboardModel
     let clip: Clip
-    var pasteboard = NSPasteboard.general
     /// Read once for each clip, as it can be many megabytes.
     @State private var text: String?
     @State private var editor = ClipTextEditor()
@@ -59,7 +58,7 @@ struct TextPane: View {
                 .padding(EdgeInsets(top: 6, leading: 22, bottom: 8, trailing: 24))
         }
         ClipText(text: shown, isAddress: clip.kind == .link, query: isEditing ? "" : model.query, isEditing: isEditing,
-                 pasteboard: pasteboard, editor: editor, escape: model.escape)
+                 pasteboard: model.pasteboard, editor: editor, drag: TextDrag(model), escape: model.escape)
         if clip.kind == .link, !isEditing {
             Button { model.openInBrowser(clip.id) } label: { Label("Open in Browser", systemImage: "arrow.up.right") }
                 .buttonStyle(PanelButtonStyle())
@@ -228,6 +227,7 @@ struct ClipText: NSViewRepresentable {
     var isEditing = false
     let pasteboard: NSPasteboard
     let editor: ClipTextEditor
+    var drag = TextDrag()
     let escape: () -> Void
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -262,6 +262,7 @@ struct ClipText: NSViewRepresentable {
         guard let view = scroll.documentView as? ClipTextView else { return }
         editor.view = view
         view.pasteboard = pasteboard
+        view.drag = drag
         view.escape = escape
         func resolved(_ color: Glass) -> Color.Resolved { color.resolve(in: context.environment).resolve(in: context.environment) }
         view.show(text, look: .init(isAddress: isAddress, isCode: !isAddress && ClipTextView.looksLikeCode(text),
@@ -292,6 +293,7 @@ final class ClipTextView: NSTextView {
     private nonisolated static let mostMatches = 1000
 
     var pasteboard = NSPasteboard.general
+    var drag = TextDrag()
     var escape: () -> Void = {}
     private var shown: String?
     private var hasEdits = false
@@ -482,6 +484,16 @@ final class ClipTextView: NSTextView {
     override func cut(_ sender: Any?) {
         copy(sender)
         delete(sender)
+    }
+
+    override func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+        super.draggingSession(session, willBeginAt: screenPoint)
+        drag.started()
+    }
+
+    override func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        super.draggingSession(session, endedAt: screenPoint, operation: operation)
+        drag.ended(with: operation, at: screenPoint, from: window)
     }
 
     override func cancelOperation(_ sender: Any?) { escape() }

@@ -51,7 +51,7 @@ enum ImageImport {
         let types = pasteboard.types ?? []
         guard !types.contains(where: { excludedTypes.contains($0.rawValue) }),
               types.contains(where: { $0 == .fileURL || isImage($0.rawValue) }),
-              let items = pasteboard.pasteboardItems, !containsPrivateItem(items) else { return ([], 0) }
+              let items = pasteboard.pasteboardItems, !containsPrivateItem(items), !picturesText(pasteboard) else { return ([], 0) }
         var inputs: [Input] = []
         var skipped = 0
         func add(_ read: () throws -> Input?) {
@@ -79,6 +79,13 @@ enum ImageImport {
             }
         }
         return isPrivate(pasteboard) ? ([], 0) : (inputs, skipped)
+    }
+
+    /// Office apps add a picture of copied cells or text. The text is what was copied.
+    @MainActor
+    private static func picturesText(_ pasteboard: NSPasteboard) -> Bool {
+        (pasteboard.types ?? []).contains { $0.rawValue.hasPrefix("com.microsoft.") }
+            && pasteboard.string(forType: .string).map { !Clip.title(of: $0).isEmpty } == true
     }
 
     @MainActor

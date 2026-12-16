@@ -279,7 +279,7 @@ enum LinkChecks {
     // MARK: The panel
 
     private static func checkPanel(directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let sentence = "the link to our page is https://example.com/abcd"
         let bare = "Sign up at example.org/workshop before Friday"
@@ -486,7 +486,7 @@ enum LinkChecks {
     }
 
     private static func checkTable(directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), openAddress: { _ in false })
         model.opened()

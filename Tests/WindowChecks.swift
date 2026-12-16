@@ -119,11 +119,9 @@ enum WindowChecks {
     // MARK: The window
 
     private static func checkPanel(_ directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
-        let suite = "WindowChecks-\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suite) else { throw CheckFailure("No preferences") }
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = MemoryDefaults()
         let preparation = PreparationStandIn(remembered: ReadingStage.build)
         defer { preparation.releaseAll() }
         let readers = TextReaders(document: { pixels in

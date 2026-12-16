@@ -19,7 +19,7 @@ final class ClipboardMonitor {
     private let onAccessChange: (NSPasteboard.AccessBehavior) -> Void
     /// Reads a copied text or files.
     private let captureClip: (NSPasteboard) -> ClipCapture?
-    private let onClip: (ClipCapture, Date) -> Void
+    private let onClip: (Int, ClipCapture) -> Void
     /// Whether the app in front is one whose copies are never saved.
     private let isExcluded: () -> Bool
     private var polling: Task<Void, Never>?
@@ -40,7 +40,7 @@ final class ClipboardMonitor {
         onCopy: @escaping (_ skipped: Int) -> Void,
         onAccessChange: @escaping (NSPasteboard.AccessBehavior) -> Void,
         captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
-        onClip: @escaping (ClipCapture, Date) -> Void = { _, _ in },
+        onClip: @escaping (Int, ClipCapture) -> Void = { _, _ in },
         isExcluded: @escaping () -> Bool = { false }
     ) {
         self.pasteboard = pasteboard
@@ -101,7 +101,7 @@ final class ClipboardMonitor {
         // Reading can take a moment. A newer copy waits for the next check, and one marked private meanwhile isn't saved.
         guard pasteboard.changeCount == version, !ImageImport.isPrivate(pasteboard) else { return }
         settled = (version, hasPictures: !inputs.isEmpty)
-        if let clip { onClip(clip, Date()) }
+        if let clip { onClip(version, clip) }
         guard !inputs.isEmpty else { return }
         onCopy(skipped)
         // History puts new captures at the top. Deliver the first copied item last.

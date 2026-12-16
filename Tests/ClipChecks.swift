@@ -79,7 +79,7 @@ enum ClipChecks {
     // MARK: The clipboard
 
     private static func withBoard<T>(_ body: (NSPasteboard) throws -> T) rethrows -> T {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         return try body(board)
     }
@@ -170,6 +170,16 @@ enum ClipChecks {
             throw CheckFailure("A real text beside a picture is kept, and so is a picture's address without the picture.")
         }
         try check(true, "A real text beside a picture is kept, and so is a picture's address without the picture")
+        try withBoard { board in
+            let office = NSPasteboard.PasteboardType("com.microsoft.ObjectLink")
+            @MainActor func pictures() -> Int { ImageImport.historyInputs(from: board, limit: 5).inputs.count }
+            try put([item([office: Data([1]), .png: png, .string: Data("Old Quay\t08:15".utf8)])], on: board)
+            try check(pictures() == 0, "Cells copied in Excel don't also become a picture")
+            try put([item([office: Data([1]), .png: png])], on: board)
+            try check(pictures() == 1, "A picture copied in PowerPoint is a picture")
+            try put([item([.png: png, .string: Data("\u{FFFC}".utf8)])], on: board)
+            try check(pictures() == 1 && ClipImport.capture(from: board) == nil, "The character that stands for a picture isn't a text")
+        }
 
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let photo = directory.appending(path: "Paper birds.png"), lease = directory.appending(path: "Studio lease.pdf")
@@ -203,7 +213,7 @@ enum ClipChecks {
     }
 
     private static func checkRoundTrip(directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let first = history(directory)
         try check(first.isReady && first.clips.isEmpty && first.notice == nil, "A new history is empty and ready")
@@ -265,6 +275,8 @@ enum ClipChecks {
         try check(store.contents(of: id).rtf == newer && clips.clips.count == 2, "It takes the formatting of the newer copy")
         clips.add(.text("booking reference QK7F 2291"), at: date(5), limit: 200)
         try check(clips.clips.count == 3 && clips.clips[0].id != id, "A text that differs is another clip")
+        clips.add(.text("Old Quay"), at: date(6), limit: 200, isNew: false)
+        try check(clips.clips.first { $0.title == "Old Quay" }?.date == date(2), "What the clipboard held at launch keeps its date and place")
         try Data("{".utf8).write(to: directory.appending(path: "clip-\(id.uuidString).json"))
         try check(clips.text(of: id) == nil && clips.text(of: clips.clips[0].id) != nil, "A damaged clip loses only its own text")
         clips.add(.text("Booking reference QK7F 2291"), at: date(6), limit: 200)
@@ -427,7 +439,7 @@ enum ClipChecks {
 
     private static func checkFiles(directory: URL) async throws {
         let files = FileManager.default
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let store = directory.appending(path: "store"), documents = directory.appending(path: "Documents")
         let lease = try makeFile("Studio lease.pdf", in: documents)
@@ -480,7 +492,7 @@ enum ClipChecks {
     }
 
     private static func checkSeveralFiles(directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let documents = directory.appending(path: "Documents")
         let urls = try ["Studio lease.pdf", "Rota.txt", "Floor plan.pdf"].map { try makeFile($0, in: documents, bytes: 100) }

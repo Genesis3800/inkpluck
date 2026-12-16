@@ -8,7 +8,7 @@ enum SearchChecks {
         let ids = try await HistoryChecks.seedArchive(bitmap, directory: directory, count: 18, limit: 20)
         let store = HistoryStore(directory: directory)
         try store.setActive(ids[0])
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: store)
         guard let search = model.historySearch else { throw CheckFailure("Missing history search.") }
@@ -165,7 +165,7 @@ enum SearchChecks {
     }
 
     private static func checkCacheRecovery(_ pixels: CGImage, directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let store = HistoryStore(directory: directory)
         guard let id = try await store.insert(pixels)?.id else { throw CheckFailure("Missing recovery image.") }

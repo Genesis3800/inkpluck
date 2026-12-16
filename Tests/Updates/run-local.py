@@ -64,7 +64,7 @@ def stage_project(stage):
     entry = stage / "Sources/InkpluckApp.swift"
     original = entry.read_text()
     tested = original.replace("PanelModel(historyStore: HistoryStore())", "UpdateTrial.makeModel()")
-    tested = tested.replace("updates?.start()", "Task { await UpdateTrial.run(model, updates) }")
+    tested = tested.replace("updates?.start()", "Task { await UpdateTrial.run(reader, updates) }")
     assert tested.count("UpdateTrial.") == 2, "Update the smoke-test entry points"
     entry.write_text(tested)
     # The production Release rejects HTTP. Enable the existing localhost-only exception

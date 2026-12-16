@@ -55,8 +55,7 @@ struct ReaderTextActions {
     let copyAll: () -> Void
     /// Esc.
     let stepBack: () -> Void
-    /// Text was dragged from the box into another app.
-    let draggedOut: () -> Void
+    let drag: TextDrag
 }
 
 /// The frame of the text box and of the cells that take its place.
@@ -285,9 +284,14 @@ private final class PreviewTextView: NSTextView {
         if selector == #selector(cancelOperation(_:)), let actions { actions.stepBack() } else { super.doCommand(by: selector) }
     }
 
+    override func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+        super.draggingSession(session, willBeginAt: screenPoint)
+        actions?.drag.started()
+    }
+
     override func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
         super.draggingSession(session, endedAt: screenPoint, operation: operation)
-        if !operation.isEmpty, let window, !window.frame.contains(screenPoint) { actions?.draggedOut() }
+        actions?.drag.ended(with: operation, at: screenPoint, from: window)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

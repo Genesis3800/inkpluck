@@ -184,7 +184,7 @@ struct RowLabel: View {
             case .clip(let clip):
                 lead(of: clip)
                 Group {
-                    if let match { text(match) } else { Text(verbatim: clip.title) }
+                    if let match { text(match) } else { Text(verbatim: title(of: clip)) }
                 }
                 .lineLimit(1)
                 .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(isMissing ? Glass.quietInk : Glass.ink))
@@ -200,6 +200,11 @@ struct RowLabel: View {
         case .color: RowSwatch(text: clip.title)
         case .files: symbol(fileSymbol(of: clip))
         }
+    }
+
+    /// A link without the start that most links share.
+    private func title(of clip: Clip) -> String {
+        clip.kind == .link ? clip.title.replacing(/^https?:\/\//, with: "") : clip.title
     }
 
     private func symbol(_ name: String) -> some View {

@@ -117,7 +117,7 @@ enum ListChecks {
         try check(try titles(text) == ["Copy", "Copy as Plain Text", "Edit…", "-", "Pin", "Delete"]
                       && titles(picture) == ["Copy Image", "Copy All Text", "Save Image…", "-", "Pin", "Delete"]
                       && titles(stage.row("Studio lease.pdf")) == ["Copy File", "Open", "Show in Finder", "Copy Path", "-", "Pin", "Delete"]
-                      && titles(stage.row("harbourferries")) == ["Copy Link", "Open in Browser", "-", "Pin", "Delete"],
+                      && titles(stage.row("https://harbourferries")) == ["Copy Link", "Open in Browser", "-", "Pin", "Delete"],
                   "A right-click offers what fits a text, a picture, a file and a link")
         let menu = text.menu(for: try stage.event(.rightMouseDown, text))
         menu?.performActionForItem(at: 4)
@@ -144,7 +144,7 @@ enum ListChecks {
         let stage = try await Stage(directory)
         defer { stage.close() }
         let model = stage.model
-        let first = try stage.row("Can we move"), second = try stage.row("harbourferries"), third = try stage.row("Studio lease.pdf")
+        let first = try stage.row("Can we move"), second = try stage.row("https://harbourferries"), third = try stage.row("Studio lease.pdf")
         try stage.move(to: first, x: 100)
         try await stage.clock.pass(2)
         try check(model.shown == nil && stage.mouse.hovered == first.id,
@@ -199,9 +199,10 @@ enum ListChecks {
         try stage.key(49, " ")
         try check(model.query == "ferries " && model.shown == nil, "Space types a space while a search is typed")
 
+        let first = model.chosen
         try stage.key(125)
-        try check(model.chosen == model.results.first?.id && editor.string == "ferries ",
-                  "The down arrow chooses the first result")
+        try check(first == model.results[0].id && model.chosen == model.results[1].id && editor.string == "ferries ",
+                  "The first result is chosen, and the down arrow chooses the next")
         try stage.key(49, " ")
         try check(model.shown == model.chosen && editor.string == "ferries ", "Space then shows it in the pane")
         try stage.key(53, "\u{1b}")
@@ -246,7 +247,7 @@ enum ListChecks {
         editor.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
         let composing = editor.hasMarkedText()
         try stage.key(125)
-        try check(composing && model.chosen == nil, "An input method that is composing text keeps the arrow keys")
+        try check(composing && !model.isChoosing, "An input method that is composing text keeps the arrow keys")
         editor.unmarkText()
         model.query = ""
         try await stage.settle()
@@ -264,17 +265,16 @@ enum ListChecks {
         try check(stage.board.string(forType: .string) == Stage.message, "Command-1 copies the newest item")
         try await stage.clock.pass(ClipboardModel.rowFeedback)
 
-        model.query = "ferries"
-        try await stage.settle()
         let version = stage.board.changeCount
-        model.show(id)
+        model.show(model.recentItems[1].id)
         try await stage.settle()
         // With text selected, Command-C would write to the Mac's own clipboard, which checks never touch.
-        editor.setSelectedRange(NSRange(location: 4, length: 0))
         _ = field.performKeyEquivalent(with: try event(8, .command, "c"))
         try await waitUntil("Command-C") { stage.board.changeCount != version }
-        try check(stage.board.string(forType: .string) == Stage.message,
+        try check(stage.board.string(forType: .string) == "https://harbourferries.example/bookings",
                   "Command-C copies the item in the pane when no search text is selected")
+        model.query = "ferries"
+        try await stage.settle()
         try check(field.performKeyEquivalent(with: try event(0, .command, "a")) && editor.selectedRange() == NSRange(location: 0, length: 7),
                   "Command-A selects the search's text without an Edit menu")
     }
@@ -311,7 +311,7 @@ enum ListChecks {
         let stage = try await Stage(directory, pictures: 1)
         defer { stage.close() }
         let model = stage.model
-        let drop = NSPasteboard.withUniqueName()
+        let drop = NSPasteboard.forChecks()
         defer { drop.releaseGlobally() }
         func dropped(_ row: RowMouseView) async throws -> NSPasteboard {
             guard let item = model.item(row.id) else { throw CheckFailure("No item.") }
@@ -322,8 +322,8 @@ enum ListChecks {
         }
         try check(try await dropped(stage.row("Can we move")).string(forType: .string) == Stage.message,
                   "A dragged text is the whole text")
-        let link = try await dropped(stage.row("harbourferries"))
-        try check(link.string(forType: .string) == "harbourferries.example/bookings"
+        let link = try await dropped(stage.row("https://harbourferries"))
+        try check(link.string(forType: .string) == "https://harbourferries.example/bookings"
                       && link.string(forType: .URL) == "https://harbourferries.example/bookings", "A dragged link is a text and an address")
         let file = try await dropped(stage.row("Studio lease.pdf")).readObjects(forClasses: [NSURL.self]) as? [URL]
         try check(file?.map(\.lastPathComponent) == ["Studio lease.pdf"], "A dragged file is the file itself")
@@ -336,8 +336,8 @@ enum ListChecks {
                   "A dragged picture is a PNG file with a readable name, and a PNG")
         var parts = DateComponents(year: 2026, month: 12, day: 16, hour: 9, minute: 5)
         parts.calendar = Calendar(identifier: .gregorian)
-        try check(parts.date.map(PictureFile.name) == "Screenshot 2026-12-16 at 09.05.png",
-                  "The name is the one macOS gives a screenshot")
+        try check(parts.date.map(PictureFile.name) == "Image 2026-12-16 at 09.05.png",
+                  "A picture's file is named after the moment it was copied")
 
         var lifted: (items: [NSDraggingItem], drag: ItemDrag)?
         stage.mouse.beginDrag = { _, items, _, drag in lifted = (items, drag) }
@@ -348,18 +348,11 @@ enum ListChecks {
         guard let drag = lifted?.drag, let card = lifted?.items.first?.draggingFrame else { throw CheckFailure("No drag.") }
         try check(model.isDragging && model.shown == nil && card.width > 200 && card.width < 360,
                   "Lifting an item closes the pane and shows its card")
-        let frame = stage.panel.frame
-        drag.moved(to: CGPoint(x: frame.midX, y: frame.midY))
-        drag.moved(to: CGPoint(x: frame.minX - 5, y: frame.midY))
-        drag.moved(to: CGPoint(x: frame.minX - 50, y: frame.midY))
-        drag.moved(to: CGPoint(x: frame.midX, y: frame.midY))
-        try check(stage.outside == [true, false], "The window is told once when the item leaves it, and once when it comes back")
-        drag.moved(to: CGPoint(x: frame.minX - 5, y: frame.midY))
         drag.ended(dropped: false)
-        try check(stage.outside == [true, false, true, false] && stage.closings == 0 && !model.isDragging,
-                  "A refused item leaves the window open and no longer faded")
+        try check(stage.closings == 0 && !model.isDragging, "A refused item leaves the window open")
         guard let textItem = model.item(text.id) else { throw CheckFailure("No text.") }
         stage.mouse.drag = ItemDrag(textItem, files: [], mouse: stage.mouse, window: stage.panel)
+        model.dragStarted()
         stage.mouse.drag?.ended(dropped: true)
         try check(stage.closings == 1, "A successful drop closes the window")
 
@@ -374,7 +367,7 @@ enum ListChecks {
         let stage = try await Stage(directory)
         defer { stage.close() }
         let model = stage.model, mouse = stage.mouse
-        let names = ["Can we move", "harbourferries", "Studio lease.pdf", "Booking"]
+        let names = ["Can we move", "https://harbourferries", "Studio lease.pdf", "Booking"]
         var ids: [UUID] = []
         for name in names { ids.append(try stage.row(name).id) }
         for (index, id) in ids.enumerated() { stage.clips.setPin(Double(index), for: id) }
@@ -414,7 +407,7 @@ enum ListChecks {
         try drag(0, to: CGPoint(x: x, y: stage.panel.frame.minY + 60))
         try check(mouse.pinGap == nil, "Far below the pins nothing would move")
         try drag(0, to: CGPoint(x: stage.panel.frame.maxX + 40, y: try frame(1).minY))
-        try check(mouse.pinGap == nil && stage.outside.last == true, "Outside the window the pin goes to another app instead")
+        try check(mouse.pinGap == nil, "Outside the window the pin goes to another app instead")
         mouse.drag?.ended(dropped: false)
         try check(model.pinnedItems.map(\.id) == [ids[0], ids[2], ids[1], ids[3]], "Then the pins keep their order")
     }
@@ -508,7 +501,7 @@ enum ListChecks {
 private final class Stage {
     static let message = "Can we move Thursday’s review to 3:30?\nThe room is free until five, and Sam can only join after three."
 
-    let board = NSPasteboard.withUniqueName()
+    let board = NSPasteboard.forChecks()
     let clock = ManualReadingClock()
     let model: ClipboardModel
     let clips: ClipHistory
@@ -517,11 +510,7 @@ private final class Stage {
     let file: URL
     private(set) var closings = 0
     /// What the window was told about dragged items.
-    private final class Drags { var outside: [Bool] = [] }
-    private let drags = Drags()
-    var outside: [Bool] { drags.outside }
     private let preparation = PreparationStandIn(remembered: ReadingStage.build)
-    private let suite = "ListChecks-\(UUID().uuidString)"
 
     init(_ directory: URL, pictures: Int = 0, filled: Bool = true, hasPictures: Bool = true) async throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -537,8 +526,7 @@ private final class Stage {
         let reader = PanelModel(pasteboard: board, historyStore: hasPictures ? store : nil, readers: readers,
                                 preparation: preparation.steps)
         clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips")))
-        guard let defaults = UserDefaults(suiteName: suite) else { throw CheckFailure("No defaults.") }
-        let preferences = Preferences(defaults: defaults)
+        let preferences = Preferences(defaults: MemoryDefaults())
         preferences.startsWithNewestPicture = false
         model = ClipboardModel(reader: reader, clips: clips, preferences: preferences, pasteboard: board, clock: clock)
         panel = GestureTestPanel(contentRect: CGRect(x: -16000, y: 100, width: PanelMetrics.listWidth, height: PanelMetrics.height),
@@ -547,14 +535,12 @@ private final class Stage {
         clips.start()
         try await waitUntil("the saved clips") { clips.isReady }
         if filled {
-            let copies: [ClipCapture] = [.text(Self.message), .text("harbourferries.example/bookings"), .files([file]), .text("#0A2EC4"),
+            let copies: [ClipCapture] = [.text(Self.message), .text("https://harbourferries.example/bookings"), .files([file]), .text("#0A2EC4"),
                                          .text("Two ferries are out of service until noon"), .text("Booking reference QK7F 2291")]
             for (index, copy) in copies.enumerated() { clips.add(copy, at: Date().addingTimeInterval(-Double(index + 1)), limit: 200) }
             try await waitUntil("the copied items") { clips.clips.count == copies.count }
         }
-        let drags = drags
-        host = NSHostingView(rootView: ListPane(model: model).environment(\.windowDrag, WindowDrag { drags.outside.append($0) })
-            .environment(\.accessibilityEnabled, true))
+        host = NSHostingView(rootView: ListPane(model: model).environment(\.accessibilityEnabled, true))
         model.closeWindow = { [weak self] in self?.closings += 1 }
         panel.isReleasedWhenClosed = false
         panel.contentView = host
@@ -570,7 +556,6 @@ private final class Stage {
         panel.contentView = nil
         preparation.releaseAll()
         board.releaseGlobally()
-        UserDefaults().removePersistentDomain(forName: suite)
     }
 
     func settle() async throws {

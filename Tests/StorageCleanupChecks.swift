@@ -7,13 +7,12 @@ enum StorageCleanupChecks {
         let png = try Data(contentsOf: fixture)
         let pixels = try await ImageImport.decode(.bytes(png))
         let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 5, limit: 20)
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         let navigation = SettingsNavigation()
         navigation.pane = .storage
-        guard let defaults = UserDefaults(suiteName: "InkpluckCleanupChecks") else { throw CheckFailure("No settings.") }
-        let preferences = Preferences(defaults: defaults)
+        let preferences = Preferences(defaults: MemoryDefaults())
         let clips = ClipHistory(store: ClipStore(directory: directory.appendingPathExtension("clips")))
         func settings(_ model: PanelModel) -> NSView {
             NSHostingView(rootView: InkpluckSettingsView(model: model, preferences: preferences, clips: clips,
@@ -88,7 +87,7 @@ enum StorageCleanupChecks {
         try png.write(to: blocked)
         try files.setAttributes([.immutable: true], ofItemAtPath: blocked.path)
         defer { try? files.setAttributes([.immutable: false], ofItemAtPath: blocked.path) }
-        let retryBoard = NSPasteboard.withUniqueName()
+        let retryBoard = NSPasteboard.forChecks()
         defer { retryBoard.releaseGlobally() }
         let retryModel = PanelModel(pasteboard: retryBoard, historyStore: store)
         panel.contentView = settings(retryModel)
@@ -127,7 +126,7 @@ enum StorageCleanupChecks {
         let oldest = ids[0]
         let other = HistoryStore(directory: directory)
         try other.setActive(oldest)
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         model.opened()
@@ -212,7 +211,7 @@ enum StorageCleanupChecks {
         let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 3, limit: 3)
         let other = HistoryStore(directory: directory)
         try other.setActive(ids[1])
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         model.opened()
@@ -262,7 +261,7 @@ enum StorageCleanupChecks {
         let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 3, limit: 3)
         let other = HistoryStore(directory: directory)
         try other.setActive(ids[0])
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         model.opened()

@@ -127,9 +127,10 @@ final class PanelModel {
     @ObservationIgnored var opensImagesItself = true
     /// Images were added, removed or changed.
     @ObservationIgnored var historyChanged: (() -> Void)?
-    /// Reads a copied text or files, and receives what it read. The app connects these to the clipboard window's list.
+    /// Reads a copied text or files, and receives what it read. The app connects these to the clipboard window's list. A clip
+    /// that the clipboard already held when Inkpluck opened isn't new.
     @ObservationIgnored var captureClip: (NSPasteboard) -> ClipCapture? = { _ in nil }
-    @ObservationIgnored var onClip: (ClipCapture, Date) -> Void = { _, _ in }
+    @ObservationIgnored var onClip: (ClipCapture, _ isNew: Bool) -> Void = { _, _ in }
     /// Whether the app in front is one whose copies are never saved.
     @ObservationIgnored var isExcluded: () -> Bool = { false }
     /// Counts the user's own selections and edits, so the window can tell them from a saved selection that came back.
@@ -173,7 +174,7 @@ final class PanelModel {
         if let skipped = history?.skippedFromLastCopy, skipped > 0 {
             return skipped == 1 ? "Skipped 1 image from this copy." : "Skipped \(skipped) images from this copy."
         }
-        return needsHistoryTrim ? "Review the trim in Manage History to save new images." : nil
+        return needsHistoryTrim ? "Remove the oldest pictures in Settings to save new ones." : nil
     }
     var backgroundAccessAllowed: Bool {
         history?.access == .default || history?.access == .alwaysAllow
@@ -259,7 +260,7 @@ final class PanelModel {
         defer { isChangingHistory = false }
         settingsError = nil
         do { try await history.setPaused(!enabled) }
-        catch { settingsError = "Couldn’t change automatic collection. \(error.localizedDescription)" }
+        catch { settingsError = "Couldn’t pause or resume saving copies. \(error.localizedDescription)" }
     }
 
     func requestImageLimit(_ limit: Int) async {
@@ -335,7 +336,7 @@ final class PanelModel {
     private func requestChange(_ plan: HistoryChangePlan) async {
         guard historySettingsReady, !isChangingHistory, !finishingUpdate else { return }
         settingsError = nil
-        if !plan.affectedIDs.isEmpty || (plan.change == .clear && historyCleanupPending) {
+        if !plan.affectedIDs.isEmpty || plan.change == .clear {
             storageConfirmation = StorageConfirmation(plan: plan)
         } else if case .limit = plan.change {
             await applyStorageChange(plan)

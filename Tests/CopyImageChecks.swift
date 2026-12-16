@@ -19,7 +19,7 @@ enum CopyImageChecks {
     }
 
     private static func checkQuitDuringCopy(_ pixels: CGImage, directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         board.setString("before copy", forType: .string)
         let store = HistoryStore(directory: directory)
@@ -73,7 +73,7 @@ enum CopyImageChecks {
     }
 
     private static func checkNewerClipboard(_ pixels: CGImage, directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let store = HistoryStore(directory: directory)
         let source = try await seed(pixels, in: store)
@@ -95,7 +95,7 @@ enum CopyImageChecks {
     }
 
     private static func checkIndependentDrafts(_ pixels: CGImage, other: CGImage, directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let store = HistoryStore(directory: directory)
         let source = try await seed(pixels, in: store)
@@ -158,7 +158,7 @@ enum CopyImageChecks {
     }
 
     private static func checkChangingOrder(_ pixels: CGImage, other: CGImage, directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         board.setString("keep this clipboard", forType: .string)
         let store = HistoryStore(directory: directory)
@@ -193,7 +193,7 @@ enum CopyImageChecks {
     }
 
     private static func checkOnlyImage(_ pixels: CGImage, directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         board.setString("unchanged unless confirmed", forType: .string)
         let store = HistoryStore(directory: directory)

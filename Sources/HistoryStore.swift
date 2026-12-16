@@ -1154,7 +1154,7 @@ final class HistoryStore: Sendable {
     private static func thumbnail(of url: URL) throws -> CGImage {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: 160,
+            kCGImageSourceThumbnailMaxPixelSize: 200,
             kCGImageSourceShouldCacheImmediately: true
         ]
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),

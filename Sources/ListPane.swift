@@ -9,7 +9,6 @@ struct ListPane: View {
     let paneEdge: HorizontalEdge
     @State private var mouse: ListMouse
     @State private var holdsCommand = false
-    @Environment(\.windowDrag) private var windowDrag
 
     init(model: ClipboardModel, actions: WindowActions = WindowActions(), paneEdge: HorizontalEdge = .trailing) {
         self.model = model
@@ -36,7 +35,6 @@ struct ListPane: View {
         .font(.system(size: 13))
         .foregroundStyle(Glass.ink)
         .background(Glass.firm)
-        .onAppear { mouse.windowDrag = windowDrag }
         .onChange(of: paneEdge, initial: true) { mouse.paneEdge = paneEdge }
         .onChange(of: model.isOpen) {
             holdsCommand = false
@@ -183,7 +181,7 @@ private struct PinsButton: View {
             .frame(height: PanelMetrics.rowHeight)
             .background(hovering ? AnyShapeStyle(Glass.rowHover) : AnyShapeStyle(.clear),
                         in: RoundedRectangle(cornerRadius: PanelMetrics.rowRadius))
-    
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }

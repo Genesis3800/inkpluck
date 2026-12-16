@@ -14,7 +14,7 @@ enum PreferenceChecks {
     }
 
     private static func checkSavedChoices() throws {
-        let defaults = try MemoryDefaults.make()
+        let defaults = MemoryDefaults()
         let first = Preferences(defaults: defaults)
         try check(first.shortcut == .standard && first.textLimit == 200 && first.excludedApps == Preferences.usualExcludedApps,
                   "A new user gets ⇧⌘C, 200 texts and the usual password apps left out")
@@ -69,7 +69,7 @@ enum PreferenceChecks {
     }
 
     private static func checkRecorder() async throws {
-        let preferences = Preferences(defaults: try MemoryDefaults.make())
+        let preferences = Preferences(defaults: MemoryDefaults())
         let events = EventList()
         let window = PanelWindow(RecorderHost(preferences: preferences) { events.add($0 ? "starts" : "ends") }, width: 392)
         defer { window.close() }
@@ -135,7 +135,7 @@ enum PreferenceChecks {
         let info = ["CFBundleIdentifier": "app.ledger.desk", "CFBundlePackageType": "APPL"]
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: app.appending(path: "Info.plist"))
-        let preferences = Preferences(defaults: try MemoryDefaults.make())
+        let preferences = Preferences(defaults: MemoryDefaults())
         preferences.exclude([app.deletingLastPathComponent(), app.deletingLastPathComponent()])
         try check(preferences.excludedApps == Preferences.usualExcludedApps + ["app.ledger.desk"],
                   "A chosen app joins the list once")
@@ -185,7 +185,7 @@ enum PreferenceChecks {
 
     private static func checkStorage(directory: URL) async throws {
         let stage = try await ReadingStage(directory.appending(path: "images"), images: 5)
-        let preferences = Preferences(defaults: try MemoryDefaults.make())
+        let preferences = Preferences(defaults: MemoryDefaults())
         let clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips")))
         clips.start()
         for number in 1...6 {
@@ -281,18 +281,4 @@ private struct RecorderHost: View {
     var body: some View {
         if !preferences.excludedApps.isEmpty { ShortcutRecorder(shortcut: $preferences.shortcut, recording: recording) }
     }
-}
-
-/// Settings that last as long as the check and never reach this Mac's own.
-private final class MemoryDefaults: UserDefaults {
-    private var values: [String: Any] = [:]
-
-    static func make() throws -> MemoryDefaults {
-        guard let defaults = MemoryDefaults(suiteName: nil) else { throw CheckFailure("No settings in memory.") }
-        return defaults
-    }
-    override func object(forKey key: String) -> Any? { values[key] }
-    override func set(_ value: Any?, forKey key: String) { values[key] = value }
-    override func set(_ value: Bool, forKey key: String) { values[key] = value }
-    override func set(_ value: Int, forKey key: String) { values[key] = value }
 }

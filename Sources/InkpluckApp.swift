@@ -23,7 +23,10 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
     // An ad-hoc hardened release cannot load a framework signed by another team.
     private let updates: (any UpdateChecking)? = nil
     #endif
-    private lazy var settings = SettingsWindowPresenter(model: reader, updates: updates)
+    private lazy var settings = SettingsWindowPresenter(
+        model: reader, preferences: preferences, clips: clips, updates: updates,
+        // The shortcut in use would otherwise open the window instead of being typed.
+        recordingShortcut: { [unowned self] in hotKey.register($0 ? nil : preferences.shortcut) })
     private let about = AboutWindowController()
     private let changelogs = ChangelogWindowController()
     private lazy var panel = ClipboardPanel(model: model, actions: WindowActions(
@@ -57,12 +60,13 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = makeMenu()
         model.closeWindow = { [panel] in panel.close() }
-        #if INKPLUCK_CLIP_CAPTURE
-        // MERGE: what is copied reaches the clips through these. Drop the condition once PanelModel and ClipImport have them.
         reader.captureClip = ClipImport.capture(from:)
-        reader.onClip = { [clips, preferences] capture, date in clips.add(capture, at: date, limit: preferences.textLimit) }
-        reader.isExcluded = { [preferences] app in preferences.excludedApps.contains(app) }
-        #endif
+        reader.onClip = { [clips, preferences] capture, isNew in
+            clips.add(capture, at: Date(), limit: preferences.textLimit, isNew: isNew)
+        }
+        reader.isExcluded = { [preferences] in
+            NSWorkspace.shared.frontmostApplication?.bundleIdentifier.map(preferences.excludedApps.contains) == true
+        }
         clips.start()
         reader.startHistory(restoringAfterUpdate: updates?.didJustUpdate == true)
         #if DEBUG || INKPLUCK_DIRECT_DOWNLOAD
@@ -133,10 +137,9 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func finishQuit() {
+        // A deleted picture has to leave the history before the history stops taking changes.
         model.commitDeletion()
         Task(name: "Finish saving before quitting") {
-            // A deleted picture has to leave the history before the history stops taking changes.
-            for await deleted in Observations({ [model] in model.deleted }) where deleted == nil { break }
             await reader.stopHistoryCapture()?.value
             await clips.finish()
             Self.replyToQuit(true)

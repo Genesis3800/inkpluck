@@ -161,7 +161,7 @@ enum ReaderPictures {
 /// The reader pane in a window far off the screen, with pictures that have been read before.
 @MainActor
 final class ReaderStage {
-    let board = NSPasteboard.withUniqueName()
+    let board = NSPasteboard.forChecks()
     let reader: PanelModel
     let model: ClipboardModel
     let panel: GestureTestPanel
@@ -170,8 +170,6 @@ final class ReaderStage {
     let clock = ManualReadingClock()
     private(set) var ids: [UUID] = []
     private let preparation = PreparationStandIn(remembered: ReadingStage.build)
-    private let suite = "ReaderPaneChecks-\(UUID().uuidString)"
-    private let defaults: UserDefaults
 
     /// A picture whose reading is missing waits for `readings`.
     init(_ directory: URL, _ pictures: [DrawnPicture], unread: Set<Int> = [], liveText: String? = nil, width: CGFloat = PanelMetrics.readerPaneWidth) async throws {
@@ -188,9 +186,7 @@ final class ReaderStage {
         if let liveText { backup = { _ in liveText } }
         reader = PanelModel(pasteboard: board, historyStore: store,
                             readers: TextReaders(document: { try await readings.read($0) }, liveText: backup, clock: clock), preparation: preparation.steps)
-        guard let defaults = UserDefaults(suiteName: suite) else { throw CheckFailure("No defaults.") }
-        self.defaults = defaults
-        let preferences = Preferences(defaults: defaults)
+        let preferences = Preferences(defaults: MemoryDefaults())
         preferences.startsWithNewestPicture = false
         model = ClipboardModel(reader: reader, clips: ClipHistory(store: ClipStore(directory: directory.appending(path: "clips"))),
                                preferences: preferences, pasteboard: board)
@@ -308,7 +304,6 @@ final class ReaderStage {
         preparation.releaseAll()
         await reader.finishHistory()
         board.releaseGlobally()
-        defaults.removePersistentDomain(forName: suite)
     }
 }
 
@@ -622,7 +617,7 @@ enum ReaderPaneChecks {
         try check(box.string == picture.reading.text && reader.picked == .nothing, "Typing in it changes nothing")
 
         // What a drag out of the box carries.
-        let dragged = NSPasteboard.withUniqueName()
+        let dragged = NSPasteboard.forChecks()
         defer { dragged.releaseGlobally() }
         box.setSelectedRange(NSRange(location: 0, length: 7))
         try check(box.writeSelection(to: dragged, types: box.writablePasteboardTypes) && dragged.string(forType: .string) == "Harbour",

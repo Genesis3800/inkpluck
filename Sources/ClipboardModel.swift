@@ -32,7 +32,7 @@ final class ClipboardModel {
     let clips: ClipHistory
     let preferences: Preferences
     let pages: PDFPages
-    @ObservationIgnored private let pasteboard: NSPasteboard
+    @ObservationIgnored let pasteboard: NSPasteboard
     @ObservationIgnored private let clock: any ReadingClock
     /// Closes the window. The app sets it.
     @ObservationIgnored var closeWindow: () -> Void = {}
@@ -119,6 +119,7 @@ final class ClipboardModel {
         reader.opensImagesItself = false
         reader.historyChanged = { [weak self] in self?.historyChanged() }
         pages.show = { [weak self] pixels, scale, id in self?.reader.showPage(pixels, pixelsPerPoint: scale, id: id) }
+        pages.hide = { [weak self] in self?.reader.closePages() }
     }
 
     // MARK: The list
@@ -724,10 +725,11 @@ final class ClipboardModel {
 
     // MARK: Dragging out
 
-    /// An item leaves its row. The pane closes at once, as it would cover the place to drop on.
-    func dragStarted() {
+    /// An item leaves its row, so the pane closes at once, as it would cover the place to drop on. A piece of the text in the
+    /// pane can be dragged too.
+    func dragStarted(fromPane: Bool = false) {
         isDragging = true
-        closePane()
+        if !fromPane { closePane() }
     }
 
     /// After a successful drop the window closes. Otherwise it stays as it was.
@@ -744,22 +746,20 @@ final class ClipboardModel {
         if openAddress(url) { closeWindow() }
     }
 
-    func showInFinder(_ id: UUID) { withFiles(of: id) { [revealFiles] in revealFiles($0) } }
+    func showInFinder(_ id: UUID) { withFiles(of: id, revealFiles) }
     func openFile(_ id: UUID) { withFiles(of: id) { [openAddress] in for url in $0 { _ = openAddress(url) } } }
 
     /// Finds an item's files, hands them on and closes the window.
     private func withFiles(of id: UUID, _ act: @escaping ([URL]) -> Void) {
         let visit = visit
         Task {
-            let urls: [URL] = await clips.fileStates(of: id).compactMap {
-                switch $0 {
-                case .available(let url, _), .inCloud(let url): url
-                case .missing: nil
-                }
-            }
+            let urls = await clips.fileStates(of: id).compactMap(\.url)
             guard visit == self.visit else { return }
             guard !urls.isEmpty else { missing.insert(id); return }
+            // An app in the sandbox can only pass on a file that it has access to itself.
+            let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
             act(urls)
+            accessed.forEach { $0.stopAccessingSecurityScopedResource() }
             closeWindow()
         }
     }

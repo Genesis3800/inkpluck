@@ -20,6 +20,22 @@ func waitUntil(_ label: String, timeout: Duration = .seconds(30), _ predicate: (
     }
 }
 
+/// Settings kept in memory. macOS leaves a file in the user's Preferences folder for every other kind, also after a removal.
+final class MemoryDefaults: UserDefaults, @unchecked Sendable {
+    private var values: [String: Any] = [:]
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func data(forKey key: String) -> Data? { values[key] as? Data }
+    override func stringArray(forKey key: String) -> [String]? { values[key] as? [String] }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    override func set(_ value: Bool, forKey key: String) { values[key] = value }
+    override func set(_ value: Int, forKey key: String) { values[key] = value }
+}
+
+extension NSPasteboard {
+    /// The system's unique names come from the clock, so checks that run side by side could share one.
+    static func forChecks() -> NSPasteboard { NSPasteboard(name: .init("inkpluck-checks-\(UUID().uuidString)")) }
+}
+
 /// Exercise the same private-pasteboard capture and sidebar selection that the app uses.
 @MainActor
 func collectAndOpen(_ png: Data, in model: PanelModel, on board: NSPasteboard) async throws {
@@ -251,7 +267,7 @@ struct FragmentCopyChecks {
     }
 
     @MainActor static func run() async throws {
-        let clipboard = NSPasteboard.withUniqueName()
+        let clipboard = NSPasteboard.forChecks()
         defer { clipboard.releaseGlobally() }
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

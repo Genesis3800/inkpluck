@@ -304,16 +304,19 @@ enum RingChecks {
             let window = PanelWindow(PanelView(model: stage.model, updates: updates), width: width)
             defer { window.close() }
             try await stage.open(0)
+            try await waitUntil("the reader to be asked") { stage.document.isAsked(forWidth: stage.width(0)) }
             stage.document.answer(with: stage.reading(0), width: stage.width(0))
             try await waitUntil("ready") { stage.model.result?.fragmentMap != nil && stage.model.loadProgress == nil }
             let before = try await window.buttonFrames()
             try await stage.open(1)
             let during = try await window.buttonFrames()
             try check(stage.model.isPreparingImage, "The ring runs (\(name))")
+            try await waitUntil("the reader to be asked again") { stage.document.isAsked(forWidth: stage.width(1)) }
             stage.document.answer(with: stage.reading(1), width: stage.width(1))
             try await waitUntil("ready again") { stage.model.loadProgress == nil }
             let after = try await window.buttonFrames()
             try await stage.open(2)
+            try await waitUntil("the reader to be asked once more") { stage.document.isAsked(forWidth: stage.width(2)) }
             stage.document.answer(with: .empty(size: stage.size(2)), width: stage.width(2))
             try await waitUntil("no text") { stage.model.loadProgress == nil && stage.model.result?.awaitingText == false }
             let empty = try await window.buttonFrames()

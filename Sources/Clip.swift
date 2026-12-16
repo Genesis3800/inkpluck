@@ -23,7 +23,8 @@ struct Clip: Identifiable, Codable, Equatable, Sendable {
         // More than enough for a row, also when most of it is spaces, without going through all of a long text.
         let start = text.drop(while: \.isWhitespace).prefix(3000)
         var line = start.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        line.unicodeScalars.removeAll { $0.properties.generalCategory == .control }
+        // An object replacement character stands for a picture in the text.
+        line.unicodeScalars.removeAll { $0.properties.generalCategory == .control || $0 == "\u{FFFC}" }
         return String(line.prefix(300))
     }
 

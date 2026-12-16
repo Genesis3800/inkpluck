@@ -231,6 +231,6 @@ struct PDFStateView: View {
         .font(.system(size: 13))
         .foregroundStyle(Glass.quietInk)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Glass.firm)
+        .background(Glass.canvas)
     }
 }

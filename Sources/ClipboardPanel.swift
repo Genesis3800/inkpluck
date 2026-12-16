@@ -11,6 +11,8 @@ final class ClipboardPanel: NSPanel {
     private let actions: WindowActions
     private var host: NSHostingView<ClipboardView>?
     private var icon: CGRect?
+    /// Where typing goes. The field says so itself.
+    weak var searchField: NSTextField?
 
     init(model: ClipboardModel, actions: WindowActions = WindowActions()) {
         self.model = model
@@ -77,7 +79,28 @@ final class ClipboardPanel: NSPanel {
         model.closed()
     }
 
-    /// Esc, when nothing in the window has used it.
+    // MARK: Keys that nothing in the window has used
+
+    /// The keyboard can be in the picture or in the text of the pane. The window's own keys work there too, and letters go to
+    /// the search.
+    override func keyDown(with event: NSEvent) {
+        if let key = ClipboardModel.Key(event), model.press(key) { return }
+        guard let letter = event.characters?.unicodeScalars.first, letter.value >= 0x20, letter.value != 0x7F,
+              !(0xF700...0xF8FF).contains(letter.value), event.modifierFlags.isDisjoint(with: [.command, .control]),
+              model.editing == nil, let searchField, makeFirstResponder(searchField), let editor = searchField.currentEditor() else {
+            return super.keyDown(with: event)
+        }
+        editor.selectedRange = NSRange(location: editor.string.utf16.count, length: 0)
+        editor.keyDown(with: event)
+    }
+
+    /// ⌘C after a click in the pane, with nothing selected there.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: event) { return true }
+        guard ClipboardModel.Key(event) == .copy, (firstResponder as? NSTextView)?.selectedRange().length ?? 0 == 0 else { return false }
+        return model.press(.copy)
+    }
+
     override func cancelOperation(_ sender: Any?) { model.escape() }
 
     @objc private func keyboardLeft(_ note: Notification) {
@@ -101,15 +124,16 @@ final class ClipboardPanel: NSPanel {
 
     // MARK: Dragging an item out
 
-    /// The window gives up the room for the pane, so that nothing of it is in the way of a drop, and it fades while the pointer
-    /// is outside.
+    /// The window gives up the room that it doesn't use, so that nothing of it is in the way of a drop, and it fades while the
+    /// pointer is outside.
     private func makeWayForDrag() {
         guard let layout = host?.rootView.layout else { return }
-        setFrame(layout.list, display: true)
+        let visible = layout.visiblePart(paneWidth: layout.paneWidth(model.pane, keepsReaderWidth: model.keepsReaderWidth))
+        setFrame(visible, display: true)
         Task {
             var inside = true
             while model.isDragging {
-                if layout.list.contains(NSEvent.mouseLocation) != inside {
+                if visible.contains(NSEvent.mouseLocation) != inside {
                     inside.toggle()
                     animator().alphaValue = inside ? 1 : Self.fadedOpacity
                 }

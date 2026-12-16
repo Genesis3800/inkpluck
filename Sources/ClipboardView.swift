@@ -18,7 +18,7 @@ struct ClipboardView: View {
         let growth: Animation? = hasAppeared && paneWidth > 0 && !reduceMotion ? .easeOut(duration: 0.2) : nil
         HStack(spacing: 0) {
             if paneWidth > 0, layout.side == .left { pane; divider }
-            ListPane(model: model, actions: actions)
+            ListPane(model: model, actions: actions, paneEdge: layout.side == .left ? .leading : .trailing)
                 .frame(width: PanelMetrics.listWidth)
             if paneWidth > 0, layout.side == .right { divider; pane }
         }

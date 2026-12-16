@@ -1114,6 +1114,7 @@ final class HeldReader<Value: Sendable>: Sendable {
 
     var calls: Int { state.withLock { $0.calls } }
     var waiting: Int { state.withLock { $0.waiting.count } }
+    func isAsked(forWidth width: Int) -> Bool { state.withLock { $0.waiting.contains { $0.width == width } } }
 
     func read(_ pixels: CGImage) async throws -> Value {
         try await withCheckedThrowingContinuation { continuation in
@@ -1204,7 +1205,7 @@ final class ReadingStage {
     nonisolated static let liveWords = "LIVE TEXT WORDS"
 
     let directory: URL
-    let board = NSPasteboard.withUniqueName()
+    let board = NSPasteboard.forChecks()
     let store: HistoryStore
     let clock = ManualReadingClock()
     let document = HeldReader<TextReading>()

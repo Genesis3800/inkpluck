@@ -64,17 +64,6 @@ private final class StandInClips: ClipHistory {
     func finishCopy() { copies.removeFirst().resume() }
 }
 
-/// Preferences in memory. A named domain would leave a file in the real Preferences folder, even once it has been removed.
-private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
-    private var values: [String: Any] = [:]
-    override func object(forKey key: String) -> Any? { values[key] }
-    override func data(forKey key: String) -> Data? { values[key] as? Data }
-    override func stringArray(forKey key: String) -> [String]? { values[key] as? [String] }
-    override func set(_ value: Any?, forKey key: String) { values[key] = value }
-    override func set(_ value: Bool, forKey key: String) { values[key] = value }
-    override func set(_ value: Int, forKey key: String) { values[key] = value }
-}
-
 /// The clipboard window's model over a real picture history in a temporary folder, with stand-in readers, stand-in clips and
 /// a clock that only the check moves.
 @MainActor
@@ -95,7 +84,7 @@ private final class Stage {
     /// Pictures are copied at 1000, 1001 and so on.
     init(_ directory: URL, pictures count: Int = 0, liveText: ReadingStage.LiveText = .working) async throws {
         pictures = try await ReadingStage(directory, images: count, liveText: liveText)
-        guard let defaults = MemoryDefaults(suiteName: nil) else { throw CheckFailure("No preferences for the check.") }
+        let defaults = MemoryDefaults()
         preferences = Preferences(defaults: defaults)
         clips = StandInClips(store: ClipStore(directory: directory.appending(path: "clips")))
         model = ClipboardModel(reader: pictures.model, clips: clips, preferences: preferences, pasteboard: pictures.board,
@@ -1067,11 +1056,6 @@ enum ClipboardModelChecks {
     private static func checkPictures(_ root: URL) async throws {
         let stage = try await Stage(root, pictures: 3)
         let model = stage.model, ids = stage.pictures.ids
-        guard await stage.reader.copyPicture(ids[2]) else {
-            print("KNOWN PanelModel.copyPicture does nothing yet, so copying, pinning and deleting pictures wasn't checked here")
-            return await stage.finish()
-        }
-        stage.board.clearContents()
         let text = stage.clips.copied("Harbour Ferries", at: 1)
         try await stage.open()
         model.closePane()

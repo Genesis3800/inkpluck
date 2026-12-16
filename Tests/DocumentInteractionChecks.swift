@@ -5,7 +5,7 @@ import SwiftUI
 enum DocumentInteractionChecks {
     static func run() async throws {
         try checkOpenedAddresses()
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -95,7 +95,7 @@ enum DocumentInteractionChecks {
 
     /// A link button opens only a web page, also for a link from a damaged saved reading.
     private static func checkOpenedAddresses() throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         var opened: [URL] = []
         let model = PanelModel(pasteboard: board, openAddress: { opened.append($0); return true })

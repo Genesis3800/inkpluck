@@ -101,15 +101,15 @@ final class ClipStore: Sendable {
 
     // MARK: Changing
 
-    /// Saves a copy. A text or files copied before keep their identity and their pin.
-    func add(_ capture: ClipCapture, at date: Date, limit: Int) throws -> (id: UUID, snapshot: Snapshot) {
+    /// Saves a copy. A text or files copied before keep their identity and their pin, and their date too unless the copy is new.
+    func add(_ capture: ClipCapture, at date: Date, limit: Int, isNew: Bool = true) throws -> (id: UUID, snapshot: Snapshot) {
         var contents = Contents(capture, at: date)
         let snapshot = try change { index in
             let digest = contents.text.map(Self.digest), paths = contents.clip.files.map(\.path)
             if let position = index.rows.firstIndex(where: { $0.digest == digest && $0.clip.files.map(\.path) == paths }) {
                 let known = index.rows.remove(at: position).clip
                 var saved = (try? self.contents(of: known.id)) ?? Contents(clip: known, text: contents.text)
-                saved.clip.date = date
+                if isNew { saved.clip.date = date }
                 if contents.rtf != nil || contents.html != nil { (saved.rtf, saved.html) = (contents.rtf, contents.html) }
                 contents = saved
             }

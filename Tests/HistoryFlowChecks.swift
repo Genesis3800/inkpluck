@@ -48,7 +48,7 @@ enum HistoryFlowChecks {
         try check(refused,
                   "Photoshop, TGA, JPEG 2000 and OpenEXR content is never decoded, also from a file named .png")
 
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         func inputs() -> [ImageImport.Input] { ImageImport.historyInputs(from: board, limit: 5).inputs }
         func bytes(_ input: [ImageImport.Input]) -> Data? {
@@ -125,7 +125,7 @@ enum HistoryFlowChecks {
     }
 
     private static func checkReopening(directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let documents = Counter()
         var readers = TextReaders.system
@@ -178,7 +178,7 @@ enum HistoryFlowChecks {
         let store = HistoryStore(directory: directory)
         for id in edited { try store.saveSelection(SavedSelection(nativeText: "correction"), for: id) }
         let files = try imageFiles(21, in: directory.appending(path: "photos"))
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.startHistory()
@@ -211,7 +211,7 @@ enum HistoryFlowChecks {
 
     private static func checkQuitWithQueuedFiles(directory: URL) async throws {
         let files = try imageFiles(4, in: directory.appending(path: "photos"))
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let store = HistoryStore(directory: directory.appending(path: "history"))
         let quitting = PanelModel(pasteboard: board, historyStore: store)
@@ -266,7 +266,7 @@ enum HistoryFlowChecks {
     }
 
     private static func checkRepair(directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let files = FileManager.default
         for unreadable in [false, true] {
@@ -334,7 +334,7 @@ enum HistoryFlowChecks {
         let image = directory.appending(path: "entry-\(entry.id)/image.png")
         let aside = directory.appending(path: "aside.png")
         try FileManager.default.moveItem(at: image, to: aside)
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.startHistory()
@@ -347,7 +347,7 @@ enum HistoryFlowChecks {
     }
 
     private static func checkNewestOnOpen(directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         model.startHistory()
@@ -400,7 +400,7 @@ enum HistoryFlowChecks {
     }
 
     private static func checkUnsavedEditorOnOpen(directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         model.startHistory()
@@ -420,7 +420,7 @@ enum HistoryFlowChecks {
     }
 
     private static func checkSidebarDelete(directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let store = HistoryStore(directory: directory)
         let model = PanelModel(pasteboard: board, historyStore: store)

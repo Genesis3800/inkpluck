@@ -135,7 +135,7 @@ enum ZoomChecks {
         try check(PanelActivation.remembers(frontmost: 12, own: 34) && !PanelActivation.remembers(frontmost: 34, own: 34)
                   && !PanelActivation.remembers(frontmost: nil, own: 34),
                   "The panel remembers the app in front when it opens, unless that is Inkpluck, as when it opens again quickly")
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let host = NSHostingView(rootView: PanelView(model: PanelModel(pasteboard: board)))
         host.layoutSubtreeIfNeeded()
@@ -156,7 +156,7 @@ enum ZoomChecks {
     }
 
     private static func checkPanel(_ directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let store = HistoryStore(directory: directory)
         // Fit and 100% depend only on a picture's size and resolution, so a stand-in reader gives each picture one line at once.

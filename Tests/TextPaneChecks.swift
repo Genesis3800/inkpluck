@@ -72,7 +72,7 @@ enum TextPaneChecks {
                                on board: NSPasteboard, model: ClipboardModel) async throws -> (window: PanelWindow, text: ClipTextView) {
         model.query = query
         let clip = Clip(id: UUID(), date: .now, kind: .text, title: text)
-        let window = PanelWindow(TextPane(model: model, clip: clip, pasteboard: board), width: width)
+        let window = PanelWindow(TextPane(model: model, clip: clip), width: width)
         return (window, try await textView(in: window))
     }
 
@@ -88,16 +88,11 @@ enum TextPaneChecks {
     }
 
     private static func withModel(_ directory: URL? = nil, _ work: @MainActor (ClipboardModel, NSPasteboard) async throws -> Void) async throws {
-        let board = NSPasteboard.withUniqueName()
-        let suite = "text-pane-\(UUID())"
-        guard let defaults = UserDefaults(suiteName: suite) else { throw CheckFailure("No private settings.") }
-        defer {
-            defaults.removePersistentDomain(forName: suite)
-            board.releaseGlobally()
-        }
-        let folder = directory ?? FileManager.default.temporaryDirectory.appending(path: suite)
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let folder = directory ?? FileManager.default.temporaryDirectory.appending(path: "text-pane-\(UUID())")
         let model = ClipboardModel(reader: PanelModel(pasteboard: board), clips: ClipHistory(store: ClipStore(directory: folder)),
-                                   preferences: Preferences(defaults: defaults), pasteboard: board)
+                                   preferences: Preferences(defaults: MemoryDefaults()), pasteboard: board)
         model.openAddress = { _ in false }
         model.revealFiles = { _ in }
         try await work(model, board)
@@ -205,7 +200,7 @@ enum TextPaneChecks {
 
     /// The text view on its own, edited and then left again.
     private static func checkEditor() async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let stand = Stand(), editor = ClipTextEditor()
         let window = PanelWindow(EditorHost(stand: stand, board: board, editor: editor), width: 400)
@@ -240,7 +235,7 @@ enum TextPaneChecks {
         let lines = String(repeating: words + "\n", count: 10_000_000 / (words.count + 1))
         let oneLine = String(repeating: "{\"ferry\":\"Harbour\",\"fare\":\"£9.40\"},", count: 10_000_000 / 37)
         for (name, text) in [("lines", lines), ("a single line", oneLine)] {
-            let board = NSPasteboard.withUniqueName(), editor = ClipTextEditor()
+            let board = NSPasteboard.forChecks(), editor = ClipTextEditor()
             defer { board.releaseGlobally() }
             let started = ContinuousClock.now
             let window = PanelWindow(ClipText(text: text, pasteboard: board, editor: editor, escape: {}), width: 400)
@@ -279,7 +274,7 @@ enum TextPaneChecks {
     private static func checkHistory(_ directory: URL) async throws {
         struct Host: View {
             let model: ClipboardModel, board: NSPasteboard
-            var body: some View { if let clip = model.item(model.shown)?.clip { TextPane(model: model, clip: clip, pasteboard: board) } }
+            var body: some View { if let clip = model.item(model.shown)?.clip { TextPane(model: model, clip: clip) } }
         }
         try await withModel(directory.appending(path: "clips")) { model, board in
             let clips = model.clips

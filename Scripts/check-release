@@ -127,7 +127,8 @@ def main():
     permissions = plistlib.loads(signed.stdout) if signed.stdout else {}
     if permissions.get("com.apple.security.cs.disable-library-validation", False) is not args.non_notarized:
         sys.exit("The library validation entitlement does not match the selected signing mode.")
-    for key in ("com.apple.security.app-sandbox", "com.apple.security.files.user-selected.read-only"):
+    for key in ("com.apple.security.app-sandbox", "com.apple.security.files.user-selected.read-write",
+                "com.apple.security.files.bookmarks.app-scope"):
         if permissions.get(key) is not True:
             sys.exit(f"Missing signed entitlement: {key}")
     if permissions.get("com.apple.security.get-task-allow", False) is not False:

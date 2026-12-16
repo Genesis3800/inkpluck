@@ -131,7 +131,6 @@ final class ListMouse {
     @ObservationIgnored var beginDrag: (RowMouseView, [NSDraggingItem], NSEvent, ItemDrag) -> Void = {
         $0.beginDraggingSession(with: $1, event: $2, source: $3)
     }
-    @ObservationIgnored var windowDrag = WindowDrag()
     /// The drag under way. AppKit doesn't keep its source.
     @ObservationIgnored var drag: ItemDrag?
     @ObservationIgnored private var trail = PointerTrail()

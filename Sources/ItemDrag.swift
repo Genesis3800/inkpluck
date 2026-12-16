@@ -1,15 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// What the window does about a dragged item: it fades once the pointer has left it, so the place to drop on can be seen.
-struct WindowDrag {
-    var outsideChanged: @MainActor (Bool) -> Void = { _ in }
-}
-
-extension EnvironmentValues {
-    @Entry var windowDrag = WindowDrag()
-}
-
 /// One item dragged out of the window, or a pin dragged to another place among the pins.
 @MainActor
 final class ItemDrag: NSObject, NSDraggingSource {
@@ -17,7 +8,6 @@ final class ItemDrag: NSObject, NSDraggingSource {
     private let files: [URL]
     private let mouse: ListMouse
     private let window: NSWindow
-    private var isOutside = false
 
     init(_ item: ClipboardItem, files: [URL], mouse: ListMouse, window: NSWindow) {
         self.item = item
@@ -44,12 +34,7 @@ final class ItemDrag: NSObject, NSDraggingSource {
     }
 
     func moved(to point: NSPoint) {
-        let outside = !window.frame.contains(point)
-        if outside != isOutside {
-            isOutside = outside
-            mouse.windowDrag.outsideChanged(outside)
-        }
-        let gap = outside || item.pin == nil ? nil : mouse.gap(for: item.id, at: point)
+        let gap = item.pin == nil || !window.frame.contains(point) ? nil : mouse.gap(for: item.id, at: point)
         if gap != mouse.pinGap { mouse.pinGap = gap }
     }
 
@@ -57,11 +42,25 @@ final class ItemDrag: NSObject, NSDraggingSource {
         if !dropped, let gap = mouse.pinGap { mouse.model.movePin(item.id, above: gap.above) }
         mouse.pinGap = nil
         files.forEach { $0.stopAccessingSecurityScopedResource() }
-        // After a drop the window closes first, so it doesn't light up once more on its way out.
         mouse.model.dragEnded(dropped: dropped)
-        if isOutside { mouse.windowDrag.outsideChanged(false) }
         mouse.drag = nil
     }
+}
+
+/// A piece of text dragged out of the side pane. The window makes way for it as for a whole item.
+struct TextDrag {
+    var started: () -> Void = {}
+    var ended: (_ dropped: Bool) -> Void = { _ in }
+
+    /// Dropped on the window it came from, it hasn't gone anywhere.
+    @MainActor func ended(with operation: NSDragOperation, at point: NSPoint, from window: NSWindow?) {
+        ended(!operation.isEmpty && window?.frame.contains(point) == false)
+    }
+}
+
+extension TextDrag {
+    @MainActor
+    init(_ model: ClipboardModel) { self.init(started: { model.dragStarted(fromPane: true) }, ended: model.dragEnded) }
 }
 
 /// What other apps receive when an item is dropped on them.
@@ -84,20 +83,7 @@ struct DragContents {
             files = await model.clips.fileStates(of: clip.id).compactMap(\.url)
             writers = files.map { $0 as NSURL }
         case .clip(let clip):
-            guard let text = model.clips.text(of: clip.id) else { return }
-            let content = NSPasteboardItem()
-            content.setString(text, forType: .string)
-            if clip.kind == .link, let url = ClipKind.webAddress(text) { content.setString(url.absoluteString, forType: .URL) }
-            writers = [content]
-        }
-    }
-}
-
-extension FileState {
-    fileprivate var url: URL? {
-        switch self {
-        case .available(let url, _), .inCloud(let url): url
-        case .missing: nil
+            writers = model.clips.pasteboardItem(for: clip.id).map { [$0] } ?? []
         }
     }
 }
@@ -105,14 +91,14 @@ extension FileState {
 /// A picture from history as a file of its own.
 @MainActor
 enum PictureFile {
-    /// The name macOS gives a screenshot, without the seconds.
+    /// Named after the moment it was copied, as macOS names screenshots.
     static func name(for date: Date) -> String {
         func text(_ format: Date.FormatString) -> String {
             date.formatted(.verbatim(format, timeZone: .current, calendar: Calendar(identifier: .gregorian)))
         }
         let day = text("\(year: .padded(4))-\(month: .twoDigits)-\(day: .twoDigits)")
         let time = text("\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)).\(minute: .twoDigits)")
-        return "Screenshot \(day) at \(time).png"
+        return "Image \(day) at \(time).png"
     }
 
     /// For a drag. The app it is dropped on may read it later, so it stays until the next picture is dragged.

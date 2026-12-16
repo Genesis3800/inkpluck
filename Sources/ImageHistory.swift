@@ -117,7 +117,7 @@ final class ImageHistory {
     }
 
     func start(restoringAfterUpdate: Bool = false, captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
-               onClip: @escaping (ClipCapture, Date) -> Void = { _, _ in }, isExcluded: @escaping () -> Bool = { false },
+               onClip: @escaping (ClipCapture, _ isNew: Bool) -> Void = { _, _ in }, isExcluded: @escaping () -> Bool = { false },
                entriesChanged: @escaping () -> Void) {
         guard writer == nil else { return }
         let (stream, input) = AsyncStream<Command>.makeStream()
@@ -287,7 +287,7 @@ final class ImageHistory {
         }, onCopy: { [weak self] skipped in
             self?.skippedFromLastCopy = skipped
         }, onAccessChange: { [weak self] access in self?.access = access },
-           captureClip: captureClip, onClip: onClip, isExcluded: isExcluded)
+           captureClip: captureClip, onClip: { version, clip in onClip(clip, version != launchVersion) }, isExcluded: isExcluded)
         // Read the small preference record before the monitor's first synchronous check.
         // This also permits a launch immediately followed by Quit to flush a new clipboard image.
         do {
@@ -310,7 +310,7 @@ final class ImageHistory {
 
     private func reportUnavailable(_ error: any Error, doing task: String) {
         needsRepair = HistoryStore.needsRepair(error)
-        show(needsRepair ? error.localizedDescription + " New copies aren’t saved. Open Manage History to repair it."
+        show(needsRepair ? error.localizedDescription + " New copies aren’t saved. Open Settings to repair it."
             : "Couldn’t \(task). \(error.localizedDescription)")
     }
 

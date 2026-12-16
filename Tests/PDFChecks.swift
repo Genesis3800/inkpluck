@@ -297,7 +297,7 @@ enum PDFChecks {
 
     /// Pages are read one at a time, so a page that was left must make way.
     private static func checkLeftPages(_ directory: URL) async throws {
-        let events = EventList(), board = NSPasteboard.withUniqueName()
+        let events = EventList(), board = NSPasteboard.forChecks()
         let preparation = PreparationStandIn(remembered: ReadingStage.build)
         defer {
             preparation.releaseAll()

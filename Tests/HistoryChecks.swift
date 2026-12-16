@@ -39,7 +39,7 @@ enum HistoryChecks {
     }
 
     static func run(fixture: String, directory: URL, relaunch: Bool) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let store = HistoryStore(directory: directory)
         let model = PanelModel(pasteboard: board, historyStore: store)
@@ -187,7 +187,7 @@ enum HistoryChecks {
 
 extension HistoryChecks {
     static func settings(fixture: String, directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let store = HistoryStore(directory: directory)
         let original = try Data(contentsOf: URL(fileURLWithPath: fixture))
@@ -433,7 +433,7 @@ extension HistoryChecks {
     }
 
     private static func checkFailedClearAtQuit(_ pixels: CGImage, directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let store = HistoryStore(directory: directory)
         guard let id = try await store.insert(pixels)?.id else { throw HistoryFailure("Missing quit fixture") }
@@ -471,7 +471,7 @@ extension HistoryChecks {
         let incoming = try variant(pixels, number: 1)
         let incomingImage = try await ImageImport.decode(.bytes(incoming))
         for timing in ClipboardTiming.allCases {
-            let board = NSPasteboard.withUniqueName()
+            let board = NSPasteboard.forChecks()
             defer { board.releaseGlobally() }
             func copyImage(_ data: Data) throws {
                 board.clearContents()
@@ -536,7 +536,7 @@ extension HistoryChecks {
         let store = HistoryStore(directory: directory)
         guard let entry = try await store.insert(pixels) else { throw HistoryFailure("Missing update fixture") }
         try store.setActive(entry.id)
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: store)
 
@@ -577,7 +577,7 @@ extension HistoryChecks {
         for id in ids { _ = try store.saveTranscript("AIRWAY", for: id) }
         let first = ids[0]
         try store.setActive(first)
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.opened()
@@ -680,7 +680,7 @@ extension HistoryChecks {
         let pair = try await seedArchive(pixels, directory: externalDirectory, count: 2, limit: 20)
         let externalStore = HistoryStore(directory: externalDirectory)
         try externalStore.setActive(pair[1])
-        let emptyBoard = NSPasteboard.withUniqueName()
+        let emptyBoard = NSPasteboard.forChecks()
         defer { emptyBoard.releaseGlobally() }
         let reviewing = PanelModel(pasteboard: emptyBoard, historyStore: externalStore)
         reviewing.opened()
@@ -708,7 +708,7 @@ extension HistoryChecks {
         let ids = try await seedArchive(pixels, directory: directory, count: 3, limit: 20)
         let survivor = ids[2]
         let store = HistoryStore(directory: directory)
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let history = ImageHistory(store: store, pasteboard: board)
         history.search.prioritizeEditor(true)
@@ -763,7 +763,7 @@ extension HistoryChecks {
         let index = directory.appending(path: "index.json")
         let seedFolder = directory.appending(path: "entry-\(seedID)")
         let store = HistoryStore(directory: directory)
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.startHistory()
@@ -853,7 +853,7 @@ extension HistoryChecks {
 
     private static func checkMissingIndex(_ pixels: CGImage, directory: URL) async throws {
         let store = HistoryStore(directory: directory)
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         try expect(try await store.snapshot().entries.isEmpty, "A first launch with no index opens empty history")
         let secondImage = try await ImageImport.decode(.bytes(variant(pixels, number: 2)))
@@ -947,7 +947,7 @@ extension HistoryChecks {
 
 extension HistoryChecks {
     private static func checkLegacySelections(_ image: CGImage, directory: URL) async throws {
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let store = HistoryStore(directory: directory)
         guard let id = try await store.insert(image)?.id else { throw HistoryFailure("Missing legacy image") }
@@ -1104,7 +1104,7 @@ extension HistoryChecks {
         let blocked = try leftover("removing-\(UUID())", lockFile: false).appending(path: "image.png")
         try files.setAttributes([.immutable: true], ofItemAtPath: blocked.path)
         defer { try? files.setAttributes([.immutable: false], ofItemAtPath: blocked.path) }
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         model.startHistory()
@@ -1190,7 +1190,7 @@ extension HistoryChecks {
         let records = archive["entries"] as! [[String: Any]]
         archive["entries"] = records + records
         try JSONSerialization.data(withJSONObject: archive).write(to: index, options: .atomic)
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let history = ImageHistory(store: HistoryStore(directory: directory), pasteboard: board)
         history.search.prioritizeEditor(true)
@@ -1263,7 +1263,7 @@ extension HistoryChecks {
     private static func checkNoticesClear(_ pixels: CGImage, directory: URL) async throws {
         let store = HistoryStore(directory: directory)
         guard let first = try await store.insert(pixels) else { throw HistoryFailure("Missing notice fixture") }
-        let board = NSPasteboard.withUniqueName()
+        let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let history = ImageHistory(store: store, pasteboard: board)
         history.search.prioritizeEditor(true)

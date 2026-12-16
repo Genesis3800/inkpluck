@@ -38,8 +38,12 @@ struct PanelLayout: Equatable {
 
     /// The window has room for the reader from the start, so the list doesn't have to move when the pane opens. Where no pane
     /// shows, the window is clear, and clicks go to what is behind it.
-    var window: CGRect {
-        let pane = readerWidth + Self.divider
+    var window: CGRect { visiblePart(paneWidth: readerWidth) }
+
+    /// The part of the window that shows with a pane of this width, or with none.
+    func visiblePart(paneWidth: CGFloat) -> CGRect {
+        guard paneWidth > 0 else { return list }
+        let pane = paneWidth + Self.divider
         return CGRect(x: list.minX - (side == .left ? pane : 0), y: list.minY, width: list.width + pane, height: list.height)
     }
 

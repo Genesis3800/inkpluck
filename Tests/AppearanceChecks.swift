@@ -4,7 +4,7 @@ import SwiftUI
 @MainActor
 enum AppearanceChecks {
     static func run(directory: URL) async throws {
-        let clipboard = NSPasteboard.withUniqueName()
+        let clipboard = NSPasteboard.forChecks()
         defer { clipboard.releaseGlobally() }
         let model = PanelModel(pasteboard: clipboard, historyStore: HistoryStore(directory: directory))
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {

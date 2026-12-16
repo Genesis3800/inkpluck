@@ -25,8 +25,7 @@ struct ReaderView: View {
     var press: (ClipboardModel.Key) -> Bool = { _ in false }
     var copySelection: (() -> Void)?
     var copyAllText: (() -> Void)?
-    /// Text was dragged from the box into another app.
-    var draggedOut: () -> Void = {}
+    var drag = TextDrag()
 
     @State private var zoom = CanvasZoom()
     @State private var boxHasKeyboard = false
@@ -162,7 +161,7 @@ struct ReaderView: View {
             .modifier(ReaderBox(isEditing: false))
         } else {
             ReaderTextBox(reader: reader, actions: ReaderTextActions(copyAll: reader.picked == .words ? copyPicked : copyAll,
-                                                                     stepBack: { _ = press(.escape) }, draggedOut: draggedOut),
+                                                                     stepBack: { _ = press(.escape) }, drag: drag),
                           focused: $boxHasKeyboard)
         }
     }
