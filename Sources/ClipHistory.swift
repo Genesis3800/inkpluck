@@ -35,11 +35,11 @@ class ClipHistory {
         }
     }
 
-    /// Saves what was copied. The same thing copied again moves to the top instead of appearing twice, unless it is only what
-    /// the clipboard already held when Inkpluck opened. Beyond `limit` the oldest clips that aren't pinned go.
-    func add(_ capture: ClipCapture, at date: Date, limit: Int, isNew: Bool = true) {
+    /// Saves what was copied. The same thing copied again moves to the top instead of appearing twice. Beyond `limit` the
+    /// oldest clips that aren't pinned go.
+    func add(_ capture: ClipCapture, at date: Date, limit: Int) {
         publish("save what you copied") {
-            let (id, snapshot) = try store.add(capture, at: date, limit: limit, isNew: isNew)
+            let (id, snapshot) = try store.add(capture, at: date, limit: limit)
             if case .files(let urls) = capture { keepAccess(to: urls, for: id) }
             return snapshot
         }
@@ -118,6 +118,8 @@ class ClipHistory {
     }
 
     func remove(_ ids: Set<UUID>) { publish("delete the item") { try store.remove(ids) } }
+
+    func removeAll() { publish("delete the items") { try store.removeAll() } }
 
     /// Applies a lower limit at once. Pinned clips stay.
     func trim(to limit: Int) { publish("remove the oldest items") { try store.trim(to: limit) } }

@@ -82,7 +82,7 @@ final class ImageHistory {
         case repaired(HistoryStore.Snapshot, CheckedContinuation<Void, any Error>)
         case unavailable(any Error)
         case failure(String)
-        case unreadable(URL, isNew: Bool)
+        case unreadable(URL)
     }
 
     init(store: HistoryStore, pasteboard: NSPasteboard, readers: TextReaders = .system,
@@ -99,14 +99,14 @@ final class ImageHistory {
     }
 
     func start(captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
-               onClip: @escaping (ClipCapture, _ isNew: Bool) -> Void = { _, _ in }, isExcluded: @escaping () -> Bool = { false },
+               onClip: @escaping (ClipCapture) -> Void = { _ in }, isExcluded: @escaping () -> Bool = { false },
                entriesChanged: @escaping () -> Void) {
         guard writer == nil else { return }
         // The clipboard counts from the start again after logging in, so a later copy could get the number of an old one.
         if let ignored = try? store.settings().ignoredClipboard, ignored != HistoryClipboardVersion(pasteboard) { try? store.ignore(nil) }
-        let deliver = { [store] (clip: ClipCapture, isNew: Bool) in
-            // Another running copy may have paused saving.
-            if (try? store.settings().isPaused) != true { onClip(clip, isNew) }
+        let deliver = { [store] (clip: ClipCapture) in
+            // Another running copy may have paused saving. If that can't be told, nothing is saved.
+            if (try? store.settings().isPaused) == false { onClip(clip) }
         }
         let (stream, input) = AsyncStream<Command>.makeStream()
         let (updates, output) = AsyncStream<Update>.makeStream()
@@ -115,17 +115,12 @@ final class ImageHistory {
         writer = Task(name: "Save image history in order") { @concurrent [store, quitting, boardName = pasteboard.name] in
             do { output.yield(.initial(try await store.snapshot())) }
             catch { output.yield(.unavailable(error)) }
-            /// A copy whose pictures aren't all saved, as the disk is full or Inkpluck quits. The next launch looks at it again.
-            var unfinished: HistoryClipboardVersion?
             for await command in stream {
                 switch command {
                 case .drain(let completion):
                     completion()
                 case .capture(let capture):
-                    if case .file = capture.input, quitting.isRequested {
-                        unfinished = capture.version
-                        continue
-                    }
+                    if case .file = capture.input, quitting.isRequested { continue }
                     do {
                         let decoded = try await ImageImport.decodeKeepingSize(capture.input)
                         if let insertion = try await store.capture(decoded.image, at: capture.date, promoteExisting: capture.promoteExisting,
@@ -133,14 +128,10 @@ final class ImageHistory {
                                                                    pixelsPerPoint: decoded.pixelsPerPoint) {
                             output.yield(.inserted(insertion))
                         }
-                    } catch let failure as ImageImport.Failure {
-                        // Still a file that was copied, unless it was deleted since an earlier launch saved the picture.
-                        // An advertised clipboard image can disappear while being read.
-                        if case .file(let url) = capture.input, capture.promoteExisting || failure != .unreadableFile {
-                            output.yield(.unreadable(url, isNew: capture.promoteExisting))
-                        }
+                    } catch is ImageImport.Failure {
+                        // Still a file that was copied. An advertised clipboard image can disappear while being read.
+                        if case .file(let url) = capture.input, capture.promoteExisting { output.yield(.unreadable(url)) }
                     } catch {
-                        unfinished = capture.version
                         output.yield(.failure("Couldn’t save the image in history. \(error.localizedDescription)"))
                     }
                 case .copyPicture(let id, let version, let completion):
@@ -164,7 +155,7 @@ final class ImageHistory {
                         output.yield(.finished { completion.resume(throwing: error) })
                     }
                 case .ignore(let clipboard):
-                    if clipboard != unfinished { try? store.ignore(clipboard) }
+                    try? store.ignore(clipboard)
                 case .change(let plan, let clipboard, let delivered, let date, let completion):
                     do {
                         let outcome = try store.apply(plan, clipboard: clipboard, clipboardWasDelivered: delivered, requestedAt: date)
@@ -240,8 +231,8 @@ final class ImageHistory {
                 case .unavailable(let error):
                     reportUnavailable(error, doing: "load image history")
                     entriesChanged()
-                case .unreadable(let url, let isNew):
-                    deliver(.files([url]), isNew)
+                case .unreadable(let url):
+                    deliver(.files([url]))
                 case .failure(let message):
                     if !needsRepair { show(message, from: .capture) }
                     if !isReady { entriesChanged() }
@@ -264,9 +255,10 @@ final class ImageHistory {
         }, onCopy: { [weak self] skipped in
             self?.skippedFromLastCopy = skipped
         }, onAccessChange: { [weak self] access in self?.access = access },
-           captureClip: captureClip, onClip: { version, clip in deliver(clip, version != launchVersion) },
-           onSettled: { [pasteboard] version in
-            // Otherwise the next launch would save a text that was deleted since, or a copy from an excluded app.
+           captureClip: {
+            // Nobody knows which app a text copied before the launch came from, or whether it was deleted from the list since.
+            $0.changeCount == launchVersion ? nil : captureClip($0)
+        }, onClip: deliver, onExcluded: { [pasteboard] version in
             input.yield(.ignore(HistoryClipboardVersion(pasteboard, version: version)))
         }, isExcluded: isExcluded)
         // Read the small preference record before the monitor's first synchronous check.
@@ -419,12 +411,6 @@ final class ImageHistory {
     }
 
     func checkClipboard() { monitor?.checkNow() }
-
-    /// Something other than a picture was deleted. If it is still on the clipboard, the next launch must not save it again.
-    func ignoreDeliveredCopy() {
-        guard let monitor, monitor.settled == pasteboard.changeCount else { return }
-        commands?.yield(.ignore(HistoryClipboardVersion(pasteboard)))
-    }
 
     func pauseCaptureForUpdate(_ drained: @escaping @MainActor () -> Void) {
         // Leave unread clipboard images for next launch. Drain already accepted captures before checking the edited row.

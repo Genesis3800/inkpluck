@@ -60,9 +60,7 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
         PictureFile.removeTemporary()
         model.closeWindow = { [panel] in panel.close() }
         reader.captureClip = ClipImport.capture(from:)
-        reader.onClip = { [clips, preferences] capture, isNew in
-            clips.add(capture, at: Date(), limit: preferences.textLimit, isNew: isNew)
-        }
+        reader.onClip = { [clips, preferences] in clips.add($0, at: Date(), limit: preferences.textLimit) }
         reader.isExcluded = { [preferences] in
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier.map(preferences.excludedApps.contains) == true
         }

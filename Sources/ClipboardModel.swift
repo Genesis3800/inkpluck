@@ -712,7 +712,6 @@ final class ClipboardModel {
             }
         } else {
             clips.remove([item.id])
-            reader.ignoreDeliveredCopy()
         }
     }
 

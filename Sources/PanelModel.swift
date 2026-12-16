@@ -111,10 +111,10 @@ final class PanelModel {
 
     /// Images were added, removed or changed.
     @ObservationIgnored var historyChanged: (() -> Void)?
-    /// Reads a copied text or files, and receives what it read. The app connects these to the clipboard window's list. A clip
-    /// that the clipboard already held when Inkpluck opened isn't new.
+    /// Reads a copied text or files, and receives what it read, unless the clipboard already held it when Inkpluck opened.
+    /// The app connects these to the clipboard window's list.
     @ObservationIgnored var captureClip: (NSPasteboard) -> ClipCapture? = { _ in nil }
-    @ObservationIgnored var onClip: (ClipCapture, _ isNew: Bool) -> Void = { _, _ in }
+    @ObservationIgnored var onClip: (ClipCapture) -> Void = { _ in }
     /// Whether the app in front is one whose copies are never saved.
     @ObservationIgnored var isExcluded: () -> Bool = { false }
     /// Counts the user's own selections and edits, so the window can tell them from a saved selection that came back.
@@ -143,7 +143,7 @@ final class PanelModel {
     }
 
     func startHistory() {
-        history?.start(captureClip: { [weak self] in self?.captureClip($0) }, onClip: { [weak self] in self?.onClip($0, $1) },
+        history?.start(captureClip: { [weak self] in self?.captureClip($0) }, onClip: { [weak self] in self?.onClip($0) },
                        isExcluded: { [weak self] in self?.isExcluded() ?? false }) { [weak self] in self?.historyChanged?() }
     }
 
@@ -1304,8 +1304,6 @@ extension PanelModel {
             history.report("Couldn’t delete from history. \(error.localizedDescription)")
         }
     }
-
-    func ignoreDeliveredCopy() { history?.ignoreDeliveredCopy() }
 
     /// Shows a page of a PDF, which isn't in history. Its selections last until Inkpluck quits.
     func showPage(_ pixels: CGImage, pixelsPerPoint: CGFloat, id: UUID) {

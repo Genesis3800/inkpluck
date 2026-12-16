@@ -100,15 +100,16 @@ final class ClipStore: Sendable {
 
     // MARK: Changing
 
-    /// Saves a copy. A text or files copied before keep their identity and their pin, and their date too unless the copy is new.
-    func add(_ capture: ClipCapture, at date: Date, limit: Int, isNew: Bool = true) throws -> (id: UUID, snapshot: Snapshot) {
+    /// Saves a copy. A text or files copied before keep their identity and their pin.
+    func add(_ capture: ClipCapture, at date: Date, limit: Int) throws -> (id: UUID, snapshot: Snapshot) {
         var contents = Contents(capture, at: date)
         let snapshot = try change { index in
             let digest = contents.text.map(Self.digest), paths = contents.clip.files.map(\.path)
             if let position = index.rows.firstIndex(where: { $0.digest == digest && $0.clip.files.map(\.path) == paths }) {
                 let known = index.rows.remove(at: position).clip
                 var saved = (try? self.contents(of: known.id)) ?? Contents(clip: known, text: contents.text)
-                if isNew { saved.clip.date = date }
+                saved.clip.date = date
+                // A copy without formatting leaves the saved one as it is. Copy as Plain Text makes such a copy too.
                 if contents.rtf != nil || contents.html != nil { (saved.rtf, saved.html) = (contents.rtf, contents.html) }
                 contents = saved
             }
@@ -121,20 +122,37 @@ final class ClipStore: Sendable {
 
     /// Changes one clip. Nothing happens if it has been removed in the meantime.
     func update(_ id: UUID, _ body: (inout Contents) -> Void) throws -> Snapshot {
-        try change { index in
+        var replaced: Contents?
+        return try change { index in
             guard let position = index.rows.firstIndex(where: { $0.clip.id == id }) else { return }
             let saved = try contents(of: id)
             var contents = saved
             body(&contents)
             guard contents != saved else { return }
+            replaced = saved
             let row = try save(&contents)
             index.rows[position] = row
             if row.digest != nil { index.rows.removeAll { $0.clip.id != id && $0.digest == row.digest && $0.clip.pin == nil } }
+        } undo: {
+            // The list still shows the old text, so that has to be what is copied and opened.
+            if var replaced { _ = try? save(&replaced) }
         }
     }
 
-    func remove(_ ids: Set<UUID>) throws -> Snapshot {
-        try change { $0.rows.removeAll { ids.contains($0.clip.id) } }
+    func remove(_ ids: Set<UUID>) throws -> Snapshot { try remove { ids.contains($0) } }
+
+    /// Removes every clip, also one that another running copy of Inkpluck has just saved.
+    func removeAll() throws -> Snapshot { try remove { _ in true } }
+
+    private func remove(_ isChosen: (UUID) -> Bool) throws -> Snapshot {
+        try change { index in
+            for id in index.rows.map(\.clip.id) where isChosen(id) {
+                // As with pictures, a locked file keeps its row, so that the user can unlock it and try again.
+                let isLocked = try? clipURL(id).resourceValues(forKeys: [.isUserImmutableKey]).isUserImmutable
+                if isLocked == true { throw CocoaError(.fileWriteNoPermission) }
+            }
+            index.rows.removeAll { isChosen($0.clip.id) }
+        }
     }
 
     /// Removes the oldest clips beyond the limit. Pinned ones stay and don't count.
@@ -142,8 +160,8 @@ final class ClipStore: Sendable {
         try change { $0.trim(to: limit) }
     }
 
-    /// Changes the index while no other running copy of Inkpluck can.
-    private func change(_ body: (inout Index) throws -> Void) throws -> Snapshot {
+    /// Changes the index while no other running copy of Inkpluck can. `undo` runs if the new index can't be saved.
+    private func change(_ body: (inout Index) throws -> Void, undo: () -> Void = {}) throws -> Snapshot {
         try locked {
             var index = try readIndex()
             let before = index.rows
@@ -155,10 +173,15 @@ final class ClipStore: Sendable {
             catch {
                 // Without its row, a new clip can't be seen or deleted.
                 removeFiles(of: index.rows, except: before)
+                undo()
                 throw error
             }
             // The files go last. A crash leaves one that nothing needs, rather than a row without its text.
             removeFiles(of: before, except: index.rows)
+            // A removed or edited text doesn't stay in memory either.
+            for digest in Set(before.compactMap(\.digest)).subtracting(index.rows.compactMap(\.digest)) {
+                searchable.removeObject(forKey: digest as NSData)
+            }
             return Snapshot(clips: index.rows.map(\.clip), usedBytes: index.rows.reduce(0) { $0 + $1.storedBytes })
         }
     }
@@ -313,7 +336,8 @@ extension CopiedFile {
                                          .ubiquitousItemDownloadingStatusKey]
         guard !url.pathComponents.contains(where: { $0 == ".Trash" || $0 == ".Trashes" }),
               let values = try? url.resourceValues(forKeys: keys) else { return .missing }
-        if hasMoved {
+        // The bookmark of a symbolic link leads to the file behind it, without counting as a move. The row has to name that file.
+        if hasMoved || url.lastPathComponent != name {
             name = url.lastPathComponent
             path = url.path
             bookmark = (try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess])) ?? bookmark

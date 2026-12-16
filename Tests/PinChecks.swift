@@ -440,7 +440,7 @@ enum PinChecks {
                 defer { whileReading() }
                 let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
                 return files.isEmpty ? texts(board) : .files(files)
-            }, onClip: { [unowned self] _, clip in
+            }, onClip: { [unowned self] clip in
                 switch clip {
                 case .text(let text, _, _): events.append(text)
                 case .files(let files): events.append("\(files.count) files")
@@ -549,6 +549,13 @@ enum PinChecks {
         try check(collector.events.isEmpty && collector.reads == 0, "A change of access doesn't bring back a copy from an excluded app")
         copyText("ordinary", to: board)
         try check(collector.check() == ["ordinary"], "The next copy from another app is delivered")
+        collector.isExcluded = true
+        _ = collector.check()
+        copyText("secret right before switching apps", to: board)
+        collector.isExcluded = false
+        try check(collector.check().isEmpty && collector.check().isEmpty, "A copy stays out if an excluded app was in front until just before the check")
+        copyText("ordinary again", to: board)
+        try check(collector.check() == ["ordinary again"], "The one after it is delivered")
 
         collector.monitor.suspendedForUpdate = true
         collector.isExcluded = true
@@ -564,17 +571,15 @@ enum PinChecks {
     private final class Connection {
         private(set) var texts: [String] = []
         private(set) var files: [String] = []
-        private(set) var isNew: [Bool] = []
         var isExcluded = false
 
         func connect(_ model: PanelModel) {
             model.captureClip = ClipImport.capture(from:)
-            model.onClip = { [unowned self] clip, isNew in
+            model.onClip = { [unowned self] clip in
                 switch clip {
                 case .text(let text, _, _): texts.append(text)
                 case .files(let urls): files += urls.map(\.lastPathComponent)
                 }
-                self.isNew.append(isNew)
             }
             model.isExcluded = { [unowned self] in isExcluded }
         }
@@ -598,8 +603,9 @@ enum PinChecks {
         let model = makeModel(directory, board)
         app.connect(model)
         model.startHistory()
-        try check(app.texts == ["before launch"], "A text copied before the first launch is collected at once")
         try await waitUntil("history ready") { model.historySettingsReady }
+        try await ReadingChecks.settle(0.5)
+        try check(app.texts.isEmpty, "A text copied before the launch is left out, as it can come from any app")
         await model.setAutomaticCollection(false)
         copyText("while paused", to: board)
         try await ReadingChecks.settle(0.5)
@@ -607,8 +613,7 @@ enum PinChecks {
         try await ReadingChecks.settle(0.5)
         copyText("after resuming", to: board)
         try await waitUntil("text after resuming") { app.texts.last == "after resuming" }
-        try check(app.texts == ["before launch", "after resuming"] && app.isNew == [false, true],
-                  "Texts copied while paused stay out after resuming, and only the one from before the launch isn't new")
+        try check(app.texts == ["after resuming"], "Texts copied while paused stay out after resuming")
 
         let picture = try await collect(0, in: model, from: board)
         copyText("cleared", to: board)
@@ -735,6 +740,12 @@ enum PinChecks {
         board.writeObjects([file as NSURL])
         try await ReadingChecks.settle(0.5)
         try check(second.files.isEmpty, "Nor a picture file that can't be read")
+        let index = directory.appending(path: "index.json"), saved = try Data(contentsOf: index)
+        try Data("{".utf8).write(to: index, options: .atomic)
+        copyText("while the setting can't be read", to: board)
+        try await ReadingChecks.settle(0.5)
+        try saved.write(to: index, options: .atomic)
+        try check(second.texts.isEmpty, "Nor any text while it can't tell whether saving is paused")
         await paused.setAutomaticCollection(true)
         copyText("after resuming", to: board)
         try await waitUntil("text after resuming") { second.texts == ["after resuming"] }
@@ -759,20 +770,19 @@ enum PinChecks {
         board.writeObjects([damaged as NSURL])
         let app = Connection()
         let model = try await app.launch(history, board)
-        try check(app.files == ["Paper birds.png"] && app.isNew == [false] && model.historyEntries.isEmpty,
-                  "A picture file that can't be read is kept as a file, and isn't new if it was copied before the launch")
+        try check(app.files.isEmpty && model.historyEntries.isEmpty, "A picture file that can't be read is left out if it was copied before the launch")
         board.clearContents()
         board.writeObjects([damaged, large, good] as [NSURL])
-        try await waitUntil("three files") { app.files.count == 3 && model.historyEntries.count == 1 }
-        try check(Set(app.files) == ["Paper birds.png", "Poster.tiff"] && app.isNew == [false, true, true],
-                  "So is one that is too large, while the others of the same copy become pictures")
+        try await waitUntil("two files and a picture") { app.files.count == 2 && model.historyEntries.count == 1 }
+        try check(Set(app.files) == ["Paper birds.png", "Poster.tiff"],
+                  "Copied later it is kept as a file, as is one that is too large, while the others of the same copy become pictures")
         await model.finishHistory()
 
         try FileManager.default.removeItem(at: good)
         let next = Connection()
         let restarted = try await next.launch(history, board)
-        try check(!next.files.contains("Harbour.png") && restarted.historyEntries.count == 1,
-                  "A picture whose file has been deleted since doesn't come back as a missing file at the next launch")
+        try check(next.files.isEmpty && restarted.historyEntries.count == 1,
+                  "None of them comes back as a file at the next launch, also not a picture whose file has been deleted since")
         await restarted.finishHistory()
     }
 }

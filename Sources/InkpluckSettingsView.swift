@@ -228,7 +228,7 @@ final class StorageSettings {
             preferences.textLimit = limit
             clips.trim(to: limit)
         case .everything:
-            clips.remove(Set(clips.clips.map(\.id)))
+            clips.removeAll()
             if model.storageConfirmation == nil { await model.requestClearHistory() }
         }
         await model.confirmStorageChange()
