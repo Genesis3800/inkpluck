@@ -83,6 +83,8 @@ final class ClipStore: Sendable {
         for row in index.rows where !Task.isCancelled {
             if searchableText(of: row).range(of: query) != nil { found.insert(row.clip.id) }
         }
+        // A text that was deleted during the search was put back into memory by it.
+        if let now = try? locked({ try readIndex() }) { forgetTexts(of: index.rows, except: now.rows) }
         return found
     }
 
@@ -96,6 +98,13 @@ final class ClipStore: Sendable {
         // The text may have been edited since the index was read.
         searchable.setObject(normalized as NSData, forKey: Self.digest(of: text) as NSData, cost: normalized.count)
         return normalized
+    }
+
+    /// Removed and edited texts don't stay in memory.
+    private func forgetTexts(of rows: [Index.Row], except kept: [Index.Row]) {
+        for digest in Set(rows.compactMap(\.digest)).subtracting(kept.compactMap(\.digest)) {
+            searchable.removeObject(forKey: digest as NSData)
+        }
     }
 
     // MARK: Changing
@@ -180,10 +189,7 @@ final class ClipStore: Sendable {
             }
             // The files go last. A crash leaves one that nothing needs, rather than a row without its text.
             removeFiles(of: before, except: index.rows)
-            // A removed or edited text doesn't stay in memory either.
-            for digest in Set(before.compactMap(\.digest)).subtracting(index.rows.compactMap(\.digest)) {
-                searchable.removeObject(forKey: digest as NSData)
-            }
+            forgetTexts(of: before, except: index.rows)
             return Snapshot(clips: index.rows.map(\.clip), usedBytes: index.rows.reduce(0) { $0 + $1.storedBytes })
         }
     }
@@ -338,9 +344,10 @@ extension CopiedFile {
                                          .ubiquitousItemDownloadingStatusKey]
         guard !url.pathComponents.contains(where: { $0 == ".Trash" || $0 == ".Trashes" }),
               let values = try? url.resourceValues(forKeys: keys) else { return .missing }
-        // The bookmark of a symbolic link leads to the file behind it, without counting as a move. The row has to name that file.
-        if hasMoved || url.lastPathComponent != name {
-            name = url.lastPathComponent
+        // The bookmark of a symbolic link leads to the file behind it, without counting as a move. The row has to name that file,
+        // but keeps the link's place, by which it is known when the link is copied again.
+        name = url.lastPathComponent
+        if hasMoved {
             path = url.path
             bookmark = (try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess])) ?? bookmark
         }
