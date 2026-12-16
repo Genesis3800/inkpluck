@@ -101,9 +101,8 @@ enum PictureFile {
         return "Image \(day) at \(time).png"
     }
 
-    private static var folder: URL {
-        FileManager.default.temporaryDirectory.appending(path: "Dragged Picture", directoryHint: .isDirectory)
-    }
+    /// The checks use another one.
+    static var folder = FileManager.default.temporaryDirectory.appending(path: "Dragged Picture", directoryHint: .isDirectory)
 
     /// The picture in the folder.
     private static var dragged: UUID?
