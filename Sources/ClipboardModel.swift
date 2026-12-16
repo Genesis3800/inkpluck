@@ -306,7 +306,6 @@ final class ClipboardModel {
     }
 
     private func historyChanged() {
-        PictureFile.removeTemporary(unlessIn: Set(reader.historyEntries.map(\.id)))
         itemsChanged()
         showNewestPicture()
     }

@@ -108,8 +108,11 @@ enum PictureFile {
     private static var dragged: UUID?
 
     /// A picture that was dragged out leaves this Mac's disk no later than the history does.
-    static func removeTemporary(unlessIn history: Set<UUID> = []) {
-        if let dragged, history.contains(dragged) { return }
+    static func removeTemporary(ifIn removed: Set<UUID>) {
+        if let dragged, removed.contains(dragged) { removeTemporary() }
+    }
+
+    static func removeTemporary() {
         dragged = nil
         try? FileManager.default.removeItem(at: folder)
     }

@@ -269,6 +269,7 @@ final class PanelModel {
 
     /// Nothing shows an image that has left the history, so the reader lets go of it too.
     private func discardRemovedImages(_ removed: Set<UUID>) {
+        PictureFile.removeTemporary(ifIn: removed)
         if let stashed = displayedProgress?.image, removed.contains(stashed) { displayedProgress = nil }
         if loadingHistoryID.map(removed.contains) == true { invalidateWork() }
         // A removed image's ring goes at once.

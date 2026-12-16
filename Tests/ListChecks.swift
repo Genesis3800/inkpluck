@@ -312,7 +312,7 @@ enum ListChecks {
     // MARK: Dragging
 
     private static func checkDragging(_ directory: URL) async throws {
-        let stage = try await Stage(directory, pictures: 1)
+        let stage = try await Stage(directory, pictures: 2)
         defer { stage.close() }
         let model = stage.model
         let drop = NSPasteboard.forChecks()
@@ -367,12 +367,17 @@ enum ListChecks {
         try check(lifted == nil && !model.isDragging, "An item whose button is let go before it is ready stays in its row")
 
         let again = try await dropped(picture).readObjects(forClasses: [NSURL.self]) as? [URL]
-        guard let copy = again?.first else { throw CheckFailure("No file.") }
+        guard let copy = again?.first, let other = model.recentItems.last(where: \.isImage), other.id != picture.id
+        else { throw CheckFailure("No file or no other picture.") }
+        model.delete(other.id)
+        model.commitDeletion()
+        try await waitUntil("the other picture to leave") { model.reader.historyEntries.map(\.id) == [picture.id] }
+        try check(FileManager.default.fileExists(atPath: copy.path), "Deleting another picture leaves the file of the dragged one")
         model.delete(picture.id)
         let isKept = FileManager.default.fileExists(atPath: copy.path)
         model.commitDeletion()
-        try check(isKept && !FileManager.default.fileExists(atPath: copy.path),
-                  "Once a dragged picture is deleted for good, the file made for the drag is gone too")
+        try check(isKept, "The file made for a drag stays while Undo can bring its picture back")
+        try await waitUntil("the file made for the drag to go with its picture") { !FileManager.default.fileExists(atPath: copy.path) }
     }
 
     private static func checkMovingPins(_ directory: URL) async throws {
