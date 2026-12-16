@@ -27,7 +27,7 @@ enum PinChecks {
     nonisolated private static let words = "HARBOUR FERRIES"
     nonisolated private static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
 
-    private static func makeModel(_ directory: URL, _ board: NSPasteboard) -> PanelModel {
+    static func makeModel(_ directory: URL, _ board: NSPasteboard) -> PanelModel {
         let readers = TextReaders(document: { pixels in
             TextReading(size: CGSize(width: pixels.width, height: pixels.height), text: words, lines: [], tables: [], links: [])
         }, liveText: nil, clock: SystemReadingClock())

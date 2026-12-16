@@ -162,7 +162,7 @@ enum ClipboardModelChecks {
             ("opening", checkOpening), ("arrivals", checkArrivals), ("pointing", checkPointing), ("holding", checkHolding),
             ("cells", checkCells), ("escape", checkEscape), ("arrows", checkArrows), ("return", checkReturn),
             ("numbers", checkNumbers), ("order", checkOrder), ("pins", checkPins), ("deleting", checkDeleting),
-            ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
+            ("captions", checkDeletedCaption), ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
             ("late-results", checkLateResults), ("pausing", checkPausing), ("pictures", checkPictures),
             ("picture-text", checkPictureText), ("failures", checkFailures), ("speed", checkSpeed)
         ]
@@ -756,6 +756,36 @@ enum ClipboardModelChecks {
         try check(model.item(ids[3]) != nil, "A deleted text that is copied again before Undo ends is back in the list")
         try await stage.pass(8)
         try check(isStored(ids[3]) && model.item(ids[3]) != nil && model.deleted == nil, "It stays once Undo has ended")
+        await stage.finish()
+    }
+
+    /// The next launch looks again at a copy that also holds a picture.
+    private static func checkDeletedCaption(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model, clips = stage.clips
+        stage.reader.captureClip = ClipImport.capture(from:)
+        stage.reader.onClip = { clip, _ in if case .text(let text, _, _) = clip { clips.copied(text, at: 1) } }
+        try await stage.open()
+        let item = NSPasteboardItem()
+        item.setString("Old Quay at 08:15", forType: .string)
+        item.setData(try ReadingStage.picture(number: 1), forType: .png)
+        stage.board.clearContents()
+        stage.board.writeObjects([item])
+        try await waitUntil("a text and a picture") { model.recentItems.count == 2 }
+        model.delete(clips.clips[0].id)
+        model.closed()
+        try await ReadingChecks.settle(0.3)
+
+        var arrived = 0
+        let restarted = PinChecks.makeModel(root, stage.board)
+        restarted.captureClip = ClipImport.capture(from:)
+        restarted.onClip = { _, _ in arrived += 1 }
+        restarted.startHistory()
+        try await waitUntil("restart") { restarted.historySettingsReady }
+        try await ReadingChecks.settle(0.5)
+        try check(clips.clips.isEmpty && arrived == 0 && restarted.historyEntries.count == 1,
+                  "A deleted text that came with a picture doesn't come back at the next launch")
+        await restarted.finishHistory()
         await stage.finish()
     }
 
