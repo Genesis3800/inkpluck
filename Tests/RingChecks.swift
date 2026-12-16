@@ -425,7 +425,7 @@ extension RingChecks {
         try check(model.activeHistoryID == stage.ids[0] && model.notice == "Couldn’t read the text in this image.",
                   "The image being left can fail while the next one decodes")
         try await waitUntil("second image") { model.activeHistoryID == stage.ids[1] && model.result?.fragmentMap != nil }
-        try check(model.footerNotice == nil && model.result?.analysis.transcript == stage.text(1),
+        try check(model.notice == nil && model.result?.analysis.transcript == stage.text(1),
                   "Its failure doesn't show on the image that opens")
         await stage.finish()
     }
@@ -532,7 +532,7 @@ extension PanelModel {
 @MainActor
 final class StandInUpdates: UpdateChecking {
     var canCheck: Bool { true }
-    var availableUpdate: UpdateOffer? { UpdateOffer(build: "99", displayVersion: "9.9") }
+    var availableUpdate: String? { "9.9" }
     var didJustUpdate: Bool { false }
     var automaticChecks: Bool { false }
     func setAutomaticChecks(_ enabled: Bool) {}

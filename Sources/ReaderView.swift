@@ -37,17 +37,14 @@ struct ReaderView: View {
             footer
                 .frame(height: PanelMetrics.readerFooterHeight)
                 .background(Glass.firm)
-                .overlay(alignment: .top) { Rectangle().fill(Glass.line).frame(height: 1) }
+                .overlay(alignment: .top) { GlassLine() }
         }
         .background { shortcuts }
         .task(id: Search(query: query, image: image, usesBackup: reader.result?.usesBackup, hasPlaces: reader.result?.fragmentMap != nil)) { await findMatches() }
-        .onChange(of: message) { _, message in
-            if let message { AccessibilityNotification.Announcement(message).post() }
+        .onChange(of: reader.notice) { _, notice in
+            if let notice { AccessibilityNotification.Announcement(notice).post() }
         }
     }
-
-    /// A page is never in the image history, so the reader's warning that its picture has left it means nothing here.
-    private var message: String? { isPage ? reader.notice : reader.footerNotice }
 
     private var image: ObjectIdentifier? { reader.result.map { ObjectIdentifier($0.image) } }
 
@@ -126,7 +123,7 @@ struct ReaderView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ReaderMessage(text: message ?? "No text found in this \(isPage ? "page" : "picture")")
+                ReaderMessage(text: reader.notice ?? "No text found in this \(isPage ? "page" : "picture")")
             }
         } else {
             HStack(alignment: .top, spacing: 12) {
@@ -212,7 +209,7 @@ struct ReaderView: View {
     }
 
     /// The main button itself says Copied, so only what else happened is said beside it.
-    private var notice: String? { message.flatMap { buttonNotices.contains($0) ? nil : $0 } }
+    private var notice: String? { reader.notice.flatMap { buttonNotices.contains($0) ? nil : $0 } }
     private var buttonNotices: [String] { reader.picked == .nothing ? ["Copied all text."] : ["Copied selection.", "Copied table."] }
 
     private func tools(withNumber: Bool) -> some View {
@@ -254,7 +251,7 @@ struct ReaderView: View {
     // MARK: Copying
 
     /// Not for words picked since.
-    private var saysCopied: Bool { !model.hasUncopiedWork && message.map(buttonNotices.contains) == true }
+    private var saysCopied: Bool { !model.hasUncopiedWork && reader.notice.map(buttonNotices.contains) == true }
 
     private var buttons: some View {
         VStack(spacing: 2) {
@@ -323,7 +320,7 @@ struct ReaderView: View {
     }
 }
 
-/// A menu bar app has no Edit menu to send ⌘C, ⌘X, ⌘V and ⌘A to the field being edited, so this does.
+/// Sends ⌘C, ⌘X, ⌘V and ⌘A to the field being edited, as the search field does for itself.
 private struct EditingKeys: NSViewRepresentable {
     let isActive: Bool
     /// ⌘C with only a caret in a cell copies the whole table.

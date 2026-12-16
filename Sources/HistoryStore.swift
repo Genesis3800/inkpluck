@@ -159,7 +159,6 @@ struct HistorySettings: Codable, Sendable {
 final class HistoryStore: Sendable {
     struct Snapshot: Sendable {
         let entries: [HistoryEntry]
-        let activeID: UUID?
         let settings: HistorySettings
         let usedBytes: Int64
         let sampledAt: ContinuousClock.Instant
@@ -181,7 +180,6 @@ final class HistoryStore: Sendable {
 
     private struct Index: Codable {
         var entries: [Record] = []
-        var activeID: UUID?
         var preferences: HistorySettings?
         var pendingRemoval: RemovalIntent?
         /// The user's limit while anything is pinned. 1.0.0 ignores it, and would remove the pinned images to keep to its own.
@@ -315,8 +313,8 @@ final class HistoryStore: Sendable {
             }
             if let sampledAt {
                 let usedBytes = entries.reduce(Int64(0)) { $0 + $1.byteCount }
-                return Snapshot(entries: entries, activeID: entries.contains { $0.id == index.activeID } ? index.activeID : nil,
-                                settings: index.settings, usedBytes: usedBytes, sampledAt: sampledAt, cleanupPending: cleanupPending)
+                return Snapshot(entries: entries, settings: index.settings, usedBytes: usedBytes, sampledAt: sampledAt,
+                                cleanupPending: cleanupPending)
             }
             retries += 1
         }
@@ -360,7 +358,7 @@ final class HistoryStore: Sendable {
         try Self.writePNG(pixels, to: stagedImage, pixelsPerPoint: pixelsPerPoint)
         try Task.checkCancellation()
         let thumbnail = try Self.thumbnail(of: stagedImage)
-        try Self.writePNG(thumbnail, to: staged.appending(path: "thumbnail.png"))
+        try Self.writePNG(thumbnail, to: staged.appending(path: "row.png"))
         try Task.checkCancellation()
 
         return try withIndexLock {
@@ -384,7 +382,7 @@ final class HistoryStore: Sendable {
     /// Moves the prepared files into place and makes room for them, in one transaction that recovery can finish.
     private func install(_ staged: URL, record: Record, thumbnail: CGImage, in index: inout Index,
                          evicting evicted: Set<UUID>) throws -> Insertion {
-        let bytes = try fileSize(staged.appending(path: "image.png")) + fileSize(staged.appending(path: "thumbnail.png"))
+        let bytes = try fileSize(staged.appending(path: "image.png")) + fileSize(staged.appending(path: "row.png"))
         let destination = entryDirectory(record.id)
         // The index lock is held, so no sweep can mistake the unlocked folder for a leftover before it is renamed.
         try? FileManager.default.removeItem(at: staged.appending(path: Self.stagingLock))
@@ -530,7 +528,7 @@ final class HistoryStore: Sendable {
     }
 
     @discardableResult
-    func saveSelection(_ draft: SavedSelection, for id: UUID, makeActive: Bool = false) throws -> DraftSize? {
+    func saveSelection(_ draft: SavedSelection, for id: UUID) throws -> DraftSize? {
         let data = try JSONEncoder().encode(draft)
         return try withIndexLock { fd in
             guard try contains(id) else { return nil }
@@ -545,13 +543,6 @@ final class HistoryStore: Sendable {
             try invalidateSizeReads(fd)
             try data.write(to: file, options: .atomic)
             if let version = try fileVersion(of: file) { validatedDraft.withLock { $0 = (id, version) } }
-            if makeActive {
-                var index = try readIndex()
-                if index.activeID != id {
-                    index.activeID = id
-                    try writeIndex(index)
-                }
-            }
             return DraftSize(bytes: try byteCount(for: id), savedAt: .now)
         }
     }
@@ -652,16 +643,6 @@ final class HistoryStore: Sendable {
         let written = withUnsafeBytes(of: &token) { pwrite(fd, $0.baseAddress, $0.count, 0) }
         guard written == MemoryLayout<uuid_t>.size else {
             throw POSIXError(written < 0 ? POSIXErrorCode(rawValue: errno) ?? .EIO : .EIO)
-        }
-    }
-
-    func setActive(_ id: UUID?) throws {
-        try withIndexLock {
-            var index = try readIndex()
-            guard index.activeID != id else { return }
-            if let id, !index.entries.contains(where: { $0.id == id }) { return }
-            index.activeID = id
-            try writeIndex(index)
         }
     }
 
@@ -766,7 +747,6 @@ final class HistoryStore: Sendable {
         }
         index.preferences = settings
         index.entries.removeAll { ids.contains($0.id) }
-        if clearing || index.activeID.map(ids.contains) == true { index.activeID = nil }
         try writeIndex(index)
         if !ids.isEmpty {
             cachedThumbnails.withLock { cache in
@@ -919,7 +899,7 @@ final class HistoryStore: Sendable {
     }
 
     private func imageURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "image.png") }
-    private func thumbnailURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "thumbnail.png") }
+    private func thumbnailURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "row.png") }
     private func draftURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: "selection.json") }
     private func readingURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: SavedReading.fileName) }
 
@@ -944,7 +924,6 @@ final class HistoryStore: Sendable {
             index.entries.removeAll { removed.contains($0.id) }
             if removed.count == intent.ids.count {
                 index.preferences = intent.settingsAfterRemoval
-                if intent.clearing { index.activeID = nil }
             } else if let added = intent.addedID {
                 // Quota eviction failed. Keep the earlier image and discard the staged addition.
                 let folder = entryDirectory(added)
@@ -953,7 +932,6 @@ final class HistoryStore: Sendable {
             } else if intent.clearing {
                 index.preferences = intent.settingsAfterRemoval
             }
-            if let active = index.activeID, removed.contains(active) { index.activeID = nil }
             index.pendingRemoval = nil
         }
         let limits = HistorySettings.imageLimits
@@ -1072,14 +1050,19 @@ final class HistoryStore: Sendable {
         return image
     }
 
+    /// The list shows a picture 140 by 56 points at most. A strip is at least 28 points high there and a long page 46 points
+    /// wide, with the rest cut off, so those are saved larger.
     private static func thumbnail(of url: URL) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let size = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = size[kCGImagePropertyPixelWidth] as? Double, let height = size[kCGImagePropertyPixelHeight] as? Double
+        else { throw CocoaError(.fileReadCorruptFile) }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: 280,
+            kCGImageSourceThumbnailMaxPixelSize: min(max(280, 56 * width / height, 92 * height / width), 2000),
             kCGImageSourceShouldCacheImmediately: true
         ]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         else { throw CocoaError(.fileReadCorruptFile) }
         return image
     }

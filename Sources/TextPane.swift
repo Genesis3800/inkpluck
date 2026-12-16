@@ -27,11 +27,14 @@ struct TextPane: View {
                 .padding(.horizontal, 22)
                 .frame(maxWidth: .infinity, minHeight: PanelMetrics.barHeight, maxHeight: PanelMetrics.barHeight, alignment: .leading)
                 .background(Glass.firm)
-                .overlay(alignment: .top) { Rectangle().fill(Glass.line).frame(height: 1) }
+                .overlay(alignment: .top) { GlassLine() }
         }
         .foregroundStyle(Glass.ink)
-        .onChange(of: clip, initial: true) { text = model.clips.text(of: clip.id) }
-        .onChange(of: isEditing, initial: true) { if isEditing { model.editedText = { [editor] in editor.view?.text } } }
+        .onChange(of: clip) { text = model.clips.text(of: clip.id) }
+        .onChange(of: isEditing, initial: true) {
+            text = model.clips.text(of: clip.id)
+            if isEditing { model.editedText = { [editor] in editor.view?.text } }
+        }
     }
 
     private var header: some View {
@@ -39,7 +42,7 @@ struct TextPane: View {
             if isEditing {
                 Spacer()
                 Button("Cancel") { model.cancelEditing() }.buttonStyle(PanelButtonStyle(kind: .quiet, small: true))
-                Button("Save", action: save).buttonStyle(PanelButtonStyle(kind: .main, small: true))
+                Button("Save") { model.finishEditing() }.buttonStyle(PanelButtonStyle(kind: .main, small: true))
                     .keyboardShortcut(.return, modifiers: .command)
             } else {
                 SymbolButton(symbol: "xmark", name: "Close", symbolSize: 12) { model.closePane() }
@@ -66,12 +69,6 @@ struct TextPane: View {
                 .buttonStyle(PanelButtonStyle())
                 .padding(EdgeInsets(top: 10, leading: 22, bottom: 14, trailing: 24))
         }
-    }
-
-    private func save() {
-        guard let edited = editor.view?.text else { return }
-        model.saveEdit(edited)
-        text = model.clips.text(of: clip.id)
     }
 }
 
@@ -482,7 +479,7 @@ final class ClipTextView: NSTextView {
         if isEditable || event.scrollsText || Int(event.keyCode) == kVK_Tab { super.keyDown(with: event) } else { nextResponder?.keyDown(with: event) }
     }
 
-    /// Accessory apps may have no Edit menu to dispatch standard editing commands.
+    /// The usual shortcuts, as in the search field.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
         let key = event.characters?.lowercased()

@@ -61,7 +61,8 @@ struct SearchField: NSViewRepresentable {
     func makeNSView(context: Context) -> SearchTextField {
         let field = SearchTextField(model)
         field.delegate = context.coordinator
-        field.editor.commandChanged = { holdsCommand = $0 }
+        // The keyboard can move while a view is being updated.
+        field.editor.commandChanged = { isHeld in Task { holdsCommand = isHeld } }
         return field
     }
 
@@ -83,7 +84,6 @@ struct SearchField: NSViewRepresentable {
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSTextField else { return }
             model.query = field.stringValue
-            model.typed()
         }
     }
 }
@@ -147,10 +147,11 @@ final class SearchTextField: NSTextField {
     private func press(_ key: ClipboardModel.Key, isRepeat: Bool) -> Bool {
         // While a search is being typed, Option-Delete removes its last word as anywhere else.
         if key == .delete, !model.query.isEmpty, !model.isChoosing { return false }
-        // A key held to delete words goes on after the last one.
-        if isRepeat, key == .delete || key == .pin { return true }
-        // Option-P would type a letter such as π. Without a picture to go to, Tab would select what was typed.
-        return model.press(key) || key == .pin || (key == .tab && !NSApp.isFullKeyboardAccessEnabled)
+        // A key held to delete words goes on after the last one. Held, Space would open and close the pane in turn.
+        if isRepeat, key == .delete || key == .pin || (key == .space && model.isChoosing) { return true }
+        // Option-P would type a letter such as π. With nothing to copy or no picture to go to, Return and Tab would select
+        // what was typed.
+        return model.press(key) || key == .pin || key == .enter || (key == .tab && !NSApp.isFullKeyboardAccessEnabled)
     }
 
     /// Command-1 to 9 work wherever the keyboard is. Command-C copies the row, unless some of the search's own text is selected.
@@ -161,7 +162,8 @@ final class SearchTextField: NSTextField {
         }
     }
 
-    /// The usual shortcuts of a text field. A menu bar app can have no Edit menu that provides them.
+    /// The usual shortcuts of a text field. Inkpluck's Edit menu has them too, but it hasn't been tried whether ⌘X and ⌘V reach it
+    /// while another app is active. So this field, the reader and the text pane handle them themselves.
     private func edit(_ event: NSEvent) -> Bool {
         guard let editor = currentEditor(),
               event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command else { return false }

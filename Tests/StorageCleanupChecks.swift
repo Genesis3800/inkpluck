@@ -43,7 +43,7 @@ enum StorageCleanupChecks {
         try check(model.historyEntries.map(\.id) == original && model.imageLimit == 20, "Cancel keeps every entry and the limit")
 
         await model.requestImageLimit(4)
-        try check(model.storageConfirmation?.plan.affectedIDs == [original[4]],
+        try check(model.storageConfirmation?.affectedIDs == [original[4]],
                   "A limit of 4 proposes exactly the oldest of five images")
         // Recapturing the oldest image on the private clipboard makes it the newest, so another one is now the oldest.
         board.clearContents()
@@ -52,7 +52,7 @@ enum StorageCleanupChecks {
         try await waitUntil("history reordered while asking") { model.historyEntries.first?.id == ids.first }
         try await PreferenceChecks.answer("Remove Picture", on: panel)
         try await waitUntil("asked again about the new oldest image") {
-            model.storageConfirmation?.plan.affectedIDs == [original[3]]
+            model.storageConfirmation?.affectedIDs == [original[3]]
         }
         try check(model.historyEntries.count == 5, "Images that changed while asking are asked about again before any is removed")
         try await PreferenceChecks.answer("Remove Picture", on: panel)
@@ -114,18 +114,17 @@ enum StorageCleanupChecks {
             throw CheckFailure("Could not prepare a distinct screenshot")
         }
         for capturePending in [false, true] {
-            try await checkEvictedEditor(pixels, newPNG: newPNG, directory: directory.appending(path: capturePending ? "queued" : "evicted"),
-                                         capturePending: capturePending)
+            try await checkPushedOut(pixels, newPNG: newPNG, directory: directory.appending(path: capturePending ? "queued" : "evicted"),
+                                     capturePending: capturePending)
         }
         try await checkOverlappingChanges(pixels, originalPNG: png, newPNG: newPNG, directory: directory.appending(path: "batch"))
         try await checkExternalCapacity(pixels, newPNG: newPNG, directory: directory.appending(path: "freed-slot"))
     }
 
-    private static func checkEvictedEditor(_ pixels: CGImage, newPNG: Data, directory: URL, capturePending: Bool) async throws {
+    private static func checkPushedOut(_ pixels: CGImage, newPNG: Data, directory: URL, capturePending: Bool) async throws {
         let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 3, limit: 3)
         let oldest = ids[0]
         let other = HistoryStore(directory: directory)
-        try other.setActive(oldest)
         let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
@@ -145,56 +144,27 @@ enum StorageCleanupChecks {
         // apply's synchronous poll queues the fourth image ahead of it.
         let target = model.historyEntries[0].id
         await model.removeImages([target])
-        try check(model.historyEntries.count == 2 && !model.historyEntries.contains { $0.id == target } &&
-                  model.activeHistoryID == oldest && model.selectionText == "Before eviction",
-                  "Deleting another image keeps the edited image evicted \(capturePending ? "during the deletion" : "before it")")
-        model.editCopyPreview("Only copy of this edit")
-        guard let warning = model.evictedDraftNotice, !warning.isEmpty, model.footerNotice == warning else {
-            throw CheckFailure("An unsaved edit to an evicted image needs a visible warning")
-        }
-        model.copy(all: false)
-        try check(board.string(forType: .string) == "Only copy of this edit", "The evicted preview can still be copied")
-        try await waitUntil("persistent warning after copy confirmation") { model.footerNotice == warning }
+        try check(model.historyEntries.count == 2 && !model.historyEntries.contains { $0.id == target || $0.id == oldest } &&
+                  model.activeHistoryID == nil && !model.hasSelection,
+                  "An edited image that a new one pushes out \(capturePending ? "during" : "before") the deletion of another one closes")
 
-        if capturePending {
-            await model.removeImages(Set(model.historyEntries.map(\.id)))
-            try check(model.historyEntries.isEmpty && model.activeHistoryID == oldest && model.selectionText == "Only copy of this edit",
-                      "Deleting every image leaves an already evicted editor open")
-            board.clearContents()
-            guard board.setData(newPNG, forType: .png) else { throw CheckFailure("Could not recopy the new screenshot") }
-            try await waitUntil("one new screenshot available") { model.historyEntries.count == 1 }
-            let nextID = model.historyEntries[0].id
-            model.selectHistory(nextID)
-            try await waitUntil("switch to a saved image and its text") { model.activeHistoryID == nextID && model.canCopyAll }
-            try check(model.evictedDraftNotice == nil, "The eviction warning belongs only to its open image")
-            model.changeMode(.transcript)
-            let transcript = model.result?.analysis.transcript ?? ""
-            guard let range = transcript.range(of: "AIRWAY") else { throw CheckFailure("Reopened fixture lacks AIRWAY") }
-            model.selectNative("AIRWAY", ranges: [NSRange(range, in: transcript)])
-            let removal = HistoryChange.remove([nextID]).plan(for: [nextID])
-            _ = try other.apply(removal, clipboard: HistoryClipboardVersion(board), requestedAt: .now)
-            model.editCopyPreview("Unsaved after external removal")
-            try check(model.historyEntries.first?.id == nextID && model.footerNotice == warning &&
-                      model.selectionText == "Unsaved after external removal",
-                      "A failed draft save warns even before the list learns about the removal")
-        } else {
+        if !capturePending {
             let before = model.historyEntries.map(\.id)
+            model.selectHistory(before[1])
+            try await waitUntil("a surviving image open") { model.activeHistoryID == before[1] && model.canCopyAll }
             _ = try other.apply(HistoryChange.remove([before[0]]).plan(for: before), clipboard: HistoryClipboardVersion(board),
                                 requestedAt: .now)
             await model.removeImages([before[0]])
-            try check(model.historyEntries.map(\.id) == [before[1]] && model.activeHistoryID == oldest &&
-                      model.selectionText == "Only copy of this edit",
-                      "Deleting an image that another running copy removed first leaves the unrelated editor intact")
+            try check(model.historyEntries.map(\.id) == [before[1]] && model.activeHistoryID == before[1],
+                      "Deleting an image that another running copy removed first leaves the open one alone")
 
             await model.requestClearHistory()
             guard let inserted = try await other.insert(pixels) else { throw CheckFailure("Could not change the clear plan") }
             await model.confirmStorageChange()
-            try check(model.storageConfirmation?.plan.affectedIDs.contains(inserted.id) == true &&
-                      model.activeHistoryID == oldest && model.selectionText == "Only copy of this edit",
-                      "A stale Clear History plan keeps the editor until the replacement plan is confirmed")
+            try check(model.storageConfirmation?.affectedIDs.contains(inserted.id) == true && model.activeHistoryID == before[1],
+                      "A stale Clear History plan keeps the open image until the replacement plan is confirmed")
             await model.confirmStorageChange()
-            try check(model.historyEntries.isEmpty && model.result == nil && model.evictedDraftNotice == nil,
-                      "Explicit Clear History closes even an evicted editor and clears its warning")
+            try check(model.historyEntries.isEmpty && model.result == nil, "Clear History closes it")
         }
         await model.finishHistory()
     }
@@ -203,7 +173,6 @@ enum StorageCleanupChecks {
         // Initially C, B, A by recency. B is open and A is the reviewed deletion.
         let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 3, limit: 3)
         let other = HistoryStore(directory: directory)
-        try other.setActive(ids[1])
         let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
@@ -228,9 +197,8 @@ enum StorageCleanupChecks {
         let writerFinished = !FileManager.default.fileExists(atPath: target.path)
         await deletion.value
         try check(writerFinished && model.notice == nil && model.historyEntries.count == 2 &&
-                  model.historyEntries.last?.id == ids[2] && model.activeHistoryID == ids[1] &&
-                  model.selectionText == "Edit to B" && model.evictedDraftNotice != nil,
-                  "A queued promotion and quota eviction preserve the edited image while the promoted target is removed")
+                  model.historyEntries.last?.id == ids[2] && model.activeHistoryID == nil && !model.hasSelection,
+                  "A queued promotion, a new image that pushes out the edited one, and the promoted target's removal all count")
 
         // C is now open, D is the locked target, and a second copy removes C.
         model.selectHistory(ids[2])
@@ -251,7 +219,6 @@ enum StorageCleanupChecks {
     private static func checkExternalCapacity(_ pixels: CGImage, newPNG: Data, directory: URL) async throws {
         let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 3, limit: 3)
         let other = HistoryStore(directory: directory)
-        try other.setActive(ids[0])
         let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
@@ -268,9 +235,9 @@ enum StorageCleanupChecks {
         let disk = try await other.snapshot()
         model.editCopyPreview("Saved after capture")
         try check(disk.entries.map(\.id).suffix(2) == [ids[1], ids[0]] && model.historyEntries.map(\.id) == disk.entries.map(\.id) &&
-                  model.activeHistoryID == ids[0] && model.evictedDraftNotice == nil &&
+                  model.activeHistoryID == ids[0] &&
                   (try other.selection(for: ids[0])).fragments.map(\.text).joined() == "Saved after capture",
-                  "A slot freed by another copy keeps the oldest editor, its row, and saved draft without an eviction warning")
+                  "A slot freed by another copy keeps the oldest editor, its row, and saved draft")
         await model.finishHistory()
     }
 

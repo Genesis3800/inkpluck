@@ -22,7 +22,6 @@ enum ReadingChecks {
         try await checkSaveOrder(directory.appending(path: "save-order"))
         try await checkTimers(directory.appending(path: "timers"))
         try await checkRemovalAndQuit(directory.appending(path: "removal"))
-        try await checkUpdateRelaunch(directory.appending(path: "update"))
         try await checkSavedReadings(directory.appending(path: "saved"))
         try await checkOldSelections(directory.appending(path: "old"))
         try await checkDraftAfterTemporaryReading(directory.appending(path: "draft-recovery"))
@@ -695,24 +694,10 @@ enum ReadingChecks {
         await trimming.model.confirmStorageChange()
         try await waitUntil("trimmed") { trimming.model.historyEntries.count == 1 }
         trimming.document.answer(with: trimming.reading(0), width: trimming.width(0))
-        try await waitUntil("result on a trimmed image") { trimming.model.result?.fragmentMap != nil }
-        try check(trimming.model.activeHistoryID == trimming.ids[0] && !FileManager.default.fileExists(atPath: trimming.folder(0).path),
-                  "An open image trimmed from history stays on screen with its result, which isn't saved")
+        try await settle(0.3)
+        try check(trimming.model.activeHistoryID == nil && !FileManager.default.fileExists(atPath: trimming.folder(0).path),
+                  "An open image trimmed from history closes, and its result isn't saved")
         await trimming.finish()
-
-        let waiting = try await ReadingStage(root.appending(path: "trim-preparing"), images: 3, ready: false)
-        try await waiting.open(0)
-        try await waitUntil("Live Text while preparing") { waiting.model.canCopyAll }
-        await waiting.model.requestImageLimit(1)
-        await waiting.model.confirmStorageChange()
-        try await waitUntil("trimmed while preparing") { waiting.model.historyEntries.count == 1 }
-        waiting.preparation.answer(losesText: false)
-        try await waitUntil("read once ready") { waiting.document.waiting == 1 }
-        waiting.document.answer(with: waiting.reading(0))
-        try await waitUntil("dragging on the trimmed image") { waiting.model.result?.fragmentMap != nil }
-        try check(waiting.model.activeHistoryID == waiting.ids[0],
-                  "An open image trimmed while the reader is being prepared is still read once the reader is ready")
-        await waiting.finish()
 
         let clearing = try await ReadingStage(root.appending(path: "clear"), images: 1)
         try await clearing.open(0)
@@ -737,20 +722,6 @@ enum ReadingChecks {
         try await updating.model.finishEditingForUpdate()
         try check(true, "Installing an update doesn't wait for a reading")
         await updating.finish()
-    }
-
-    private static func checkUpdateRelaunch(_ root: URL) async throws {
-        let stage = try await ReadingStage(root, images: 1, autostart: false)
-        try stage.store.setActive(stage.ids[0])
-        stage.start(restoringAfterUpdate: true)
-        try await waitUntil("restored image") { stage.model.activeHistoryID == stage.ids[0] }
-        try await waitUntil("reading that never finishes") { stage.document.waiting == 1 }
-        let png = try ReadingStage.picture(number: 9)
-        stage.board.clearContents()
-        guard stage.board.setData(png, forType: .png) else { throw CheckFailure("Could not copy a picture.") }
-        try await waitUntil("new copy collected") { stage.model.historyEntries.count == 2 }
-        try check(true, "After an update, new copies are collected once the picture and its saved work are back")
-        await stage.finish()
     }
 
     // MARK: Saved readings
@@ -1228,10 +1199,10 @@ final class ReadingStage {
         if autostart { start() }
     }
 
-    func start(restoringAfterUpdate: Bool = false) {
+    func start() {
         guard model == nil else { return }
         model = PanelModel(pasteboard: board, historyStore: store, readers: readers, preparation: preparation.steps)
-        model.startHistory(restoringAfterUpdate: restoringAfterUpdate)
+        model.startHistory()
     }
 
     private var readers: TextReaders {

@@ -191,7 +191,8 @@ struct RowLabel: View {
                 Group {
                     if let match { text(match) } else { Text(verbatim: clip.rowTitle) }
                 }
-                .lineLimit(1)
+                // The end of a file's name tells versions and types apart.
+                .lineLimit(1).truncationMode(clip.kind == .files && match == nil ? .middle : .tail)
                 .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(isMissing ? Glass.quietInk : Glass.ink))
             }
         }
@@ -247,7 +248,7 @@ private struct RowSwatch: View {
     }
 }
 
-/// A picture in its own proportions, at most 100 by 56 points. A very long one shows its start, so it never becomes a sliver.
+/// A picture in its own proportions, at most 140 by 56 points.
 private struct RowPicture: View {
     let image: CGImage?
 
@@ -284,7 +285,9 @@ struct SearchMatch: Equatable, Sendable {
     /// `room` is how many characters of the row can come before the words. A text that starts further back loses its start.
     init?(_ query: String, in text: String, room: Int) {
         let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard let range = line.range(of: query, options: .caseInsensitive) else { return nil }
+        // Foundation passes over a match that ends before a vowel sign or a tone mark, as while typing a word in Hindi or Thai.
+        guard let range = line.range(of: query, options: .caseInsensitive)
+                ?? TranscriptIndex.ranges(of: query, in: line, limit: 1).first.flatMap({ Range($0, in: line) }) else { return nil }
         var start = line.startIndex
         if let nearby = line.index(range.lowerBound, offsetBy: -room, limitedBy: line.startIndex), nearby > line.startIndex {
             let lead = line[line.index(nearby, offsetBy: room / 2)..<range.lowerBound]
@@ -305,7 +308,7 @@ struct SearchMatch: Equatable, Sendable {
 /// Something a row's menu offers. VoiceOver offers the same.
 struct RowAction {
     let name: String
-    /// Only shown in the menu. The search field sees the keys themselves.
+    /// Only shown in the menu. The search field and the window see the keys themselves.
     var key = ""
     var modifiers: NSEvent.ModifierFlags = []
     let run: () -> Void

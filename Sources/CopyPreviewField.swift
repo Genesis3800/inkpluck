@@ -113,8 +113,7 @@ private struct PreviewEditor: NSViewRepresentable {
         view.synchronize(text, source: source)
         view.isEditable = editable
         view.setAccessibilityLabel(editable ? "Selected text" : "All of the text")
-        view.setAccessibilityHelp(editable ? "Edit the text to copy. Command-C copies your selected text or the whole preview."
-                                           : "Command-C copies your selected text or all of it.")
+        view.setAccessibilityHelp((editable ? "Edit the text to copy. " : "") + "Command-C copies your selected text or all of it.")
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: ()) {
@@ -211,7 +210,6 @@ private final class PreviewTextView: NSTextView {
             view.setSelectedRange(selection)
             view.scrollRangeToVisible(view.selectedRange())
         }
-        textUndo.setActionName(String(localized: "Edit Copy Preview"))
     }
 
     override func becomeFirstResponder() -> Bool {

@@ -7,7 +7,7 @@ import Sparkle
 final class InkpluckUpdates: UpdateChecking {
     private(set) var canCheck = false
     private(set) var automaticChecks = false
-    fileprivate(set) var availableUpdate: UpdateOffer?
+    fileprivate(set) var availableUpdate: String?
     private(set) var didJustUpdate: Bool
 
     @ObservationIgnored var finishEditingForRelaunch: ((@escaping @MainActor (Result<Void, any Error>) -> Void) -> Void)?
@@ -134,7 +134,7 @@ private final class UpdateReminders: NSObject, @MainActor SPUStandardUserDriverD
     func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem,
                                                    state: SPUUserUpdateState) {
         guard !state.userInitiated else { return }
-        owner?.availableUpdate = UpdateOffer(build: update.versionString, displayVersion: update.displayVersionString)
+        owner?.availableUpdate = update.displayVersionString
     }
 
     func standardUserDriverWillFinishUpdateSession() {

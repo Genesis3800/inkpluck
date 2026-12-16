@@ -26,7 +26,7 @@ struct Glass: ShapeStyle {
     static let match = Self(light: .hex(0xa33100), dark: .hex(0xffa85c))
     static let danger = Self(light: .hex(0xc5221f), dark: .hex(0xff8a82))
     /// Text in the accent colour, darkened or lightened until it reads well on glass.
-    static let accentInk = Self(light: .accentColor.mix(with: .black, by: 0.35), dark: .accentColor.mix(with: .white, by: 0.5))
+    static let accentInk = Self(light: .accentColor.mix(with: .black, by: 0.42), dark: .accentColor.mix(with: .white, by: 0.5))
 
     /// Marks on pictures, the same in light and dark.
     static let mark = Color.hex(0x2f6bff)
@@ -121,6 +121,11 @@ struct GlassSurface: ViewModifier {
             tinted.glassEffect(.clear, in: shape)
         }
     }
+}
+
+/// Between two parts of the window.
+struct GlassLine: View {
+    var body: some View { Rectangle().fill(Glass.line).frame(height: 1) }
 }
 
 /// Search, the bars and the pane's buttons: 30 points high, or 26 when small, with round ends.

@@ -104,7 +104,7 @@ enum PinChecks {
                   "At the limit a new copy removes the oldest picture that isn't pinned, though the pinned one is older")
 
         await model.requestImageLimit(2)
-        try check(model.storageConfirmation?.plan.affectedIDs == [ids[2], ids[3]], "Lowering the limit offers to remove only unpinned pictures")
+        try check(model.storageConfirmation?.affectedIDs == [ids[2], ids[3]], "Lowering the limit offers to remove only unpinned pictures")
         await model.confirmStorageChange()
         try await checkList(model.historyEntries.map(\.id) == [fifth, fourth, ids[0]] && model.imageLimit == 2,
                   "Lowering the limit keeps the pinned picture on top of the new limit")
@@ -125,7 +125,7 @@ enum PinChecks {
         try await checkList(model.historyEntries.map(\.id) == [sixth, fourth], "An unpinned picture counts again at the next copy")
 
         await model.requestClearHistory()
-        try check(model.storageConfirmation?.removedCount == 2, "Clear History counts pinned pictures too")
+        try check(model.storageConfirmation?.affectedIDs.count == 2, "Clear History counts pinned pictures too")
         await model.confirmStorageChange()
         try check(model.historyEntries.isEmpty && !isOnDisk(fourth, in: directory), "Clear History removes pinned pictures")
         await model.finishHistory()

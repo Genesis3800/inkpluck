@@ -15,7 +15,7 @@ struct ReaderPane: View {
                 } else if let message = message(for: item) {
                     ReaderMessage(text: message).background(Glass.firm)
                     Rectangle().fill(Glass.firm).frame(height: PanelMetrics.readerFooterHeight)
-                        .overlay(alignment: .top) { Rectangle().fill(Glass.line).frame(height: 1) }
+                        .overlay(alignment: .top) { GlassLine() }
                 } else {
                     ReaderView(model: model, isPage: item.isPDF)
                         .overlay(alignment: .bottom) { if item.isPDF { pageControls } }
@@ -34,7 +34,7 @@ struct ReaderPane: View {
     private func message(for item: ClipboardItem) -> String? {
         guard !item.isPDF else { return nil }
         if case .reading = model.reader.phase { return hasShownPicture ? nil : "" }
-        return model.reader.activeHistoryID == item.id ? nil : model.reader.footerNotice ?? ""
+        return model.reader.activeHistoryID == item.id ? nil : model.reader.notice ?? ""
     }
 }
 

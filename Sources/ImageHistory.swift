@@ -3,25 +3,16 @@ import Observation
 import Synchronization
 
 enum UpdateCheckpointError: LocalizedError {
-    case changingHistory, missingImage
+    case changingHistory
 
-    var errorDescription: String? {
-        switch self {
-        case .changingHistory:
-            "History is being updated. Try installing again in a moment."
-        case .missingImage:
-            "This image isn’t in history. Copy your edited text and clear the selection before installing."
-        }
-    }
+    var errorDescription: String? { "History is being updated. Try installing again in a moment." }
 }
 
-/// Saves clipboard changes independently of which screenshot the panel is displaying.
+/// Saves clipboard changes independently of which screenshot the reader is displaying.
 @MainActor
 @Observable
 final class ImageHistory {
     private(set) var entries: [HistoryEntry] = []
-    /// The image that was open when the history was last read.
-    private(set) var preferredID: UUID?
     private(set) var access: NSPasteboard.AccessBehavior
     private(set) var notice: String?
     private(set) var limit = 20
@@ -33,8 +24,8 @@ final class ImageHistory {
     private(set) var skippedFromLastCopy = 0
     let search: HistorySearch
     let readings: ImageReadings
-    @ObservationIgnored var onMissingDraft: ((UUID) -> Void)?
-    @ObservationIgnored var onHistoryCleared: ((Set<UUID>, Bool) -> Void)?
+    /// Images have left the history: deleted, or pushed out by newer ones.
+    @ObservationIgnored var onRemoval: ((Set<UUID>) -> Void)?
 
     private let store: HistoryStore
     private let pasteboard: NSPasteboard
@@ -48,7 +39,7 @@ final class ImageHistory {
     // Defer draft saves while a storage change holds the archive lock.
     @ObservationIgnored private var storageChangesInFlight = 0
     /// What kind of operation showed the notice. The next success of the same kind takes it away.
-    private enum NoticeSource { case capture, draftRestore, draftSave, activate, list }
+    private enum NoticeSource { case capture, draftRestore, draftSave, list }
     @ObservationIgnored private var noticeSource: NoticeSource?
     @ObservationIgnored private var deferredDrafts: [UUID: SavedSelection] = [:]
 
@@ -85,8 +76,8 @@ final class ImageHistory {
         /// Answers a request once the list shows what it changed.
         case finished(@Sendable () -> Void)
         case initial(HistoryStore.Snapshot)
-        case changed(HistoryChangePlan, HistoryStore.Snapshot, HistoryChangeOutcome, CheckedContinuation<HistoryChangeOutcome, any Error>)
-        case changeFailed(HistoryChangePlan, HistoryStore.Snapshot?, any Error, CheckedContinuation<HistoryChangeOutcome, any Error>)
+        case changed(HistoryStore.Snapshot, HistoryChangeOutcome, CheckedContinuation<HistoryChangeOutcome, any Error>)
+        case changeFailed(HistoryStore.Snapshot?, any Error, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case paused(HistorySettings, UUID, CheckedContinuation<Void, any Error>)
         case repaired(HistoryStore.Snapshot, CheckedContinuation<Void, any Error>)
         case unavailable(any Error)
@@ -107,7 +98,7 @@ final class ImageHistory {
         readings.onSaved = { [weak self] id, size in self?.recordSize(size, for: id) }
     }
 
-    func start(restoringAfterUpdate: Bool = false, captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
+    func start(captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
                onClip: @escaping (ClipCapture, _ isNew: Bool) -> Void = { _, _ in }, isExcluded: @escaping () -> Bool = { false },
                entriesChanged: @escaping () -> Void) {
         guard writer == nil else { return }
@@ -164,8 +155,8 @@ final class ImageHistory {
                 case .change(let plan, let clipboard, let delivered, let date, let completion):
                     do {
                         let outcome = try store.apply(plan, clipboard: clipboard, clipboardWasDelivered: delivered, requestedAt: date)
-                        output.yield(.changed(plan, try await store.snapshot(), outcome, completion))
-                    } catch { output.yield(.changeFailed(plan, try? await store.snapshot(), error, completion)) }
+                        output.yield(.changed(try await store.snapshot(), outcome, completion))
+                    } catch { output.yield(.changeFailed(try? await store.snapshot(), error, completion)) }
                 case .pause(let paused, let clipboard, let request, let completion):
                     do { output.yield(.paused(try store.setPaused(paused, clipboard: clipboard), request, completion)) }
                     catch { completion.resume(throwing: error) }
@@ -205,14 +196,14 @@ final class ImageHistory {
                     entriesChanged()
                 case .finished(let answer):
                     answer()
-                case .changed(let plan, let index, let outcome, let completion):
-                    publish(index, after: plan, outcome: outcome)
+                case .changed(let index, let outcome, let completion):
+                    publish(index)
                     search.reloadIndex()
                     entriesChanged()
                     await search.refreshStorageUsage()
                     completion.resume(returning: outcome)
-                case .changeFailed(let plan, let index, let error, let completion):
-                    if let index { publish(index, after: plan); entriesChanged() }
+                case .changeFailed(let index, let error, let completion):
+                    if let index { publish(index); entriesChanged() }
                     search.reloadIndex()
                     await search.refreshStorageUsage()
                     completion.resume(throwing: error)
@@ -281,7 +272,6 @@ final class ImageHistory {
             reportUnavailable(error, doing: "load capture preferences")
         }
         monitor = watcher
-        watcher.suspendedForUpdate = restoringAfterUpdate
         watcher.start()
         // macOS may still have to prepare the document reader, which takes most of a minute the first time.
         readings.readiness.start()
@@ -311,20 +301,10 @@ final class ImageHistory {
         if noticeSource == source { show(nil) }
     }
 
-    private func publish(_ snapshot: HistoryStore.Snapshot, after plan: HistoryChangePlan, outcome: HistoryChangeOutcome? = nil) {
-        if case .limit = plan.change { publish(snapshot); return }
-        // Captures ahead of this change have already reported their own quota evictions.
-        var removed = Set(entries.map(\.id)).subtracting(snapshot.entries.lazy.map(\.id))
-        if outcome == .applied { removed.formUnion(plan.affectedIDs) }
-        publish(snapshot)
-        let clearAll = plan.change == .clear && (outcome == .applied || (outcome != nil && entries.isEmpty))
-        onHistoryCleared?(removed, clearAll)
-    }
-
     private func publish(_ snapshot: HistoryStore.Snapshot) {
+        let removed = Set(entries.map(\.id)).subtracting(snapshot.entries.lazy.map(\.id))
         entries = snapshot.entries
         updateReaderAndSearchEntries()
-        preferredID = snapshot.activeID
         limit = snapshot.settings.limit
         monitor?.historyLimit = limit
         isPaused = snapshot.settings.isPaused
@@ -339,6 +319,7 @@ final class ImageHistory {
         editedSizes = editedSizes.filter { id, edit in sizes[id] != nil && edit.savedAt > snapshot.sampledAt }
         for (id, edit) in editedSizes { updateSize(edit.bytes, for: id) }
         isReady = true
+        onRemoval?(removed)
     }
 
     private func updateSize(_ size: Int64, for id: UUID) {
@@ -382,6 +363,7 @@ final class ImageHistory {
             usedBytes -= sizes.removeValue(forKey: id) ?? 0
             editedSizes.removeValue(forKey: id)
         }
+        onRemoval?(ids)
     }
 
     func plan(_ change: HistoryChange) -> HistoryChangePlan {
@@ -398,7 +380,7 @@ final class ImageHistory {
         // from an owner that has claimed the pasteboard but not advertised its images yet.
         if case .remove = plan.change { monitor?.checkNow() }
         let version = HistoryClipboardVersion(pasteboard)
-        let delivered = monitor?.settled?.version == version.version
+        let delivered = monitor?.settled == version.version
         return try await send { .change(plan, version, clipboardWasDelivered: delivered, .now, $0) }
     }
 
@@ -426,6 +408,13 @@ final class ImageHistory {
     }
 
     func checkClipboard() { monitor?.checkNow() }
+
+    /// Something other than a picture was deleted. If it is still on the clipboard, the next launch must not save it again.
+    func ignoreDeliveredCopy() {
+        guard let monitor, monitor.settled == pasteboard.changeCount else { return }
+        commands?.yield(.ignore(HistoryClipboardVersion(pasteboard)))
+    }
+
     func pauseCaptureForUpdate(_ drained: @escaping @MainActor () -> Void) {
         // Leave unread clipboard images for next launch. Drain already accepted captures before checking the edited row.
         monitor?.suspendedForUpdate = true
@@ -553,12 +542,11 @@ final class ImageHistory {
     @discardableResult
     private func persist(_ draft: SavedSelection, for id: UUID) -> Bool {
         do {
-            if try writeDraft(draft, for: id) { return true }
-            onMissingDraft?(id)
+            return try writeDraft(draft, for: id)
         } catch {
             show("Couldn’t save the selection. \(error.localizedDescription)", from: .draftSave)
+            return false
         }
-        return false
     }
 
     /// A saved reading changed an image's size. Writes made off the main thread can arrive out of order.
@@ -568,8 +556,8 @@ final class ImageHistory {
         if sizes[id] != nil { updateSize(size.bytes, for: id) }
     }
 
-    private func writeDraft(_ draft: SavedSelection, for id: UUID, makeActive: Bool = false) throws -> Bool {
-        guard let size = try store.saveSelection(draft, for: id, makeActive: makeActive) else { return false }
+    private func writeDraft(_ draft: SavedSelection, for id: UUID) throws -> Bool {
+        guard let size = try store.saveSelection(draft, for: id) else { return false }
         clearNotice(from: .draftSave)
         editedSizes[id] = size
         if sizes[id] != nil { updateSize(size.bytes, for: id) }
@@ -578,18 +566,11 @@ final class ImageHistory {
 
     func checkpointForUpdate(_ draft: SavedSelection, for id: UUID) throws {
         guard storageChangesInFlight == 0 else { throw UpdateCheckpointError.changingHistory }
-        guard try writeDraft(draft, for: id, makeActive: true) else { throw UpdateCheckpointError.missingImage }
+        _ = try writeDraft(draft, for: id)
     }
 
     private func flushDeferredDrafts() {
         for (id, draft) in deferredDrafts { persist(draft, for: id) }
         deferredDrafts.removeAll()
-    }
-
-    func activate(_ id: UUID?) {
-        do {
-            try store.setActive(id)
-            clearNotice(from: .activate)
-        } catch { show("Couldn’t save the current image. \(error.localizedDescription)", from: .activate) }
     }
 }

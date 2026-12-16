@@ -1,16 +1,11 @@
 import AppKit
 import SwiftUI
 
-struct UpdateOffer: Equatable, Identifiable {
-    let build: String
-    let displayVersion: String
-    var id: String { build }
-}
-
 @MainActor
 protocol UpdateChecking: AnyObject {
     var canCheck: Bool { get }
-    var availableUpdate: UpdateOffer? { get }
+    /// The version of an update that a scheduled check found.
+    var availableUpdate: String? { get }
     var didJustUpdate: Bool { get }
     var automaticChecks: Bool { get }
     func setAutomaticChecks(_ enabled: Bool)
@@ -205,9 +200,9 @@ final class StorageSettings {
 
     /// What the user is asked about now. For pictures the model asks, also once more when they have changed on disk meanwhile.
     var removal: Removal? {
-        guard let confirmation = model.storageConfirmation else { return asked }
-        let count = confirmation.removedCount
-        return confirmation.plan.change == .clear ? .everything(pictures: count, texts: clips.clips.count) : .pictures(count)
+        guard let plan = model.storageConfirmation else { return asked }
+        let count = plan.affectedIDs.count
+        return plan.change == .clear ? .everything(pictures: count, texts: clips.clips.count) : .pictures(count)
     }
 
     func limitPictures(to limit: Int) async { await model.requestImageLimit(limit) }
@@ -234,7 +229,6 @@ final class StorageSettings {
             clips.trim(to: limit)
         case .everything:
             clips.remove(Set(clips.clips.map(\.id)))
-            PictureFile.removeTemporary()
             if model.storageConfirmation == nil { await model.requestClearHistory() }
         }
         await model.confirmStorageChange()

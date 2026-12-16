@@ -67,7 +67,7 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier.map(preferences.excludedApps.contains) == true
         }
         clips.start()
-        reader.startHistory(restoringAfterUpdate: updates?.didJustUpdate == true)
+        reader.startHistory()
         #if DEBUG || INKPLUCK_DIRECT_DOWNLOAD
         updates?.finishEditingForRelaunch = reader.finishEditingForUpdate
         updates?.resumeAfterFailedRelaunch = reader.resumeAfterFailedUpdate
@@ -98,8 +98,8 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
         add("Inkpluck", [item("Settings…", #selector(openSettings), ","),
                          item("Hide Inkpluck", #selector(NSApplication.hide(_:)), "h"),
                          item("Quit Inkpluck", #selector(NSApplication.terminate(_:)), "q")])
-        add("Edit", [item("Undo", Selector(("undo:")), "z"), item("Redo", Selector(("redo:")), "Z"),
-                     item("Cut", #selector(NSText.cut(_:)), "x"), item("Copy", #selector(NSText.copy(_:)), "c"),
+        // No Undo: a search or a table cell would show its old text but go on with the new one. What can be undone has its own ⌘Z.
+        add("Edit", [item("Cut", #selector(NSText.cut(_:)), "x"), item("Copy", #selector(NSText.copy(_:)), "c"),
                      item("Paste", #selector(NSText.paste(_:)), "v"), item("Select All", #selector(NSText.selectAll(_:)), "a")])
         add("Window", [item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")])
         return menu

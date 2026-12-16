@@ -47,8 +47,6 @@ final class ClipboardModel {
     private(set) var shown: UUID?
     /// The pane stays on its item while the pointer moves over other rows.
     private(set) var isHeld = false
-    /// The arrow keys were used last, so Space shows the chosen row instead of typing a space.
-    private(set) var isChoosing = false
     /// The keyboard is in the picture rather than in the list.
     var readerHasKeyboard = false
     private(set) var copied: Copied?
@@ -61,7 +59,6 @@ final class ClipboardModel {
         didSet {
             guard filter != oldValue else { return }
             picked = nil
-            isChoosing = false
         }
     }
     var query = "" { didSet { if query != oldValue { queryChanged() } } }
@@ -74,8 +71,10 @@ final class ClipboardModel {
     /// The text in the pane's editor.
     @ObservationIgnored var editedText: () -> String? = { nil }
 
-    /// The row picked with the arrow keys.
+    /// The row picked with the arrow keys, until the user types.
     private var picked: UUID?
+    /// Space then shows the chosen row instead of typing a space.
+    var isChoosing: Bool { picked != nil }
     /// Deleted pictures stay hidden until the history has let go of them.
     private var leaving: Set<UUID> = []
     /// The query as the search uses it, and the one that `clipMatches` belongs to.
@@ -129,8 +128,8 @@ final class ClipboardModel {
     private struct Listing {
         var items: [UUID: ClipboardItem] = [:]
         var pins: [ClipboardItem] = []
+        var visiblePins: [ClipboardItem] = []
         var recent: [ClipboardItem] = []
-        var results: [ClipboardItem] = []
         var rows: [ClipboardItem] = []
         /// Where each item is in `rows`.
         var places: [UUID: Int] = [:]
@@ -159,18 +158,18 @@ final class ClipboardModel {
         made.pins = items.filter { $0.pin != nil }.sorted { a, b in
             a.pin == b.pin ? a.id.uuidString < b.id.uuidString : (a.pin ?? 0) < (b.pin ?? 0)
         }
+        made.visiblePins = Array(made.pins.prefix(showsAllPins ? made.pins.count : Self.pinnedRows))
         made.recent = items.filter { $0.pin == nil }.sorted { a, b in
             let aDate = date(a), bDate = date(b)
             return aDate == bDate ? a.id.uuidString > b.id.uuidString : aDate > bDate
         }
         if isSearching {
             if !isLookingUp { found = clipMatches.union(reader.historySearch?.matches ?? []) }
-            made.results = (made.pins + made.recent).filter { item in
+            made.rows = (made.pins + made.recent).filter { item in
                 found.contains(item.id) && (filter == .all || item.isImage == (filter == .images))
             }
-            made.rows = made.results
         } else {
-            made.rows = made.pins.prefix(showsAllPins ? made.pins.count : Self.pinnedRows) + made.recent
+            made.rows = made.visiblePins + made.recent
         }
         made.places = Dictionary(made.rows.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
         return made
@@ -190,9 +189,9 @@ final class ClipboardModel {
     /// Everything else, newest first.
     var recentItems: [ClipboardItem] { listing.recent }
     /// The pinned rows on view: at most three until the user asks for the rest.
-    var visiblePins: [ClipboardItem] { Array(pinnedItems.prefix(showsAllPins ? pinnedItems.count : Self.pinnedRows)) }
+    var visiblePins: [ClipboardItem] { listing.visiblePins }
     /// The search's results, pinned ones first.
-    var results: [ClipboardItem] { listing.results }
+    var results: [ClipboardItem] { isSearching ? listing.rows : [] }
     /// Every row on view, from top to bottom.
     var rows: [ClipboardItem] { listing.rows }
     var isEmpty: Bool { listing.items.isEmpty }
@@ -217,13 +216,13 @@ final class ClipboardModel {
     func transcript(of id: UUID) -> String? { transcripts[id] }
 
     private func queryChanged() {
+        finishEditing()
         if !isSearching { found = Set(rows.map(\.id)) }
         term = TranscriptIndex.normalize(query)
         returning?.cancel()
         matching?.cancel()
         reader.historySearch?.query = query
         picked = nil
-        isChoosing = false
         arrivalsUntil = nil
         listScrolled()
         guard isSearching else {
@@ -293,7 +292,6 @@ final class ClipboardModel {
         filter = .all
         showsAllPins = false
         picked = nil
-        isChoosing = false
         copied = nil
         isDragging = false
         visit += 1
@@ -308,6 +306,7 @@ final class ClipboardModel {
     }
 
     private func historyChanged() {
+        PictureFile.removeTemporary(unlessIn: Set(reader.historyEntries.map(\.id)))
         itemsChanged()
         showNewestPicture()
     }
@@ -371,9 +370,7 @@ final class ClipboardModel {
     }
 
     private func leaveShown() {
-        // Only Cancel and Esc throw an edit away.
-        if editing != nil, let text = editedText() { saveEdit(text) }
-        editing = nil
+        finishEditing()
         readerHasKeyboard = false
         if pages.clip != nil { pages.close() }
         // A button's tick goes with its item. A row's stays until the window closes.
@@ -445,7 +442,6 @@ final class ClipboardModel {
         guard let item = item(id) else { return }
         guard item.isImage else { return copyAndClose(id) }
         picked = nil
-        isChoosing = false
         show(id, hold: true)
     }
 
@@ -455,6 +451,8 @@ final class ClipboardModel {
     }
 
     private func copy(_ id: UUID, plain: Bool = false, then finish: @escaping () -> Void) {
+        // The row of the text being edited copies what is in the editor.
+        finishEditing()
         guard let item = item(id) else { return }
         pointing?.cancel()
         let visit = visit, version = pasteboard.changeCount
@@ -597,7 +595,6 @@ final class ClipboardModel {
         case (nil, _): rows.count - 1
         }
         picked = rows[next].id
-        isChoosing = true
         if pane != .closed { show(rows[next].id) }
     }
 
@@ -609,9 +606,6 @@ final class ClipboardModel {
             }
         }
     }
-
-    /// Typing goes to the search, so the arrow keys no longer decide what Space does.
-    func typed() { isChoosing = false }
 
     /// One step back each time: the selection, the pane, the search, the window.
     func escape() {
@@ -708,7 +702,6 @@ final class ClipboardModel {
         deleted = nil
         guard isStillDeleted else { return }
         if item.isImage {
-            PictureFile.removeTemporary()
             leaving.insert(item.id)
             Task.immediate {
                 await reader.removeImages([item.id])
@@ -716,6 +709,7 @@ final class ClipboardModel {
             }
         } else {
             clips.remove([item.id])
+            reader.ignoreDeliveredCopy()
         }
     }
 
@@ -733,6 +727,12 @@ final class ClipboardModel {
         guard !text.isEmpty else { return }
         clips.edit(id, text: text)
         if isSearching { lookThroughClips() }
+    }
+
+    /// Going on to something else saves the edit. Only Cancel and Esc throw it away.
+    func finishEditing() {
+        if editing != nil, let text = editedText() { saveEdit(text) }
+        editing = nil
     }
 
     func cancelEditing() { editing = nil }

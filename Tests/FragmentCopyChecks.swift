@@ -212,14 +212,14 @@ func removeFromContextMenu(_ index: Int, in host: NSView, model: PanelModel, cli
     let id = model.fragments[index].id
     let count = model.fragments.count
     let empty = canvas.convert(CGPoint(x: canvas.bounds.maxX - 1, y: canvas.bounds.maxY - 1), to: nil)
-    try check(try menu(at: empty)?.item(withTitle: "Remove Fragment") == nil,
+    try check(try menu(at: empty)?.item(withTitle: "Remove This Piece") == nil,
               "Right-clicking outside a highlight cannot remove a fragment")
-    guard let item = try menu(at: location)?.item(withTitle: "Remove Fragment"), let action = item.action,
+    guard let item = try menu(at: location)?.item(withTitle: "Remove This Piece"), let action = item.action,
           NSApp.sendAction(action, to: item.target, from: item) else {
-        throw CheckFailure("The numbered highlight’s Remove Fragment menu action did not run.")
+        throw CheckFailure("The numbered highlight’s Remove This Piece menu action did not run.")
     }
     try check(model.fragments.count == count - 1 && !model.fragments.contains { $0.id == id },
-              "Remove Fragment removes only the right-clicked " + (clickBadge ? "numbered badge" : "source highlight"))
+              "Remove This Piece removes only the right-clicked " + (clickBadge ? "numbered badge" : "source highlight"))
 }
 
 @main

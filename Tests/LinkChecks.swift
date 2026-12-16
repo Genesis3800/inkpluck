@@ -447,7 +447,7 @@ enum LinkChecks {
         // Hovering, VoiceOver and the other places a button must not appear.
         func actions() -> [NSAccessibilityCustomAction] { surface.accessibilityCustomActions() ?? [] }
         try await waitUntil("action for the selection") { actions().count == 9 }
-        try check(actions()[0].name.hasPrefix("Remove fragment 1"), "VoiceOver can still remove a selection")
+        try check(actions()[0].name.hasPrefix("Remove piece 1"), "VoiceOver can still remove a selection")
         model.clearAllFragments()
         try await waitUntil("cleared selection") { stage.canvas.highlights.isEmpty && actions().count == 8 }
         try check(actions().prefix(2).map(\.name) == ["Copy link example.com/abcd", "Open link example.com/abcd"]

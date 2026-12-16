@@ -10,7 +10,7 @@ final class InkpluckWindow: NSWindow {
             performClose(nil)
             return true
         }
-        // Accessory apps may have no Edit menu to dispatch standard field-editor commands.
+        // The usual shortcuts of a text field, as in the clipboard window.
         if let editor = firstResponder as? NSTextView, editor.isEditable {
             switch event.characters?.lowercased() {
             case "a": editor.selectAll(nil)

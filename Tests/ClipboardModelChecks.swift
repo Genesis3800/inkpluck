@@ -486,8 +486,6 @@ enum ClipboardModelChecks {
         try check(model.shown == rows[3] && model.chosen == rows[3], "The open pane follows the arrow keys")
         try check(model.press(.space) && model.pane == .closed && model.chosen == rows[3],
                   "Space again closes the pane, and the row stays chosen")
-        model.typed()
-        try check(!model.press(.space), "While the user types, Space is a space")
 
         stage.point(at: rows[1])
         _ = model.press(.up)

@@ -7,7 +7,7 @@ struct TranscriptView: NSViewRepresentable {
     let text: String
     let restoredRanges: [NSRange]
     let copySelection: () -> Void
-    let keyboard: CanvasKeyboard?
+    let keyboard: CanvasKeyboard
     let selectionChanged: (String, [NSRange]) -> Void
 
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -91,7 +91,7 @@ struct TranscriptView: NSViewRepresentable {
         context.coordinator.changed = selectionChanged
         view.copySelection = copySelection
         view.keyboard = keyboard
-        keyboard?.move(to: view)
+        keyboard.move(to: view)
         let selected = view.selectedRanges.map(\.rangeValue).filter { $0.length > 0 }
         if view.string != text || selected != restoredRanges {
             // A restored selection must not be reported as a new one.

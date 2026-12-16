@@ -102,7 +102,7 @@ struct ListPane: View {
                             ClipboardRow(item: item, model: model, mouse: mouse, query: query,
                                          number: numbers.firstIndex(of: item.id).map { $0 + 1 })
                         case .morePins(let count): PinsButton(model: model, count: count)
-                        case .line: ListLine().padding(.horizontal, 10).padding(.vertical, 6)
+                        case .line: GlassLine().padding(.horizontal, 10).padding(.vertical, 6)
                         }
                     }
                     if !entries.isEmpty, model.isSearching, let status = SearchStatus.text(of: model.reader.historySearch) {

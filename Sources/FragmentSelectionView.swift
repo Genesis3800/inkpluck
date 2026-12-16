@@ -59,7 +59,7 @@ final class FragmentSelectionView: NSView {
     var copyFragments: () -> Void = {}
     /// Called when the screenshot gains or loses keyboard focus.
     var focusChanged: (Bool) -> Void = { _ in }
-    /// Nil while the reader stands on its own. The arrow keys then don't move through the picture.
+    /// Nil once the picture has left the window.
     var keyboard: CanvasKeyboard?
     /// Where a search's words are, in image pixels.
     var matches: [CGRect] = [] { didSet { if matches != oldValue { needsDisplay = true } } }
@@ -209,7 +209,7 @@ final class FragmentSelectionView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        // A right-click is a click on the screenshot too, so ⌘Z after Remove Fragment comes here.
+        // A right-click is a click on the screenshot too, so ⌘Z after Remove This Piece comes here.
         takeFocusFromClick()
         super.rightMouseDown(with: event)
     }
@@ -376,7 +376,7 @@ final class FragmentSelectionView: NSView {
             copyFragments()
             return true
         }
-        // A menu bar app has no Edit menu, so ⌘Z on the screenshot puts back the last removed selection here.
+        // ⌘Z on the screenshot puts back the last removed selection.
         if window?.firstResponder === self, cellDrag == nil, drag == nil,
            modifiers == .command, event.characters?.lowercased() == "z", restoreRemovedSelection() {
             announce("Selection restored")
@@ -406,7 +406,7 @@ final class FragmentSelectionView: NSView {
         guard hasCopyTarget else { return linkItems.isEmpty ? nil : menu }
         if !linkItems.isEmpty { menu.addItem(.separator()) }
         if let highlight = highlight(at: convert(event.locationInWindow, from: nil)) {
-            let remove = menu.addItem(withTitle: "Remove Fragment", action: #selector(removeTarget(_:)), keyEquivalent: "")
+            let remove = menu.addItem(withTitle: "Remove This Piece", action: #selector(removeTarget(_:)), keyEquivalent: "")
             remove.representedObject = highlight.id
             remove.target = self
         }
@@ -429,7 +429,7 @@ final class FragmentSelectionView: NSView {
 
     func removalActions() -> [NSAccessibilityCustomAction] {
         highlights.enumerated().map { index, highlight in
-            let name = String(localized: "Remove fragment \(index + 1), \(highlight.span.text.prefix(45))")
+            let name = String(localized: "Remove piece \(index + 1), \(highlight.span.text.prefix(45))")
             return NSAccessibilityCustomAction(name: name) { [weak self, id = highlight.id] in
                 self?.removeIfPresent(id) ?? false
             }

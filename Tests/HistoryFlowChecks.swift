@@ -206,6 +206,11 @@ enum HistoryFlowChecks {
         board.clearContents()
         guard board.writeObjects(Array(files.prefix(6)) as [NSURL]) else { throw CheckFailure("Could not copy six image files.") }
         try await waitUntil("one skipped image") { relaunched.historyNotice == "Skipped 1 image from this copy." }
+        relaunched.captureClip = ClipImport.capture(from:)
+        board.clearContents()
+        guard board.setString("Harbour Ferries", forType: .string) else { throw CheckFailure("Could not copy a text.") }
+        relaunched.opened()
+        try check(relaunched.historyNotice == nil, "The line about skipped images goes with the next copy, also one of text")
         await relaunched.finishHistory()
     }
 
@@ -397,9 +402,8 @@ enum HistoryFlowChecks {
         await reader.finishHistory()
         let restored = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory))
         let reopened = window(restored, board, directory)
-        restored.startHistory(restoringAfterUpdate: true)
-        try await waitUntil("editor after an update") { restored.canCopyAll }
-        try check(restored.activeHistoryID == amber && restored.selectionText == "amber edit", "After an update the reader has the edit in progress again")
+        restored.startHistory()
+        try await waitUntil("the history after an update") { restored.historyEntries.count == 4 }
         let jade = try await copy("JADE ORCHARD", to: board, in: restored)
         reopened.opened()
         try await waitUntil("the newest screenshot") { reopened.shown == jade && restored.activeHistoryID == jade }
@@ -422,9 +426,10 @@ enum HistoryFlowChecks {
         try selectFirstWord(in: model)
         model.editCopyPreview("only in the editor")
         _ = try await copy("VIOLET CANYON", to: board, in: model)
-        try await Task.sleep(for: .milliseconds(300))
-        try check(model.activeHistoryID == oldest && model.selectionText == "only in the editor" && model.evictedDraftNotice != nil,
-                  "A new screenshot never replaces text on an image that has left history in the reader")
+        try check(model.activeHistoryID == nil && model.result == nil && !model.hasSelection,
+                  "A screenshot that a newer one pushes out of the history leaves the reader too, as nothing shows it any more")
+        try await model.finishEditingForUpdate()
+        try check(true, "so an update doesn't wait for its text")
         await model.finishHistory()
     }
 

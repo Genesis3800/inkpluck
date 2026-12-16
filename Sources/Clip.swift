@@ -24,7 +24,7 @@ struct Clip: Identifiable, Codable, Equatable, Sendable {
         var line = start.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         // An object replacement character stands for a picture in the text.
         line.unicodeScalars.removeAll { $0.properties.generalCategory == .control || $0 == "\u{FFFC}" }
-        return String(line.prefix(300))
+        return line.count > 300 ? line.prefix(300) + "…" : line
     }
 
     /// The first file's name, and how many more there are.

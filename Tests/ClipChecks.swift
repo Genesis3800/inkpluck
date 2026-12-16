@@ -230,7 +230,7 @@ enum ClipChecks {
                   "Texts, links, colours and pins are the same after a restart")
         try check(second.clips.map(\.kind) == [.color, .link, .text] && second.clips[1].pin == -1.5, "The newest copy comes first")
         let saved = second.clips[2]
-        try check(saved.title.hasPrefix("Can we move Thursday’s review to 3:30? 👨‍👩‍👧 word word") && saved.title.count == 300,
+        try check(saved.title.hasPrefix("Can we move Thursday’s review to 3:30? 👨‍👩‍👧 word word") && saved.title.count == 301 && saved.title.hasSuffix("…"),
                   "The title is the start of the text on one line, without control characters")
         try check(second.text(of: saved.id) == text, "The whole text is kept as it was copied")
         try check(try mode(directory) == 0o700 && names(in: directory, prefix: "").allSatisfy { try mode(directory.appending(path: $0)) == 0o600 },

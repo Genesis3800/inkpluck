@@ -105,15 +105,23 @@ enum PictureFile {
         FileManager.default.temporaryDirectory.appending(path: "Dragged Picture", directoryHint: .isDirectory)
     }
 
-    /// A picture that was dragged out leaves this Mac's disk no later than the history does.
-    static func removeTemporary() { try? FileManager.default.removeItem(at: folder) }
+    /// The picture in the folder.
+    private static var dragged: UUID?
 
-    /// For a drag. The app it is dropped on may read it later, so it stays until the next picture is dragged, a picture is
-    /// deleted or Inkpluck starts again.
+    /// A picture that was dragged out leaves this Mac's disk no later than the history does.
+    static func removeTemporary(unlessIn history: Set<UUID> = []) {
+        if let dragged, history.contains(dragged) { return }
+        dragged = nil
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    /// For a drag. The app it is dropped on may read it later, so it stays until the next picture is dragged, this one leaves
+    /// the history or Inkpluck starts again.
     static func temporary(_ entry: HistoryEntry, from reader: PanelModel) async -> URL? {
         let file = folder.appending(path: name(for: entry.date))
         do {
             removeTemporary()
+            dragged = entry.id
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try await reader.savePicture(entry.id, to: file)
             return file

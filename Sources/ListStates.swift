@@ -1,11 +1,6 @@
 import Accessibility
 import SwiftUI
 
-/// Between the pins and the rest, and above the bottom bar.
-struct ListLine: View {
-    var body: some View { Rectangle().fill(Glass.line).frame(height: 1) }
-}
-
 /// Pause on the left, and the menu on the right. While nothing is saved the whole bar says so.
 struct BottomBar: View {
     let model: ClipboardModel
@@ -34,9 +29,9 @@ struct BottomBar: View {
                 .disabled(!model.reader.historySettingsReady || model.reader.historyNeedsRepair)
                 Spacer(minLength: 0)
             }
-            if let updates = actions.updates, let offer = updates.availableUpdate {
+            if let updates = actions.updates, let version = updates.availableUpdate {
                 // Sparkle's window for the update it found, with its notes, Skip, Remind Me Later and Install.
-                SymbolButton(symbol: "arrow.down.circle", name: "Inkpluck \(offer.displayVersion) is available", symbolSize: 16) {
+                SymbolButton(symbol: "arrow.down.circle", name: "Inkpluck \(version) is available", symbolSize: 16) {
                     model.closeWindow()
                     updates.check()
                 }
@@ -48,7 +43,7 @@ struct BottomBar: View {
         .padding(.leading, 10).padding(.trailing, 8)
         .frame(height: PanelMetrics.barHeight)
         .background(model.isPaused ? AnyShapeStyle(Glass.pausedBack) : AnyShapeStyle(.clear))
-        .overlay(alignment: .top) { if !model.isPaused { ListLine() } }
+        .overlay(alignment: .top) { if !model.isPaused { GlassLine() } }
     }
 }
 
@@ -116,7 +111,7 @@ struct ListNotices: View {
             if let updates = actions.updates, updates.didJustUpdate {
                 UpdatedNotice(close: updates.acknowledgeUpdate, openChangelogs: actions.openChangelogs)
                     .lineLimit(1).minimumScaleFactor(0.8)
-                    .overlay(alignment: .top) { ListLine() }
+                    .overlay(alignment: .top) { GlassLine() }
             }
         }
         .onChange(of: model.reader.historyNotice) { _, notice in
@@ -173,7 +168,7 @@ private struct NoticeLine: View {
             if let open { Button("Open Settings", action: open).buttonStyle(PanelButtonStyle(small: true)) }
         }
         .padding(.leading, 18).padding(.trailing, 8).padding(.vertical, 8)
-        .overlay(alignment: .top) { ListLine() }
+        .overlay(alignment: .top) { GlassLine() }
     }
 }
 
@@ -253,9 +248,13 @@ struct SearchStatus: View {
         guard let search else { return nil }
         if let issue = search.errorMessage { return issue }
         if search.indexedCount + search.failedCount < search.totalCount {
-            return "Indexing \(search.indexedCount) of \(search.totalCount)…"
+            return "Reading your pictures, \(search.indexedCount) of \(search.totalCount) done…"
         }
-        return search.failedCount > 0 ? "Search incomplete (\(search.failedCount) unavailable)" : nil
+        switch search.failedCount {
+        case 0: return nil
+        case 1: return "1 picture couldn’t be read"
+        default: return "\(search.failedCount) pictures couldn’t be read"
+        }
     }
 }
 

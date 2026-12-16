@@ -240,8 +240,6 @@ enum PDFChecks {
         model.copy(all: false)
         try check(stage.board.string(forType: .string) == "DEPOSIT", "Words on a page can be selected and copied")
         model.editCopyPreview("DEPOSITS")
-        try check(model.footerNotice != "This image has left history. Copy your text to keep it." && model.evictedDraftNotice == nil,
-                  "A page doesn't say that it has left history")
         do {
             try model.prepareForUpdateRelaunch()
             try check(true, "An update can be installed with words selected on a page")
@@ -282,7 +280,7 @@ enum PDFChecks {
 
         model.selectHistory(stage.ids[0])
         try await waitUntil("the picture again") { model.activeHistoryID == picture && model.result?.fragmentMap != nil }
-        try check(!model.isShowingPage && !model.hasSelection && model.evictedDraftNotice == nil, "A picture opened after a page is a picture from the history again")
+        try check(!model.isShowingPage && !model.hasSelection, "A picture opened after a page is a picture from the history again")
         guard let letters = model.result?.fragmentMap?.span(in: 0..<5) else { throw CheckFailure("No text in the picture.") }
         model.commitFragment(letters, additive: false)
         try check(try stage.store.selection(for: stage.ids[0]).fragments.map(\.text) == ["ALPHA"], "Its selections are saved as before")

@@ -29,7 +29,7 @@ final class ClipboardMonitor {
     private var seenVersion: Int?
     private var examinedVersion: Int?
     /// The copy that was delivered, or left out because of the app it came from. It is never read again.
-    private(set) var settled: (version: Int, hasPictures: Bool)?
+    private(set) var settled: Int?
     private var checking = false
     var paused = false
     var suspendedForUpdate = false
@@ -81,7 +81,7 @@ final class ClipboardMonitor {
         if version != seenVersion {
             seenVersion = version
             // The app that copied is still in front. It may not be once the copy can be read.
-            if isExcluded() { settled = (version, hasPictures: false); onSettled(version) }
+            if isExcluded() { settled = version; onSettled(version) }
         }
         guard !suspendedForUpdate else { return }
         let access = pasteboard.accessBehavior
@@ -93,7 +93,7 @@ final class ClipboardMonitor {
         // A first programmatic read of an image establishes the app's entry in System Settings.
         // Once the user has chosen Ask, background polling must not repeatedly prompt.
         guard !paused, access == .alwaysAllow || access == .default else { return }
-        guard version != examinedVersion, version != settled?.version else { return }
+        guard version != examinedVersion, version != settled else { return }
         if let ignoredVersion, ignoredVersion == HistoryClipboardVersion(pasteboard, version: version) { return }
         // An owner may have cleared the pasteboard but not yet advertised its new representations.
         guard pasteboard.types?.isEmpty == false else { return }
@@ -104,10 +104,10 @@ final class ClipboardMonitor {
         guard clip != nil || !inputs.isEmpty else { return }
         // Reading can take a moment. A newer copy waits for the next check, and one marked private meanwhile isn't saved.
         guard pasteboard.changeCount == version, !ImageImport.isPrivate(pasteboard) else { return }
-        settled = (version, hasPictures: !inputs.isEmpty)
+        settled = version
+        onCopy(skipped)
         if let clip { onClip(version, clip) }
         guard !inputs.isEmpty else { return onSettled(version) }
-        onCopy(skipped)
         // History puts new captures at the top. Deliver the first copied item last.
         for input in inputs.reversed() { onImage(version, input) }
     }

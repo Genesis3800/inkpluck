@@ -145,17 +145,6 @@ enum ReaderPictures {
         drawing.fill(CGRect(x: 0, y: 300, width: 640, height: 180), 0x6e3a3a)
         return try drawing.finish()
     }
-
-    /// The first page of an A4 document.
-    static func lease() throws -> DrawnPicture {
-        let drawing = try PictureDrawing(595, 842)
-        drawing.line([("Studio lease", 60)], y: 54, size: 25, bold: true, color: 0x1c1d22)
-        drawing.line([("Unit 6, Canal Works", 60)], y: 90, size: 14, color: 0x1c1d22)
-        drawing.line([("The studio is let to the tenant for twelve months from 1 February 2027.", 60)], y: 150, size: 14, color: 0x1c1d22, paragraph: 1)
-        drawing.line([("The rent includes heating, water and shared use of the kiln room.", 60)], y: 172, size: 14, color: 0x1c1d22, paragraph: 1)
-        drawing.line([("Either side may end the agreement by giving two months’ notice.", 60)], y: 700, size: 14, color: 0x1c1d22)
-        return try drawing.finish()
-    }
 }
 
 /// The reader pane in a window far off the screen, with pictures that have been read before.

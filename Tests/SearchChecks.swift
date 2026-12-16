@@ -229,7 +229,6 @@ enum SearchChecks {
         let index = directory.appending(path: "index.json")
         var archive = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String: Any]
         archive["entries"] = []
-        archive.removeValue(forKey: "activeID")
         for entry in [newest, survivor] {
             try FileManager.default.removeItem(at: directory.appending(path: "entry-\(entry)"))
         }

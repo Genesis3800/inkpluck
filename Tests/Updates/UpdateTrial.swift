@@ -151,7 +151,7 @@ enum UpdateTrial {
         let started = ContinuousClock.now
         updates.start()
         try await wait("scheduled update indicator") { updates.availableUpdate != nil }
-        guard let offer = updates.availableUpdate, offer.displayVersion == "0.8.18", offer.build == "18" else {
+        guard updates.availableUpdate == "0.8.18" else {
             throw Failure("The arrow offers the wrong version")
         }
         guard !updateWindowVisible else { throw Failure("A scheduled check opened a window: " + windowDescriptions()) }
@@ -266,7 +266,7 @@ enum UpdateTrial {
         updater.checkForUpdatesInBackground()
         guard updater.sessionInProgress else { throw Failure("Sparkle ignored the second background check") }
         try await wait("the arrow for a newer version") { updates.availableUpdate != nil }
-        guard updates.availableUpdate?.displayVersion == "0.8.19", updates.availableUpdate?.build == "19" else {
+        guard updates.availableUpdate == "0.8.19" else {
             throw Failure("The arrow offers the wrong version after skipping")
         }
         guard !updateWindowVisible else { throw Failure("A background check opened a window: " + windowDescriptions()) }
@@ -330,7 +330,7 @@ enum UpdateTrial {
         try await wait("automatic checks turned on") { updates.automaticChecks }
         try log("Check Automatically turned on automatic checks")
         try await wait("the update found after Check Automatically") { updates.availableUpdate != nil }
-        guard updates.availableUpdate?.displayVersion == "0.8.18" else { throw Failure("Found the wrong version") }
+        guard updates.availableUpdate == "0.8.18" else { throw Failure("Found the wrong version") }
         // Sparkle's window may open only while Inkpluck is in front, within 3 s of the user's answer.
         let window = updateWindowVisible
         guard !window || NSApp.isActive else {
@@ -632,7 +632,9 @@ enum UpdateTrial {
     }
 
     private static func verifyHistory(_ model: PanelModel) async throws {
-        try await wait("restored editor") { model.historySettingsReady && model.result?.fragmentMap != nil }
+        try await wait("history") { model.historySettingsReady }
+        if let edited = defaults.stringArray(forKey: "TrialHistoryIDs")?.last.flatMap(UUID.init) { model.selectHistory(edited) }
+        try await wait("the edited image") { model.result?.fragmentMap != nil }
         guard defaults.integer(forKey: "TrialOldPID") != ProcessInfo.processInfo.processIdentifier,
               defaults.string(forKey: "TrialInstallPath") == Bundle.main.bundleURL.resolvingSymlinksInPath().path,
               let ids = defaults.stringArray(forKey: "TrialHistoryIDs"), ids.count == 2,
@@ -654,6 +656,6 @@ enum UpdateTrial {
                 throw Failure("Restored copy differs")
             }
         }
-        try log("Restored ordered image IDs, active image, both fragment IDs/ranges, edited parts and clipboard behavior")
+        try log("Restored ordered image IDs, both fragment IDs/ranges, edited parts and clipboard behavior")
     }
 }

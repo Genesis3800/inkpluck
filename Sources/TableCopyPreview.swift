@@ -26,7 +26,7 @@ struct TableCopyPreview: View {
                                     ForEach(columns, id: \.self) { field(row: row, column: $0, in: table, width: width) }
                                 }
                                 .overlay(alignment: .bottom) {
-                                    if row != rows.last { Rectangle().fill(Glass.line).frame(height: 1).allowsHitTesting(false) }
+                                    if row != rows.last { GlassLine().allowsHitTesting(false) }
                                 }
                             }
                         }

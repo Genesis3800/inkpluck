@@ -19,7 +19,6 @@ struct ClipboardView: View {
         HStack(spacing: 0) {
             if paneWidth > 0, layout.side == .left { pane; divider }
             ListPane(model: model, actions: actions, paneEdge: layout.side == .left ? .leading : .trailing)
-                .frame(width: PanelMetrics.listWidth)
                 .accessibilityElement(children: .contain).accessibilityLabel("Clipboard")
             if paneWidth > 0, layout.side == .right { divider; pane }
         }

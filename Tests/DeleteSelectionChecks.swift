@@ -178,7 +178,7 @@ enum DeleteSelectionChecks {
         guard let size = model.result?.image.size else { throw CheckFailure("Missing screenshot.") }
         panel.makeFirstResponder(nil)
         try stage.click(at: try stage.windowPoint(CGPoint(x: size.width - 20, y: size.height - 10)), right: true)
-        try check(panel.firstResponder === stage.canvas(), "A right-click on the screenshot gives it the keyboard, as for Remove Fragment")
+        try check(panel.firstResponder === stage.canvas(), "A right-click on the screenshot gives it the keyboard, as for Remove This Piece")
         try await stage.focusCanvas()
         let unhandled = panel.unhandledKeys
         try stage.press((7, "x"))
@@ -261,7 +261,7 @@ enum DeleteSelectionChecks {
         // keyboard, as a right-click gives it.
         try await removeFromContextMenu(1, in: stage.host, model: model, clickBadge: false)
         try check(try stage.undo() && model.fragments.map(\.id) == edited.map(\.id) && model.fragments.map(\.drag) == [1, 2, 3],
-                  "⌘Z restores a selection removed with Remove Fragment in its place, with its drag number")
+                  "⌘Z restores a selection removed with Remove This Piece in its place, with its drag number")
 
         guard let map = model.result?.fragmentMap, let keypad = map.word(at: CGPoint(x: 110, y: 69)),
               let buffer = map.word(at: CGPoint(x: 150, y: 169)), let airway = map.word(at: CGPoint(x: 150, y: 269)),
@@ -332,7 +332,7 @@ enum DeleteSelectionChecks {
         try await removeFromContextMenu(1, in: stage.host, model: model, clickBadge: false)
         model.commitFragment(keypad, additive: true)
         try check(try stage.undo() && stage.texts == ["KEY", "PA", "D", "BUFFER", "AIRWAY"],
-                  "After Remove Fragment and a ⌘-drag across an earlier selection, ⌘Z puts the selection back in its place")
+                  "After Remove This Piece and a ⌘-drag across an earlier selection, ⌘Z puts the selection back in its place")
         choose([pa, airway])
         try stage.press(backspace)
         model.commitFragment(buffer, additive: true)

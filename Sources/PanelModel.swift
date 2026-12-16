@@ -15,11 +15,6 @@ enum ResultViewMode: String, Codable, Sendable {
     }
 }
 
-struct StorageConfirmation {
-    let plan: HistoryChangePlan
-    var removedCount: Int { plan.affectedIDs.count }
-}
-
 @MainActor
 @Observable
 final class PanelModel {
@@ -67,8 +62,8 @@ final class PanelModel {
     private(set) var isShowingPage = false
     /// Selections on pages. Like everything about a page they are never saved, so they last until Inkpluck quits.
     @ObservationIgnored private var pageDrafts: [UUID: SavedSelection] = [:]
-    private var missingDraftID: UUID?
-    private(set) var storageConfirmation: StorageConfirmation?
+    /// A change that removes images, until the user has agreed to it.
+    private(set) var storageConfirmation: HistoryChangePlan?
     private(set) var settingsError: String?
     private(set) var isChangingHistory = false
 
@@ -76,10 +71,8 @@ final class PanelModel {
     private let pasteboard: NSPasteboard
     private let openAddress: (URL) -> Bool
     @ObservationIgnored private var panelVisible = false
-    @ObservationIgnored private var restoringAfterUpdate = false
     @ObservationIgnored private var finishingUpdate = false
     @ObservationIgnored private var draftNeedsCheckpoint = false
-    @ObservationIgnored private var clearingHistory = false
     @ObservationIgnored private var settingsSession = UUID()
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var loadingHistoryID: UUID?
@@ -132,21 +125,8 @@ final class PanelModel {
         self.pasteboard = pasteboard
         self.openAddress = openAddress
         self.history = historyStore.map { ImageHistory(store: $0, pasteboard: pasteboard, readers: readers, preparation: preparation) }
-        self.history?.onHistoryCleared = { [weak self] removed, clearAll in
-            self?.discardRemovedImages(removed, clearAll: clearAll)
-        }
-        self.history?.onMissingDraft = { [weak self] id in
-            if self?.activeHistoryID == id { self?.missingDraftID = id }
-        }
+        self.history?.onRemoval = { [weak self] in self?.discardRemovedImages($0) }
     }
-
-    var evictedDraftNotice: String? {
-        guard !isShowingPage, let id = activeHistoryID, let history,
-              missingDraftID == id || (history.isReady && !history.entries.contains { $0.id == id }) else { return nil }
-        return "This image has left history. Copy your text to keep it."
-    }
-
-    var footerNotice: String? { notice ?? evictedDraftNotice }
 
     var historyEntries: [HistoryEntry] { history?.entries ?? [] }
     var historySearch: HistorySearch? { history?.search }
@@ -162,15 +142,9 @@ final class PanelModel {
         history?.access == .default || history?.access == .alwaysAllow
     }
 
-    func startHistory(restoringAfterUpdate: Bool = false) {
-        if restoringAfterUpdate { self.restoringAfterUpdate = true }
-        history?.start(restoringAfterUpdate: restoringAfterUpdate,
-                       captureClip: { [weak self] in self?.captureClip($0) },
-                       onClip: { [weak self] in self?.onClip($0, $1) },
-                       isExcluded: { [weak self] in self?.isExcluded() ?? false }) { [weak self] in
-            self?.historyChanged?()
-            self?.restoreAfterUpdate()
-        }
+    func startHistory() {
+        history?.start(captureClip: { [weak self] in self?.captureClip($0) }, onClip: { [weak self] in self?.onClip($0, $1) },
+                       isExcluded: { [weak self] in self?.isExcluded() ?? false }) { [weak self] in self?.historyChanged?() }
     }
 
     func finishHistory() async { await history?.finish() }
@@ -178,7 +152,7 @@ final class PanelModel {
         guard !isChangingHistory, work == nil else { throw UpdateCheckpointError.changingHistory }
         guard !isShowingPage else { return }
         guard draftNeedsCheckpoint || !fragments.isEmpty || !selection.isEmpty || tableSelection?.rows.isEmpty == false else { return }
-        guard let history, let id = activeHistoryID else { throw UpdateCheckpointError.missingImage }
+        guard let history, let id = activeHistoryID else { return }
         try history.checkpointForUpdate(currentDraft, for: id)
         draftNeedsCheckpoint = false
     }
@@ -255,8 +229,8 @@ final class PanelModel {
         guard historySettingsReady, !isChangingHistory, !finishingUpdate else { return }
         settingsError = nil
         if !plan.affectedIDs.isEmpty || plan.change == .clear {
-            storageConfirmation = StorageConfirmation(plan: plan)
-        } else if case .limit = plan.change {
+            storageConfirmation = plan
+        } else {
             await applyStorageChange(plan)
         }
     }
@@ -267,23 +241,22 @@ final class PanelModel {
     }
 
     func confirmStorageChange() async {
-        guard let confirmation = storageConfirmation, !isChangingHistory, !finishingUpdate else { return }
+        guard let plan = storageConfirmation, !isChangingHistory, !finishingUpdate else { return }
         storageConfirmation = nil
-        await applyStorageChange(confirmation.plan)
+        await applyStorageChange(plan)
     }
 
     private func applyStorageChange(_ plan: HistoryChangePlan) async {
         guard let history else { return }
         let session = settingsSession
         isChangingHistory = true
-        clearingHistory = plan.change == .clear
-        defer { isChangingHistory = false; clearingHistory = false }
+        defer { isChangingHistory = false }
         var proposal = plan
         do {
             while true {
                 guard case .stale(let updated) = try await history.apply(proposal), session == settingsSession else { return }
                 if !updated.affectedIDs.isEmpty {
-                    storageConfirmation = StorageConfirmation(plan: updated)
+                    storageConfirmation = updated
                     return
                 }
                 guard case .limit = updated.change else { return }
@@ -294,19 +267,17 @@ final class PanelModel {
         }
     }
 
-    private func discardRemovedImages(_ removed: Set<UUID>, clearAll: Bool) {
-        if let stashed = displayedProgress?.image, clearAll || removed.contains(stashed) { displayedProgress = nil }
-        if clearAll || loadingHistoryID.map(removed.contains) == true {
-            invalidateWork()
-            finishUpdateRestoration()
-        }
+    /// Nothing shows an image that has left the history, so the reader lets go of it too.
+    private func discardRemovedImages(_ removed: Set<UUID>) {
+        if let stashed = displayedProgress?.image, removed.contains(stashed) { displayedProgress = nil }
+        if loadingHistoryID.map(removed.contains) == true { invalidateWork() }
         // A removed image's ring goes at once.
-        if let shown = loadProgressImage, clearAll || removed.contains(shown) {
+        if let shown = loadProgressImage, removed.contains(shown) {
             loadProgressEnd?.cancel()
             loadProgress = nil
             loadProgressImage = nil
         }
-        guard !isShowingPage, clearAll || activeHistoryID.map(removed.contains) == true else { return }
+        guard !isShowingPage, activeHistoryID.map(removed.contains) == true else { return }
         clearEditor()
     }
 
@@ -324,22 +295,6 @@ final class PanelModel {
         removals.removeAll()
         clearSelection()
         clearNotice()
-    }
-
-    /// Opens the image whose edits were saved for the update, before new copies can push it out of history.
-    private func restoreAfterUpdate() {
-        guard restoringAfterUpdate, !clearingHistory, result == nil, work == nil, let history else { return }
-        if let edited = history.entries.first(where: { $0.id == history.preferredID && $0.thumbnail != nil }) {
-            selectHistory(edited.id)
-        } else if history.isReady || history.notice != nil {
-            finishUpdateRestoration()
-        }
-    }
-
-    private func finishUpdateRestoration() {
-        guard restoringAfterUpdate else { return }
-        restoringAfterUpdate = false
-        history?.resumeCaptureAfterUpdate()
     }
 
     func selectHistory(_ id: UUID) {
@@ -941,8 +896,6 @@ final class PanelModel {
 
     func dismissed() {
         panelVisible = false
-        // A forgotten search would hide the next screenshot.
-        historySearch?.query = ""
         // Loading and reading carry on while the panel is closed.
         clearNotice()
         history?.dismissReport()
@@ -989,8 +942,6 @@ final class PanelModel {
                     work = nil
                     loadingHistoryID = nil
                     historySearch?.prioritizeEditor(false)
-                    // Collecting can resume once the picture and its saved work are back, without waiting for a reader.
-                    finishUpdateRestoration()
                 }
             }
             do {
@@ -1035,8 +986,6 @@ final class PanelModel {
         activeHistoryID = id
         isShowingPage = isPage
         draftNeedsCheckpoint = false
-        missingDraftID = nil
-        if !isPage { history.activate(id) }
         result = Result(image: image, pixels: pixels, pixelsPerPoint: CGFloat(pixelsPerPoint), analysis: Recognition(transcript: ""),
                         awaitingText: true)
         phase = .idle
@@ -1273,7 +1222,7 @@ final class PanelModel {
     func copyPreviewText(_ string: String) {
         guard case .idle = phase, result != nil else { return }
         noteBackupInUse()
-        writeToPasteboard(string, confirmation: "Copied selection.")
+        writeToPasteboard(string, confirmation: "Copied.")
     }
 
     /// Links have buttons on the image, except while its cells are being selected.
@@ -1288,10 +1237,7 @@ final class PanelModel {
         guard case .idle = phase else { return false }
         clearNotice()
         // Only a web page opens, never another app or a file, even if a damaged saved reading holds another address.
-        let url = link.url
-        let isWebAddress = ["http", "https"].contains(url.scheme?.lowercased()) && url.host()?.isEmpty == false &&
-            url.user() == nil && url.password() == nil
-        let opened = isWebAddress && openAddress(url)
+        let opened = ImageLinks.isWebAddress(link.url) && openAddress(link.url)
         if !opened { notice = "Couldn’t open the link. Copy it instead." }
         return opened
     }
@@ -1357,6 +1303,8 @@ extension PanelModel {
             history.report("Couldn’t delete from history. \(error.localizedDescription)")
         }
     }
+
+    func ignoreDeliveredCopy() { history?.ignoreDeliveredCopy() }
 
     /// Shows a page of a PDF, which isn't in history. Its selections last until Inkpluck quits.
     func showPage(_ pixels: CGImage, pixelsPerPoint: CGFloat, id: UUID) {
