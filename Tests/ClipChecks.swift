@@ -390,6 +390,7 @@ enum ClipChecks {
         try check(swept.notice?.hasPrefix("Couldn’t save what you copied.") == true &&
                   names(in: directory, prefix: "index") == ["index.json"],
                   "A save that fails leaves no half-written file behind")
+        try check(try names(in: directory, prefix: "clip-").count == swept.clips.count, "Nor the text, which no row would show")
 
         let blocked = directory.appending(path: "blocked")
         try Data().write(to: blocked)

@@ -148,11 +148,17 @@ final class ClipStore: Sendable {
             var index = try readIndex()
             let before = index.rows
             try body(&index)
-            if index.rows != before { try write(JSONEncoder().encode(index), to: indexURL) }
-            // The files go last. A crash leaves one that nothing needs, rather than a row without its text.
-            for id in Set(before.map(\.clip.id)).subtracting(index.rows.map(\.clip.id)) {
-                try? FileManager.default.removeItem(at: clipURL(id))
+            func removeFiles(of rows: [Index.Row], except kept: [Index.Row]) {
+                for id in Set(rows.map(\.clip.id)).subtracting(kept.map(\.clip.id)) { try? FileManager.default.removeItem(at: clipURL(id)) }
             }
+            do { if index.rows != before { try write(JSONEncoder().encode(index), to: indexURL) } }
+            catch {
+                // Without its row, a new clip can't be seen or deleted.
+                removeFiles(of: index.rows, except: before)
+                throw error
+            }
+            // The files go last. A crash leaves one that nothing needs, rather than a row without its text.
+            removeFiles(of: before, except: index.rows)
             return Snapshot(clips: index.rows.map(\.clip), usedBytes: index.rows.reduce(0) { $0 + $1.storedBytes })
         }
     }
