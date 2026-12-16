@@ -22,18 +22,19 @@ final class ClipboardMonitor {
     private let onClip: (ClipCapture, CopySource?) -> Void
     /// A copy from an excluded app, which the next launch mustn't save either.
     private let onExcluded: (Int) -> Void
-    /// The app in front. macOS doesn't tell which app copied something.
-    private let frontApp: () -> CopySource?
-    /// Whether copies from this app are never saved.
-    private let isExcluded: (CopySource) -> Bool
+    /// Where a copy made now would come from. macOS doesn't tell which app copied something.
+    private let currentSource: () -> CopySource?
+    /// Whether the app in front is one whose copies are never saved. That also counts while Inkpluck's window is open over it.
+    private let isExcluded: () -> Bool
     private var polling: Task<Void, Never>?
     private var previousAccess: NSPasteboard.AccessBehavior?
     private var seenVersion: Int?
     private var examinedVersion: Int?
     /// The copy that was delivered, or left out because of the app it came from. It is never read again.
     private(set) var settled: Int?
-    private var lastFrontApp: CopySource?
-    /// The app that is taken for the one that made the copy on the clipboard.
+    private var wasExcluded = false
+    private var lastSource: CopySource?
+    /// Where the copy on the clipboard was made.
     private var source: CopySource?
     private var checking = false
     var paused = false
@@ -49,8 +50,8 @@ final class ClipboardMonitor {
         captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
         onClip: @escaping (ClipCapture, CopySource?) -> Void = { _, _ in },
         onExcluded: @escaping (Int) -> Void = { _ in },
-        frontApp: @escaping () -> CopySource? = { nil },
-        isExcluded: @escaping (CopySource) -> Bool = { _ in false }
+        currentSource: @escaping () -> CopySource? = { nil },
+        isExcluded: @escaping () -> Bool = { false }
     ) {
         self.pasteboard = pasteboard
         self.onImage = onImage
@@ -59,7 +60,7 @@ final class ClipboardMonitor {
         self.captureClip = captureClip
         self.onClip = onClip
         self.onExcluded = onExcluded
-        self.frontApp = frontApp
+        self.currentSource = currentSource
         self.isExcluded = isExcluded
     }
 
@@ -85,15 +86,14 @@ final class ClipboardMonitor {
         checking = true
         defer { checking = false }
         let version = pasteboard.changeCount
-        let frontApp = frontApp()
-        defer { lastFrontApp = frontApp }
+        let isExcluded = isExcluded(), currentSource = currentSource()
+        defer { (wasExcluded, lastSource) = (isExcluded, currentSource) }
         if version != seenVersion {
-            // The app that copied was in front at the last check, or it is now. It may not be once the copy can be read.
-            let apps = [lastFrontApp, frontApp].compactMap(\.self)
-            // Of a copy from before the launch, nobody knows.
-            source = seenVersion == nil ? nil : apps.first
+            // Nobody knows where a copy from before the launch was made.
+            source = seenVersion == nil ? nil : lastSource ?? currentSource
             seenVersion = version
-            if apps.contains(where: isExcluded) { settled = version; onExcluded(version) }
+            // The app that copied is in front now, or it was at the last check. It may not be once the copy can be read.
+            if isExcluded || wasExcluded { settled = version; onExcluded(version) }
         }
         guard !suspendedForUpdate else { return }
         let access = pasteboard.accessBehavior

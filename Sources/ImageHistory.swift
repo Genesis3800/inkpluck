@@ -100,8 +100,8 @@ final class ImageHistory {
     }
 
     func start(captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
-               onClip: @escaping (ClipCapture, CopySource?) -> Void = { _, _ in }, frontApp: @escaping () -> CopySource? = { nil },
-               isExcluded: @escaping (CopySource) -> Bool = { _ in false },
+               onClip: @escaping (ClipCapture, CopySource?) -> Void = { _, _ in }, currentSource: @escaping () -> CopySource? = { nil },
+               isExcluded: @escaping () -> Bool = { false },
                entriesChanged: @escaping () -> Void) {
         guard writer == nil else { return }
         // The clipboard counts from the start again after logging in, so a later copy could get the number of an old one.
@@ -262,7 +262,7 @@ final class ImageHistory {
             $0.changeCount == launchVersion ? nil : captureClip($0)
         }, onClip: deliver, onExcluded: { [pasteboard] version in
             input.yield(.ignore(HistoryClipboardVersion(pasteboard, version: version)))
-        }, frontApp: frontApp, isExcluded: isExcluded)
+        }, currentSource: currentSource, isExcluded: isExcluded)
         // Read the small preference record before the monitor's first synchronous check.
         // This also permits a launch immediately followed by Quit to flush a new clipboard image.
         do {

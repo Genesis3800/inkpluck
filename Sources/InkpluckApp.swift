@@ -62,10 +62,12 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
         reader.captureClip = ClipImport.capture(from:)
         reader.onClip = { [clips, preferences] in clips.add($0, from: $1, at: Date(), limit: preferences.textLimit) }
         // The window doesn't make Inkpluck the app in front, but while it is open, copies come from there.
-        reader.frontApp = { [model] in
+        reader.currentSource = { [model] in
             model.isOpen ? .inkpluck : NSWorkspace.shared.frontmostApplication?.bundleIdentifier.map(CopySource.init)
         }
-        reader.isExcluded = { [preferences] in preferences.excludedApps.contains($0.rawValue) }
+        reader.isExcluded = { [preferences] in
+            NSWorkspace.shared.frontmostApplication?.bundleIdentifier.map(preferences.excludedApps.contains) == true
+        }
         clips.start()
         reader.startHistory()
         #if DEBUG || INKPLUCK_DIRECT_DOWNLOAD

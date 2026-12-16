@@ -453,7 +453,7 @@ enum PinChecks {
                 case .text(let text, _, _): events.append(text)
                 case .files(let files): events.append("\(files.count) files")
                 }
-            }, frontApp: { [unowned self] in isExcluded ? "com.example.secrets" : front }, isExcluded: { $0 == "com.example.secrets" })
+            }, currentSource: { [unowned self] in front }, isExcluded: { [unowned self] in isExcluded })
         }
 
         /// Checks the clipboard now and returns what that delivered.
@@ -564,6 +564,13 @@ enum PinChecks {
         try check(collector.check().isEmpty && collector.check().isEmpty, "A copy stays out if an excluded app was in front until just before the check")
         copyText("ordinary again", to: board)
         try check(collector.check() == ["ordinary again"], "The one after it is delivered")
+        collector.isExcluded = true
+        collector.front = .inkpluck
+        _ = collector.check()
+        copyText("secret behind the window", to: board)
+        try check(collector.check().isEmpty, "A copy stays out while Inkpluck's window is open over an excluded app")
+        collector.isExcluded = false
+        _ = collector.check()
 
         collector.monitor.suspendedForUpdate = true
         collector.isExcluded = true
@@ -613,8 +620,8 @@ enum PinChecks {
                 case .files(let urls): files += urls.map(\.lastPathComponent)
                 }
             }
-            model.frontApp = { [unowned self] in isExcluded ? "com.example.secrets" : "com.apple.finder" }
-            model.isExcluded = { $0 == "com.example.secrets" }
+            model.currentSource = { "com.apple.finder" }
+            model.isExcluded = { [unowned self] in isExcluded }
         }
 
         /// Starts Inkpluck and gives it time to look at the clipboard.

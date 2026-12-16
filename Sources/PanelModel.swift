@@ -115,9 +115,10 @@ final class PanelModel {
     /// The app connects these to the clipboard window's list.
     @ObservationIgnored var captureClip: (NSPasteboard) -> ClipCapture? = { _ in nil }
     @ObservationIgnored var onClip: (ClipCapture, CopySource?) -> Void = { _, _ in }
-    /// The app in front, and whether copies from an app are never saved.
-    @ObservationIgnored var frontApp: () -> CopySource? = { nil }
-    @ObservationIgnored var isExcluded: (CopySource) -> Bool = { _ in false }
+    /// Where a copy made now would come from.
+    @ObservationIgnored var currentSource: () -> CopySource? = { nil }
+    /// Whether the app in front is one whose copies are never saved.
+    @ObservationIgnored var isExcluded: () -> Bool = { false }
     /// Counts the user's own selections and edits, so the window can tell them from a saved selection that came back.
     private(set) var workCount = 0
 
@@ -145,7 +146,8 @@ final class PanelModel {
 
     func startHistory() {
         history?.start(captureClip: { [weak self] in self?.captureClip($0) }, onClip: { [weak self] in self?.onClip($0, $1) },
-                       frontApp: { [weak self] in self?.frontApp() }, isExcluded: { [weak self] in self?.isExcluded($0) ?? false }) { [weak self] in self?.historyChanged?() }
+                       currentSource: { [weak self] in self?.currentSource() },
+                       isExcluded: { [weak self] in self?.isExcluded() ?? false }) { [weak self] in self?.historyChanged?() }
     }
 
     func finishHistory() async { await history?.finish() }
