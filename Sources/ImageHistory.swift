@@ -128,9 +128,12 @@ final class ImageHistory {
                                                                    pixelsPerPoint: decoded.pixelsPerPoint) {
                             output.yield(.inserted(insertion))
                         }
-                    } catch is ImageImport.Failure {
-                        // Still a file that was copied. An advertised clipboard image can disappear while being read.
-                        if case .file(let url) = capture.input { output.yield(.unreadable(url, isNew: capture.promoteExisting)) }
+                    } catch let failure as ImageImport.Failure {
+                        // Still a file that was copied, unless it was deleted since an earlier launch saved the picture.
+                        // An advertised clipboard image can disappear while being read.
+                        if case .file(let url) = capture.input, capture.promoteExisting || failure != .unreadableFile {
+                            output.yield(.unreadable(url, isNew: capture.promoteExisting))
+                        }
                     } catch {
                         output.yield(.failure("Couldn’t save the image in history. \(error.localizedDescription)"))
                     }

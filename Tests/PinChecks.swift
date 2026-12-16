@@ -767,5 +767,12 @@ enum PinChecks {
         try check(Set(app.files) == ["Paper birds.png", "Poster.tiff"] && app.isNew == [false, true, true],
                   "So is one that is too large, while the others of the same copy become pictures")
         await model.finishHistory()
+
+        try FileManager.default.removeItem(at: good)
+        let next = Connection()
+        let restarted = try await next.launch(history, board)
+        try check(!next.files.contains("Harbour.png") && restarted.historyEntries.count == 1,
+                  "A picture whose file has been deleted since doesn't come back as a missing file at the next launch")
+        await restarted.finishHistory()
     }
 }
