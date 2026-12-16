@@ -8,7 +8,9 @@ enum HistoryFlowChecks {
     static func run(directory: URL) async throws {
         try await checkReopening(directory: directory.appending(path: "reopen"))
         try await checkLargeCopy(directory: directory.appending(path: "batch"))
-        try await checkQuitWithQueuedFiles(directory: directory.appending(path: "quit"))
+        for deletesText in [false, true] {
+            try await checkQuitWithQueuedFiles(directory: directory.appending(path: "quit-\(deletesText)"), deletesText: deletesText)
+        }
         try await checkUnlocatedDrag()
         try await checkRepair(directory: directory.appending(path: "repair"))
         try await checkSearchRetry(directory: directory.appending(path: "retry"))
@@ -214,7 +216,7 @@ enum HistoryFlowChecks {
         await relaunched.finishHistory()
     }
 
-    private static func checkQuitWithQueuedFiles(directory: URL) async throws {
+    private static func checkQuitWithQueuedFiles(directory: URL, deletesText: Bool) async throws {
         let files = try imageFiles(4, in: directory.appending(path: "photos"))
         let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
@@ -224,12 +226,16 @@ enum HistoryFlowChecks {
         try await waitUntil("empty history") { quitting.historySettingsReady }
         board.clearContents()
         guard board.writeObjects(files as [NSURL]) else { throw CheckFailure("Could not copy the image files.") }
+        if deletesText {
+            quitting.opened()
+            quitting.ignoreDeliveredCopy()
+        }
         await quitting.finishHistory()
         let saved = try await store.snapshot().entries.count
         let relaunched = PanelModel(pasteboard: board, historyStore: store)
         relaunched.startHistory()
         try await waitUntil("files offered again") { relaunched.historyEntries.count == 4 }
-        try check(saved <= 1, "Quitting skips copied files that are still waiting, and the next launch saves them")
+        try check(saved <= 1, "Quitting\(deletesText ? " after deleting a text" : "") skips copied files that are still waiting, and the next launch saves them")
         await relaunched.finishHistory()
     }
 

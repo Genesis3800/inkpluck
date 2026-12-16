@@ -115,12 +115,17 @@ final class ImageHistory {
         writer = Task(name: "Save image history in order") { @concurrent [store, quitting, boardName = pasteboard.name] in
             do { output.yield(.initial(try await store.snapshot())) }
             catch { output.yield(.unavailable(error)) }
+            /// A copy whose pictures aren't all saved, as the disk is full or Inkpluck quits. The next launch looks at it again.
+            var unfinished: HistoryClipboardVersion?
             for await command in stream {
                 switch command {
                 case .drain(let completion):
                     completion()
                 case .capture(let capture):
-                    if case .file = capture.input, quitting.isRequested { continue }
+                    if case .file = capture.input, quitting.isRequested {
+                        unfinished = capture.version
+                        continue
+                    }
                     do {
                         let decoded = try await ImageImport.decodeKeepingSize(capture.input)
                         if let insertion = try await store.capture(decoded.image, at: capture.date, promoteExisting: capture.promoteExisting,
@@ -135,6 +140,7 @@ final class ImageHistory {
                             output.yield(.unreadable(url, isNew: capture.promoteExisting))
                         }
                     } catch {
+                        unfinished = capture.version
                         output.yield(.failure("Couldn’t save the image in history. \(error.localizedDescription)"))
                     }
                 case .copyPicture(let id, let version, let completion):
@@ -158,7 +164,7 @@ final class ImageHistory {
                         output.yield(.finished { completion.resume(throwing: error) })
                     }
                 case .ignore(let clipboard):
-                    try? store.ignore(clipboard)
+                    if clipboard != unfinished { try? store.ignore(clipboard) }
                 case .change(let plan, let clipboard, let delivered, let date, let completion):
                     do {
                         let outcome = try store.apply(plan, clipboard: clipboard, clipboardWasDelivered: delivered, requestedAt: date)

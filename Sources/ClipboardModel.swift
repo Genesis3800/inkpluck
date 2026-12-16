@@ -23,6 +23,8 @@ final class ClipboardModel {
     static let changingDelay = 0.18
     /// How long a row says Copied before the window closes, and a button in the pane before it goes back to normal.
     static let rowFeedback = 0.38
+    /// After Return and ⌘1 to ⌘9 the window goes before the next key, such as ⌘V, which is meant for the app in front.
+    static let keyFeedback = 0.05
     static let buttonFeedback = 1.3
     /// How long Undo is offered.
     static let undoTime = 8.0
@@ -445,13 +447,14 @@ final class ClipboardModel {
     }
 
     /// Copies an item, ticks its row and closes the window. A file that is gone stays in view and says so.
-    func copyAndClose(_ id: UUID, plain: Bool = false) {
-        copy(id, plain: plain) { [weak self] in self?.confirm(.row(id), closing: true) }
+    func copyAndClose(_ id: UUID, plain: Bool = false, after feedback: Double = rowFeedback) {
+        copy(id, plain: plain) { [weak self] in self?.confirm(.row(id), closingAfter: feedback) }
     }
 
     private func copy(_ id: UUID, plain: Bool = false, then finish: @escaping () -> Void) {
-        // The row of the text being edited copies what is in the editor.
-        finishEditing()
+        // The row of the text being edited copies what is in the editor. With another row the edit is saved as the window closes,
+        // as saving it can take away a row with the same text.
+        if id == editing { finishEditing() }
         guard let item = item(id) else { return }
         pointing?.cancel()
         let visit = visit, version = pasteboard.changeCount
@@ -468,11 +471,11 @@ final class ClipboardModel {
     }
 
     /// The reader's buttons. The window stays open, and the pane follows the pointer again.
-    func copySelection() { copySelection(closing: false) }
+    func copySelection() { copySelection(closingAfter: nil) }
 
-    private func copySelection(closing: Bool) {
+    private func copySelection(closingAfter delay: Double?) {
         guard reader.canCopySelection, reader.copy(all: false) else { return }
-        confirm(nil, closing: closing)
+        confirm(nil, closingAfter: delay)
     }
 
     func copyAllText() {
@@ -493,10 +496,10 @@ final class ClipboardModel {
         guard !text.isEmpty else { return }
         pointing?.cancel()
         pasteboard.clearContents()
-        if pasteboard.setString(text, forType: .string) { confirm(.row(id), closing: true) }
+        if pasteboard.setString(text, forType: .string) { confirm(.row(id), closingAfter: Self.rowFeedback) }
     }
 
-    private func confirm(_ what: Copied?, closing: Bool = false) {
+    private func confirm(_ what: Copied?, closingAfter delay: Double? = nil) {
         feedback?.cancel()
         copied = what
         if case .row? = what {} else {
@@ -504,10 +507,10 @@ final class ClipboardModel {
             workAtCopying = reader.workCount
         }
         feedback = Task { [weak self, clock] in
-            try? await clock.sleep(seconds: closing ? Self.rowFeedback : Self.buttonFeedback)
+            try? await clock.sleep(seconds: delay ?? Self.buttonFeedback)
             guard !Task.isCancelled, let self else { return }
             copied = nil
-            if closing { closeWindow() }
+            if delay != nil { closeWindow() }
         }
     }
 
@@ -525,11 +528,11 @@ final class ClipboardModel {
             choose(key)
         case .enter:
             if isSelectionCurrent {
-                copySelection(closing: true)
+                copySelection(closingAfter: Self.keyFeedback)
             } else if isLookingUp, picked == nil, !isHeld {
                 returnWhenFound()
             } else if let subject {
-                copyAndClose(subject)
+                copyAndClose(subject, after: Self.keyFeedback)
             } else {
                 return false
             }
@@ -543,7 +546,7 @@ final class ClipboardModel {
             readerHasKeyboard.toggle()
         case .number(let number):
             guard numberedRows.indices.contains(number - 1) else { return false }
-            copyAndClose(numberedRows[number - 1])
+            copyAndClose(numberedRows[number - 1], after: Self.keyFeedback)
         case .pin:
             guard let id = subject ?? rowUnderPointer else { return false }
             togglePin(id)
@@ -672,7 +675,8 @@ final class ClipboardModel {
         if picked == id, let place = listing.places[id] {
             let rows = rows
             next = rows.indices.contains(place + 1) ? rows[place + 1].id : place > 0 ? rows[place - 1].id : nil
-            picked = next
+            // After the last row the arrow keys still count as used, or ⌥⌫ held on would go on into the search's words.
+            if let next { picked = next }
         }
         if shown == id {
             // The open pane follows the chosen row.

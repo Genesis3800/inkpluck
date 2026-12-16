@@ -44,6 +44,7 @@ enum WholeWindowChecks {
         try await checkCopying(directory.appending(path: "copying"))
         try await checkRefusedCopy(directory.appending(path: "refused"))
         try await checkSaving(directory.appending(path: "saving"))
+        try await checkSpoken(directory.appending(path: "spoken"))
     }
 
     /// Puts a private pasteboard in the place of the Mac's clipboard for this process, as AppKit's own text views would write to
@@ -189,6 +190,16 @@ enum WholeWindowChecks {
         try stage.clickRow(stage.ids[0])
         try await stage.settle()
         try check(model.shown == stage.ids[0] && model.clips.text(of: id) == "Two One Harbour Ferries", "So does a click on another row")
+
+        let same = try await stage.copy(.text("2 Two One Harbour Ferries"))
+        try await edit("2 ")
+        try stage.clickRow(same)
+        try await waitUntil("the copied text") { stage.board.string(forType: .string) == "2 Two One Harbour Ferries" }
+        stage.panel.close()
+        try check(model.clips.text(of: id) == "2 Two One Harbour Ferries" && model.clips.clips.count == 1,
+                  "A click on a row that says the same as the edited text copies it, and one of the two rows goes")
+        try await stage.reopen()
+        model.clips.edit(id, text: "Two One Harbour Ferries")
 
         try await edit("Three ")
         try await stage.key(kVK_Escape, [], "\u{1b}")
@@ -371,6 +382,14 @@ enum WholeWindowChecks {
         try check(model.deleted?.id == first && clips.clips.count == 3, "Held on a chosen row, it deletes that row only")
         // The next row is chosen now.
         guard let next = model.chosen else { throw CheckFailure("No row is chosen.") }
+        try await stage.type("kiln")
+        try await stage.key(kVK_DownArrow)
+        guard model.results.count == 1 else { throw CheckFailure("The search found something else.") }
+        try await hold(kVK_Delete, "\u{7F}")
+        try check(model.query == "kiln" && model.results.isEmpty && model.deleted != nil, "Held on the only result, it leaves the search alone")
+        model.undoDelete()
+        model.query = ""
+        while model.chosen != next { try await stage.key(kVK_DownArrow) }
         try await hold(kVK_ANSI_P, "π")
         try check(model.pinnedItems.map(\.id) == [next] && model.query.isEmpty, "⌥P held in the search pins once")
         try await stage.open(0)
@@ -486,6 +505,14 @@ enum WholeWindowChecks {
         let saysWhy = stage.says("Couldn’t write to the clipboard. Try copying again."), saysCopied = stage.says("Copied")
         try await stage.clock.pass(ClipboardModel.rowFeedback)
         try check(saysWhy && !saysCopied && closings == 0, "When the clipboard can't be written to, Return says so and leaves the window open")
+    }
+
+    private static func checkSpoken(_ directory: URL) async throws {
+        let stage = try await open(directory)
+        let row = try stage.row(try await stage.copy(.text("Kiln room")))
+        let place = stage.panel.convertPoint(toScreen: row.convert(CGPoint(x: 60, y: row.bounds.midY), to: nil))
+        let spoken: String? = (stage.host.accessibilityHitTest(place) as AnyObject?)?.accessibilityLabel?()
+        try check(spoken == "Kiln room", "macOS finds the row under the pointer, to speak it or to show it larger")
     }
 
     private static func checkSaving(_ directory: URL) async throws {

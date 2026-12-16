@@ -192,7 +192,7 @@ final class ListMouse {
 
     /// Lifts a row's item. A picture first has to be written to a file, and the button may be up again by then.
     func pickUp(_ view: RowMouseView, _ event: NSEvent) {
-        model.finishEditing()
+        if view.id == model.editing { model.finishEditing() }
         guard let item = model.item(view.id) else { return }
         Task {
             let contents = await DragContents(item, in: model)

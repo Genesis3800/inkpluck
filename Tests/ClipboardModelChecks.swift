@@ -527,10 +527,22 @@ enum ClipboardModelChecks {
         try await stage.settle()
         try check(stage.boardText == "Old Quay harbour" && model.copied == .row(quay) && stage.closings == 0,
                   "Return copies the chosen row, which says Copied")
+        try await stage.pass(0.05)
+        try check(stage.closings == 1 && !model.isOpen && model.copied == nil, "Then the window closes before ⌘V could reach it")
+
+        try await stage.open()
+        _ = model.press(.number(1))
+        try await stage.settle()
+        try await stage.pass(0.05)
+        try check(stage.closings == 2 && !model.isOpen, "So it does after ⌘1")
+
+        try await stage.open()
+        model.click(quay)
+        try await stage.settle()
         try await stage.pass(0.37)
-        try check(stage.closings == 0, "The window leaves time to read that")
+        try check(stage.closings == 2 && model.copied == .row(quay), "After a click it leaves time to read that")
         try await stage.pass(0.01)
-        try check(stage.closings == 1 && !model.isOpen && model.copied == nil, "Then it closes")
+        try check(stage.closings == 3 && !model.isOpen && model.copied == nil, "Then it closes")
 
         try await stage.open()
         try await stage.search("harbour")
@@ -557,7 +569,7 @@ enum ClipboardModelChecks {
         try check(stage.boardText == "ALPHA" && stage.reader.notice == "Copied selection.",
                   "Return copies words selected in a result rather than the first result")
         try await stage.pass(0.38)
-        try check(stage.closings == 3, "Then the window closes as well")
+        try check(stage.closings == 5, "Then the window closes as well")
 
         try await stage.open()
         model.show(picture)
@@ -566,7 +578,7 @@ enum ClipboardModelChecks {
         try check(model.press(.tab) && model.readerHasKeyboard && model.press(.copy) && stage.boardText == "ALPHA",
                   "With the keyboard in the picture, ⌘C copies its saved words and the window stays open")
         try await stage.pass(1.3)
-        try check(model.isOpen && stage.closings == 3, "It stays open after the tick too")
+        try check(model.isOpen && stage.closings == 5, "It stays open after the tick too")
         _ = model.press(.tab)
         try check(!model.readerHasKeyboard, "Tab goes back to the list")
         model.closePane()
@@ -575,7 +587,7 @@ enum ClipboardModelChecks {
         try await stage.settle()
         try check(stage.boardText == "Old Quay harbour" && model.copied == .row(quay), "⌘C copies the chosen row")
         try await stage.pass(1.3)
-        try check(model.isOpen && stage.closings == 3, "⌘C never closes the window")
+        try check(model.isOpen && stage.closings == 5, "⌘C never closes the window")
 
         model.show(picture)
         try stage.select(0..<5)
