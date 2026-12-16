@@ -18,6 +18,9 @@ struct Clip: Identifiable, Codable, Equatable, Sendable {
     /// The place among the pinned items, smallest first. Nil when the item isn't pinned.
     var pin: Double?
 
+    /// The title as a row shows it: a link goes without the start that nearly all links share.
+    var rowTitle: String { kind == .link ? title.replacing(/^https?:\/\//.ignoresCase(), with: "") : title }
+
     /// The start of a text on one line. Empty when there is nothing to see in it.
     static func title(of text: String) -> String {
         // More than enough for a row, also when most of it is spaces, without going through all of a long text.

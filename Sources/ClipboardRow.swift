@@ -127,7 +127,7 @@ struct ClipboardRow: View {
         guard !query.isEmpty else { return nil }
         switch item {
         case .image(let entry): return model.transcript(of: entry.id).flatMap { SearchMatch(query, in: $0, room: 14) }
-        case .clip(let clip): return SearchMatch(query, in: clip.title, room: 24) ?? distantMatch
+        case .clip(let clip): return SearchMatch(query, in: clip.rowTitle, room: 24) ?? distantMatch
         }
     }
 
@@ -138,7 +138,7 @@ struct ClipboardRow: View {
         case .image(let entry):
             await model.loadTranscript(of: entry.id)
         case .clip(let clip):
-            guard SearchMatch(query, in: clip.title, room: 24) == nil, let text = model.clips.text(of: clip.id) else { return }
+            guard SearchMatch(query, in: clip.rowTitle, room: 24) == nil, let text = model.clips.text(of: clip.id) else { return }
             let found = await SearchMatch.find(query, in: text, room: 24)
             if !Task.isCancelled { distantMatch = found }
         }
@@ -184,7 +184,7 @@ struct RowLabel: View {
             case .clip(let clip):
                 lead(of: clip)
                 Group {
-                    if let match { text(match) } else { Text(verbatim: title(of: clip)) }
+                    if let match { text(match) } else { Text(verbatim: clip.rowTitle) }
                 }
                 .lineLimit(1)
                 .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(isMissing ? Glass.quietInk : Glass.ink))
@@ -200,11 +200,6 @@ struct RowLabel: View {
         case .color: RowSwatch(text: clip.title)
         case .files: symbol(fileSymbol(of: clip))
         }
-    }
-
-    /// A link without the start that most links share.
-    private func title(of clip: Clip) -> String {
-        clip.kind == .link ? clip.title.replacing(/^https?:\/\//, with: "") : clip.title
     }
 
     private func symbol(_ name: String) -> some View {
