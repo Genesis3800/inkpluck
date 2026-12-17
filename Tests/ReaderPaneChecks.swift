@@ -163,12 +163,13 @@ final class ReaderStage {
     private let preparation = PreparationStandIn(remembered: ReadingStage.build)
 
     /// A picture whose reading is missing waits for `readings`. With a layout, this is all of the clipboard window.
-    init(_ directory: URL, _ pictures: [DrawnPicture], unread: Set<Int> = [], liveText: String? = nil, width: CGFloat = PanelMetrics.readerPaneWidth,
+    init(_ directory: URL, _ pictures: [DrawnPicture], from source: CopySource? = nil, unread: Set<Int> = [], liveText: String? = nil, width: CGFloat = PanelMetrics.readerPaneWidth,
          layout: PanelLayout? = nil) async throws {
         let store = HistoryStore(directory: directory)
         for (index, picture) in pictures.enumerated() {
-            guard let entry = try await store.insert(picture.pixels, at: Date().addingTimeInterval(Double(index - pictures.count)),
-                                                     pixelsPerPoint: picture.pixelsPerPoint) else { throw CheckFailure("Could not save a picture.") }
+            guard let entry = try await store.capture(picture.pixels, at: Date().addingTimeInterval(Double(index - pictures.count)), promoteExisting: true,
+                                                      automaticClipboard: nil, submittedAt: .now, pixelsPerPoint: picture.pixelsPerPoint,
+                                                      source: source)?.entry else { throw CheckFailure("Could not save a picture.") }
             _ = try store.saveTranscript(picture.reading.text, for: entry.id)
             if !unread.contains(index) { _ = try store.saveReading(picture.reading, for: entry.id) }
             ids.append(entry.id)
@@ -765,8 +766,10 @@ enum ReaderPaneChecks {
 
     private static func checkWidths(_ directory: URL) async throws {
         let picture = try ReaderPictures.ferries()
-        let stage = try await ReaderStage(directory, [picture])
+        let stage = try await ReaderStage(directory, [picture], from: "com.example.visual-studio-code-for-harbours")
         try await stage.open(0)
+        let time = ReaderHeader.time(of: stage.model.item(stage.ids[0])?.date ?? .now)
+        try check(stage.says("from \u{2068}Visual-Studio-Code-For-Harbours\u{2069}, \(time)"), "The pane names the app that a picture was copied in")
         let map = FragmentMap(picture.reading)
         guard let words = map.span(in: 0..<40) else { throw CheckFailure("No words.") }
         func buttons(_ element: AnyObject) -> [(String, CGRect)] {

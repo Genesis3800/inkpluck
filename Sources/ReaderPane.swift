@@ -46,15 +46,26 @@ struct ReaderHeader: View {
     var body: some View {
         HStack(spacing: 6) {
             SymbolButton(symbol: "xmark", name: "Close", symbolSize: 12, action: model.closePane)
-            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Glass.ink).lineLimit(1).truncationMode(.middle)
-                .accessibilityAddTraits(.isHeader)
-            Text(detail).font(.system(size: 12)).foregroundStyle(Glass.quietInk).fixedSize()
+            // In a narrow pane the app goes first.
+            ViewThatFits(in: .horizontal) {
+                if let source = item.source { name(with: source.phrase + (detail.isEmpty ? "" : ", ") + detail) }
+                name(with: detail)
+            }
+            .layoutPriority(1)
             Spacer(minLength: 0)
             if !item.isPDF || model.pages.state != .missing { buttons }
         }
         .padding(.horizontal, 12)
         .frame(height: PanelMetrics.headerHeight)
         .background(Glass.firm)
+    }
+
+    private func name(with detail: String) -> some View {
+        HStack(spacing: 6) {
+            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Glass.ink).lineLimit(1).truncationMode(.middle)
+                .accessibilityAddTraits(.isHeader)
+            Text(detail).font(.system(size: 12)).foregroundStyle(Glass.quietInk).fixedSize()
+        }
     }
 
     @ViewBuilder private var buttons: some View {
@@ -83,7 +94,7 @@ struct ReaderHeader: View {
         if let clip = item.clip {
             return clip.files.first?.byteCount?.formatted(.byteCount(style: .file)) ?? ""
         }
-        return [item.source?.phrase, Self.time(of: item.date)].compactMap(\.self).joined(separator: ", ")
+        return Self.time(of: item.date)
     }
 
     /// A Retina capture has two pixels per point, and one of a whole ordinary screen has that screen's size.

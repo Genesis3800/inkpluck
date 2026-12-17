@@ -23,7 +23,8 @@ struct TextPane: View {
             // Below a short text the pane stays clear, so the apps behind it show.
             Spacer(minLength: 0)
             Text(clip.copiedLine(from: clip.source?.phrase))
-                .font(.system(size: 12)).foregroundStyle(Glass.quietInk).lineLimit(1)
+                // A long name of an app gives way, not the time.
+                .font(.system(size: 12)).foregroundStyle(Glass.quietInk).lineLimit(1).truncationMode(.middle)
                 .padding(.horizontal, 22)
                 .frame(maxWidth: .infinity, minHeight: PanelMetrics.barHeight, maxHeight: PanelMetrics.barHeight, alignment: .leading)
                 .background(Glass.firm)

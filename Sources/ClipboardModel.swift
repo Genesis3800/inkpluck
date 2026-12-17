@@ -300,6 +300,8 @@ final class ClipboardModel {
         isDragging = false
         visit += 1
         isOpen = false
+        // From now on copies come from other apps again.
+        reader.checkClipboard()
         reader.dismissed()
     }
 

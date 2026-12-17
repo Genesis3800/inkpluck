@@ -26,7 +26,7 @@ struct ClipboardRow: View {
     var body: some View {
         HStack(spacing: 8) {
             if isCopied {
-                RowSymbol(name: "checkmark", weight: .semibold)
+                Image(systemName: "checkmark").font(.system(size: 13, weight: .semibold)).frame(width: 18).accessibilityHidden(true)
                 Text("Copied")
                 Spacer(minLength: 0)
             } else {
@@ -70,14 +70,13 @@ struct ClipboardRow: View {
     private static let buttonSize: CGFloat = 26
 
     @ViewBuilder private var trailing: some View {
-        let showsButtons = isHovered || isChosen
-        // A size gives way to the row's buttons.
-        if let note, !showsButtons || isMissing || isChosen {
+        // The row's buttons take the place of its marks and of a file's size.
+        if let note, !isHovered || isMissing {
             Text(verbatim: note)
                 .font(.system(size: 12)).fixedSize().allowsHitTesting(false)
                 .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(Glass.quietInk))
         }
-        if showsButtons {
+        if isHovered {
             HStack(spacing: 0) {
                 ForEach(buttons, id: \.name) { button in
                     SymbolButton(symbol: button.symbol, name: LocalizedStringKey(button.name), size: Self.buttonSize,
@@ -85,7 +84,8 @@ struct ClipboardRow: View {
                 }
             }
         } else {
-            RowMarks(isLink: item.clip?.kind == .link, isPinned: item.pin != nil, number: number, isOpen: isOpen)
+            RowMarks(isLink: item.clip?.kind == .link, isPinned: item.pin != nil, number: number,
+                     ink: isSolid ? AnyShapeStyle(.white) : isOpen ? AnyShapeStyle(Glass.quietInk) : nil)
                 .allowsHitTesting(false)
         }
     }
@@ -116,11 +116,14 @@ struct ClipboardRow: View {
         files = await model.clips.fileStates(of: item.id)
     }
 
+    /// How many characters can come before the words. A file's size takes some of a row.
+    private var room: Int { item.clip?.kind == .files ? 14 : 24 }
+
     private var match: SearchMatch? {
         guard !query.isEmpty else { return nil }
         switch item {
         case .image(let entry): return model.transcript(of: entry.id).flatMap { SearchMatch(query, in: $0, room: 14) }
-        case .clip(let clip): return SearchMatch(query, in: clip.rowTitle, room: 24) ?? distantMatch
+        case .clip(let clip): return SearchMatch(query, in: clip.rowTitle, room: room) ?? distantMatch
         }
     }
 
@@ -132,8 +135,8 @@ struct ClipboardRow: View {
             await model.loadTranscript(of: entry.id)
         case .clip(let clip):
             // The next letter may have been typed already.
-            guard !Task.isCancelled, SearchMatch(query, in: clip.rowTitle, room: 24) == nil, let text = model.clips.text(of: clip.id) else { return }
-            let found = await SearchMatch.find(query, in: text, room: 24)
+            guard !Task.isCancelled, SearchMatch(query, in: clip.rowTitle, room: room) == nil, let text = model.clips.text(of: clip.id) else { return }
+            let found = await SearchMatch.find(query, in: text, room: room)
             if !Task.isCancelled { distantMatch = found }
         }
     }
@@ -164,7 +167,7 @@ extension ClipboardItem {
     }
 }
 
-/// What a row shows of its item: a picture, or a title with a symbol. The card under the pointer shows the same during a drag.
+/// What a row shows of its item: the app it came from, and a picture or a title. The card under the pointer shows the same during a drag.
 struct RowLabel: View {
     let item: ClipboardItem
     var match: SearchMatch?
@@ -228,37 +231,30 @@ private struct RowMarks: View {
     let isLink: Bool
     let isPinned: Bool
     let number: Int?
-    /// On the accent colour of the row in the side pane, both are in the same clear ink.
-    let isOpen: Bool
+    /// For all of them on a coloured row.
+    let ink: AnyShapeStyle?
 
     var body: some View {
         HStack(spacing: 8) {
             if isLink {
-                Image(systemName: "link").font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(isOpen ? Glass.quietInk : Glass.link)
+                Image(systemName: "link").font(.system(size: 11, weight: .medium)).foregroundStyle(ink ?? AnyShapeStyle(Glass.link))
             }
-            // A link's symbol stays in its column on rows without a number.
-            if isLink || isPinned || number != nil {
-                Group {
-                    if let number {
-                        Text(verbatim: "⌘\(number)").monospacedDigit()
-                    } else {
-                        Image(systemName: "pin.fill").opacity(isPinned ? 1 : 0)
+            Group {
+                // Only a search result can have both.
+                if isPinned, number != nil { pin }
+                // A link's symbol stays in its column on rows without a number.
+                if isLink || isPinned || number != nil {
+                    Group {
+                        if let number { Text(verbatim: "⌘\(number)").monospacedDigit() } else { pin.opacity(isPinned ? 1 : 0) }
                     }
+                    .frame(width: 26)
                 }
-                .font(.system(size: 11)).foregroundStyle(isOpen ? Glass.quietInk : Glass.faintInk).frame(width: 26)
             }
+            .font(.system(size: 11)).foregroundStyle(ink ?? AnyShapeStyle(Glass.faintInk))
         }
     }
-}
 
-private struct RowSymbol: View {
-    let name: String
-    var weight = Font.Weight.regular
-
-    var body: some View {
-        Image(systemName: name).font(.system(size: 13, weight: weight)).frame(width: 18).accessibilityHidden(true)
-    }
+    private var pin: some View { Image(systemName: "pin.fill") }
 }
 
 private struct RowSwatch: View {

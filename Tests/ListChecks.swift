@@ -264,8 +264,21 @@ enum ListChecks {
         try check(!hasMark(colour, from: 8, width: 22), "A row whose app nobody knows keeps the icon's place free")
         stage.clips.add(.text("#0A2EC4"), from: "com.apple.Safari", at: Date().addingTimeInterval(-4), limit: 200)
         try await stage.settle()
-        try check(hasMark(try stage.row("#0A2EC4"), from: 8, width: 22) && stage.values.contains { $0.contains("from Safari") },
+        try check(hasMark(try stage.row("#0A2EC4"), from: 8, width: 22) && stage.values.contains { $0.contains("from \u{2068}Safari") },
                   "Otherwise it shows the app's icon, and VoiceOver says the name")
+        let icon = ImageRenderer(content: AppIdentity.of("com.apple.Safari").icon).cgImage
+        try check(icon?.bitsPerComponent == 8, "The icon is an ordinary picture, not an HDR one")
+        let booking = try stage.row("Booking")
+        try check(!hasMark(booking, from: -54, width: 16), "A row has only its number at the right")
+        model.togglePin(booking.id)
+        model.query = "booking"
+        try await waitUntil("a pinned result") { model.results.count == 2 && model.results[0].id == booking.id }
+        try await stage.settle()
+        let result = try stage.row("Booking")
+        try check(hasMark(result, from: -54, width: 16) && hasMark(result, from: -34, width: 30), "A pinned search result shows its pin and its number, also while it is chosen")
+        model.togglePin(booking.id)
+        model.query = ""
+        try await stage.settle()
         _ = field.performKeyEquivalent(with: try event(18, .command, "&"))
         try await waitUntil("Command-1") { model.copied == .row(model.recentItems[0].id) }
         try check(stage.board.string(forType: .string) == Stage.message, "Command-1 copies the newest item")
@@ -571,9 +584,8 @@ enum ListChecks {
                   "The list is back at its top when the window opens again")
     }
 
-    static func event(_ code: UInt16, _ flags: NSEvent.ModifierFlags, _ characters: String, window: Int = 0,
-                      type: NSEvent.EventType = .keyDown) throws -> NSEvent {
-        guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+    static func event(_ code: UInt16, _ flags: NSEvent.ModifierFlags, _ characters: String, window: Int = 0) throws -> NSEvent {
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
                                            windowNumber: window, context: nil, characters: characters,
                                            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) else {
             throw CheckFailure("No key event.")
@@ -752,8 +764,8 @@ private final class Stage {
     /// macOS tells a view itself that the pointer is over it.
     func move(to row: RowMouseView, x: CGFloat) throws { row.mouseMoved(with: try event(.mouseMoved, row, x: x)) }
 
-    func key(_ code: UInt16, _ characters: String = "", _ flags: NSEvent.ModifierFlags = [], type: NSEvent.EventType = .keyDown) throws {
-        panel.sendEvent(try ListChecks.event(code, flags, characters, window: panel.windowNumber, type: type))
+    func key(_ code: UInt16, _ characters: String = "", _ flags: NSEvent.ModifierFlags = []) throws {
+        panel.sendEvent(try ListChecks.event(code, flags, characters, window: panel.windowNumber))
     }
 
     // MARK: Samples

@@ -30,7 +30,8 @@ struct AppIdentity: Identifiable {
     static func of(_ id: String) -> AppIdentity {
         if let app = known[id] { return app }
         let app = AppIdentity(id)
-        known[id] = app
+        // One that is missing may be installed later.
+        if app.isInstalled { known[id] = app }
         return app
     }
 
@@ -49,15 +50,26 @@ struct AppIdentity: Identifiable {
         }
     }
 
-    /// The icon as the list shows it, on a Retina screen. The whole one has more than a thousand pixels a side.
+    /// The icon as the list shows it, for a Retina screen. macOS's own is larger and HDR, which would turn the card under the
+    /// pointer, during a drag, into an HDR picture too.
     private static func drawn(_ icon: NSImage) -> Image {
-        var frame = CGRect(x: 0, y: 0, width: 2 * iconSize, height: 2 * iconSize)
-        guard let small = icon.cgImage(forProposedRect: &frame, context: nil, hints: nil) else { return Image(nsImage: icon) }
-        return Image(decorative: small, scale: 2)
+        let pixels = 2 * Int(iconSize)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return Image(nsImage: icon) }
+        context.interpolationQuality = .high
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        icon.draw(in: CGRect(x: 0, y: 0, width: pixels, height: pixels))
+        NSGraphicsContext.restoreGraphicsState()
+        return context.makeImage().map { Image(decorative: $0, scale: 2) } ?? Image(nsImage: icon)
     }
 }
 
 extension CopySource {
-    /// As the side pane and VoiceOver say it: "from Safari".
-    @MainActor var phrase: String { self == .otherDevice ? "from another device" : "from \(AppIdentity.of(rawValue).name)" }
+    /// As the side pane and VoiceOver say it: "from Safari". The marks around the name keep what follows a Hebrew or Arabic one
+    /// in its place.
+    @MainActor var phrase: String {
+        self == .otherDevice ? "from another device" : "from \u{2068}\(AppIdentity.of(rawValue).name)\u{2069}"
+    }
 }

@@ -38,7 +38,7 @@ enum TextPaneChecks {
         try check(line(moment(2026, 12, 15, 23, 59), now: moment(2026, 12, 16, 0, 1)) == "Copied yesterday at 23:59",
                   "A copy made two minutes ago, before midnight, was made yesterday")
         try check(line(moment(2026, 12, 13, 12, 38), pin: 1) == "Pinned. Copied on Sunday at 12:38", "Within a week it names the day, after Pinned")
-        try check(line(moment(2026, 12, 16, 10, 31), from: "com.apple.Safari") == "Copied from Safari today at 10:31" &&
+        try check(line(moment(2026, 12, 16, 10, 31), from: "com.apple.Safari") == "Copied from \u{2068}Safari\u{2069} today at 10:31" &&
                   line(moment(2026, 12, 13, 12, 38), pin: 1, from: .otherDevice) == "Pinned. Copied from another device on Sunday at 12:38",
                   "It names the app, or another device")
         try check(line(moment(2026, 12, 9, 9, 10)) == "Copied on 9 December at 09:10", "A week ago it names the date, as the same weekday would mean today")
