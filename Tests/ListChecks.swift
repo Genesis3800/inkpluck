@@ -360,6 +360,12 @@ enum ListChecks {
         try check(parts.date.map(PictureFile.name) == "Image 2026-12-16 at 09.05.png",
                   "A picture's file is named after the moment it was copied")
 
+        for scheme in [ColorScheme.light, .dark] {
+            guard let item = model.item(picture.id), let card = DragCard.image(of: item, colorScheme: scheme, scale: 1)?.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                  let alpha = NSBitmapImageRep(cgImage: card).colorAt(x: Int(DragCard.margin) + 6, y: card.height / 2)?.alphaComponent
+            else { throw CheckFailure("No card.") }
+            try check(alpha > 0.9, "The dragged card hides what is behind it, as it isn't glass")
+        }
         var lifted: (items: [NSDraggingItem], drag: ItemDrag)?
         stage.mouse.beginDrag = { _, items, _, drag in lifted = (items, drag) }
         let text = try stage.row("Can we move")

@@ -7,7 +7,7 @@ struct Glass: ShapeStyle {
     static let ink = Self(light: .hex(0x1b1c20), dark: .hex(0xf3f4f7), lightContrast: .black, darkContrast: .white)
     static let quietInk = Self(light: .hex(0x3b3e48), dark: .hex(0xcfd2dc), lightContrast: .hex(0x24262e), darkContrast: .hex(0xe9ebf2))
     /// The numbers and pins in the list. They repeat on every row, so they stay behind the texts.
-    static let faintInk = Self(light: .hex(0x5b5f6a), dark: .hex(0x9a9eaa), lightContrast: .hex(0x3b3e48), darkContrast: .hex(0xcfd2dc))
+    static let faintInk = Self(light: .hex(0x565a65), dark: .hex(0xa1a5b1), lightContrast: .hex(0x3b3e48), darkContrast: .hex(0xcfd2dc))
     /// The symbol of a link, the same blue with every accent colour.
     static let link = Self(light: .hex(0x1a5fd6), dark: .hex(0x6cabff), lightContrast: .hex(0x0a3f9c), darkContrast: .hex(0xa5ccff))
     static let line = Self(light: .night(0.17), dark: .white.opacity(0.17), lightContrast: .night(0.6), darkContrast: .white.opacity(0.6))
@@ -18,10 +18,12 @@ struct Glass: ShapeStyle {
     static let field = Self(light: .white.opacity(0.62), dark: .black.opacity(0.34), lightSolid: .white, darkSolid: .hex(0x2a2c33))
     /// Around a picture.
     static let canvas = Self(light: .night(0.07), dark: .black.opacity(0.14), lightSolid: .hex(0xdfe2e9), darkSolid: .hex(0x121317))
-    /// The window's own tint, over macOS's clear glass. It is clearest where the window is empty.
-    static let window = Self(light: .hex(0xf7f9fe, 0.50), dark: .hex(0x181a21, 0.58), lightSolid: .white, darkSolid: .hex(0x1d1e23))
-    /// Laid behind the list, long texts, and the reader's header and footer, so they read well over any app.
-    static let firm = Self(light: .hex(0xfafbfe, 0.74), dark: .hex(0x181a21, 0.72), lightSolid: .clear, darkSolid: .clear)
+    /// The window's own tint, over macOS's frosted glass. Around a picture there is nothing else.
+    static let window = Self(light: .hex(0xf7f9fe, 0.45), dark: .hex(0x181a21, 0.40), lightSolid: .white, darkSolid: .hex(0x1d1e23))
+    /// Laid behind the list, the pane for texts, and the reader's header and footer, so they read well over any app.
+    static let firm = Self(light: .hex(0xfafbfe, 0.41), dark: .hex(0x181a21, 0.50), lightSolid: .clear, darkSolid: .clear)
+    /// The card under the pointer during a drag. It is a picture, so nothing frosts what is behind it.
+    static let card = Self(light: .hex(0xf7f8fb, 0.94), dark: .hex(0x2a2c33, 0.94))
     static let paused = Self(light: .hex(0x7a2c00), dark: .hex(0xffc79c))
     static let pausedBack = Self(light: .hex(0xffcea4, 0.82), dark: .hex(0x603616, 0.80), lightSolid: .hex(0xffeadb), darkSolid: .hex(0x47301f))
     /// A segmented control's chosen part.
@@ -111,7 +113,8 @@ enum PanelMetrics {
     static let readerFooterHeight: CGFloat = 142
 }
 
-/// The window's surface: macOS's clear glass with a light tint, or solid with Reduce Transparency.
+/// The window's surface: macOS's frosted glass with a light tint, or solid with Reduce Transparency. The clear kind of glass
+/// hardly blurs in an active window, so that the words behind it could be read.
 struct GlassSurface: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var solid
     var radius = PanelMetrics.windowRadius
@@ -122,7 +125,8 @@ struct GlassSurface: ViewModifier {
         if solid {
             tinted.overlay { shape.strokeBorder(Glass.line).allowsHitTesting(false) }
         } else {
-            tinted.glassEffect(.clear, in: shape)
+            // This glass has a soft shadow of its own, which would give the window's outline square corners.
+            tinted.glassEffect(.regular, in: shape).clipShape(shape)
         }
     }
 }

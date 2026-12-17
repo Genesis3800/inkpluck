@@ -151,7 +151,7 @@ enum PictureFile {
     }
 }
 
-/// The card under the pointer: what the item's row shows, on a small piece of glass.
+/// The card under the pointer: what the item's row shows.
 struct DragCard: View {
     /// Room for the shadow.
     static let margin: CGFloat = 14
@@ -161,8 +161,7 @@ struct DragCard: View {
         RowLabel(item: item)
             .foregroundStyle(Glass.ink)
             .padding(.horizontal, 14).padding(.vertical, item.isImage ? 8 : 9)
-            .background(Glass.firm, in: RoundedRectangle(cornerRadius: PanelMetrics.rowRadius))
-            .background(Glass.window, in: RoundedRectangle(cornerRadius: PanelMetrics.rowRadius))
+            .background(Glass.card, in: RoundedRectangle(cornerRadius: PanelMetrics.rowRadius))
             .overlay { RoundedRectangle(cornerRadius: PanelMetrics.rowRadius).strokeBorder(Glass.line, lineWidth: 0.5) }
             .compositingGroup()
             .shadow(color: .black.opacity(0.22), radius: 7, y: 3)

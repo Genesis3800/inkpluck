@@ -13,23 +13,18 @@ struct TextPane: View {
     private var isEditing: Bool { model.editing == clip.id }
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                header
-                if clip.kind == .files { CopiedFiles(model: model, clip: clip) } else { words }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Glass.firm)
-            // Below a short text the pane stays clear, so the apps behind it show.
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            if clip.kind == .files { CopiedFiles(model: model, clip: clip) } else { words }
             Spacer(minLength: 0)
             Text(clip.copiedLine(from: clip.source?.phrase))
                 // A long name of an app gives way, not the time.
                 .font(.system(size: 12)).foregroundStyle(Glass.quietInk).lineLimit(1).truncationMode(.middle)
                 .padding(.horizontal, 22)
                 .frame(maxWidth: .infinity, minHeight: PanelMetrics.barHeight, maxHeight: PanelMetrics.barHeight, alignment: .leading)
-                .background(Glass.firm)
                 .overlay(alignment: .top) { GlassLine() }
         }
+        .background(Glass.firm)
         .foregroundStyle(Glass.ink)
         .onChange(of: clip) { text = model.clips.text(of: clip.id) }
         .onChange(of: isEditing, initial: true) {
