@@ -112,7 +112,7 @@ enum TextPaneChecks {
             }
             let short = try await window(message, on: board, model: model)
             let height = short.text.enclosingScrollView?.frame.height ?? 0
-            try check((50...65).contains(height), "Two lines take the height of two lines, so the rest of the pane stays clear (\(height))")
+            try check((50...65).contains(height), "Two lines take the height of two lines (\(height))")
             try check(lineHeights(short.text) == [23], "Its lines are 23 points apart")
             short.window.close()
 

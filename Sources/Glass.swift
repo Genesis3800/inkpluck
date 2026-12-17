@@ -18,12 +18,12 @@ struct Glass: ShapeStyle {
     static let field = Self(light: .white.opacity(0.62), dark: .black.opacity(0.34), lightSolid: .white, darkSolid: .hex(0x2a2c33))
     /// Around a picture.
     static let canvas = Self(light: .night(0.07), dark: .black.opacity(0.14), lightSolid: .hex(0xdfe2e9), darkSolid: .hex(0x121317))
-    /// The window's own tint, over macOS's frosted glass. Around a picture there is nothing else.
+    /// The window's own tint, over macOS's frosted glass. Around a picture only `canvas` is added.
     static let window = Self(light: .hex(0xf7f9fe, 0.45), dark: .hex(0x181a21, 0.40), lightSolid: .white, darkSolid: .hex(0x1d1e23))
     /// Laid behind the list, the pane for texts, and the reader's header and footer, so they read well over any app.
     static let firm = Self(light: .hex(0xfafbfe, 0.41), dark: .hex(0x181a21, 0.50), lightSolid: .clear, darkSolid: .clear)
     /// The card under the pointer during a drag. It is a picture, so nothing frosts what is behind it.
-    static let card = Self(light: .hex(0xf7f8fb, 0.94), dark: .hex(0x2a2c33, 0.94))
+    static let card = Self(light: .hex(0xf7f8fb), dark: .hex(0x2a2c33))
     static let paused = Self(light: .hex(0x7a2c00), dark: .hex(0xffc79c))
     static let pausedBack = Self(light: .hex(0xffcea4, 0.82), dark: .hex(0x603616, 0.80), lightSolid: .hex(0xffeadb), darkSolid: .hex(0x47301f))
     /// A segmented control's chosen part.

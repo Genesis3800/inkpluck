@@ -33,7 +33,7 @@ struct ReaderView: View {
         VStack(spacing: 0) {
             picture
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Glass.canvas)
+                .background(reader.showsTranscript ? Glass.firm : Glass.canvas)
             footer
                 .frame(height: PanelMetrics.readerFooterHeight)
                 .background(Glass.firm)
@@ -58,7 +58,6 @@ struct ReaderView: View {
                     reader.selectNative(text, ranges: ranges, image: result.image, mode: .transcript)
                 }
                 .id(ObjectIdentifier(result.image))
-                .background(Glass.firm)
             } else {
                 canvas(result)
             }

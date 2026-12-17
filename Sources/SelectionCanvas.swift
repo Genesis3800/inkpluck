@@ -320,7 +320,8 @@ final class SelectionScrollView: NSScrollView {
         return (size.height > tallestWhole * size.width ? byWidth : all, all)
     }
 
-    /// A light shadow under the picture, the same on screen at every zoom.
+    /// A light shadow under the picture, and a thin line that shows where a dark one ends on dark glass. Both look the same at
+    /// every zoom.
     private func updateShadow() {
         guard magnification != shadowScale else { return }
         shadowScale = magnification
@@ -331,6 +332,8 @@ final class SelectionScrollView: NSScrollView {
         shadow.shadowOffset = CGSize(width: 0, height: -3 / magnification)
         screenshot.shadow = shadow
         screenshot.layer?.shadowPath = CGPath(rect: screenshot.bounds, transform: nil)
+        screenshot.layer?.borderColor = CGColor(gray: 1, alpha: 0.2)
+        screenshot.layer?.borderWidth = 1 / magnification
     }
 
     private func scroll(to origin: CGPoint) {
