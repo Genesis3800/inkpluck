@@ -1,7 +1,8 @@
 import Accessibility
 import SwiftUI
 
-/// Pause on the left, and the menu on the right. While nothing is saved the whole bar says so.
+/// Pause on the left, and the menu on the right. While nothing is saved the whole bar says so, and how long that lasts can be
+/// chosen there.
 struct BottomBar: View {
     let model: ClipboardModel
     let actions: WindowActions
@@ -10,7 +11,11 @@ struct BottomBar: View {
         HStack(spacing: 4) {
             if model.isPaused {
                 Image(systemName: "pause.fill").font(.system(size: 11)).frame(width: 15).accessibilityHidden(true)
-                Text("Paused, not saving copies").fontWeight(.semibold).lineLimit(1)
+                // With an update waiting as well, the words have a little less room.
+                Text(verbatim: model.reader.pauseText).fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.8)
+                SymbolMenu(symbol: "chevron.down", name: "Choose how long to pause", size: 22, symbolSize: 10) {
+                    PauseLengths(model: model)
+                }
                 Spacer(minLength: 0)
                 Button { model.setPaused(false) } label: {
                     Text("Resume").font(.system(size: 12, weight: .medium)).foregroundStyle(Glass.ink)
@@ -47,33 +52,29 @@ struct BottomBar: View {
     }
 }
 
+/// The menu of a pause that is already on. A pause starts out lasting until the user resumes.
+struct PauseLengths: View {
+    let model: ClipboardModel
+
+    var body: some View {
+        Button("For 15 Minutes") { model.setPaused(true, for: 15) }
+        Button("For 1 Hour") { model.setPaused(true, for: 60) }
+        Toggle("Until I Resume", isOn: Binding(get: { model.reader.pausedUntil == nil }, set: { _ in model.setPaused(true) }))
+    }
+}
+
 struct MoreMenu: View {
     let model: ClipboardModel
     let actions: WindowActions
-    @State private var hovering = false
     @State private var showingSourceNotice = false
 
     var body: some View {
-        Menu {
-            commands
-        } label: {
-            Image(systemName: "ellipsis").font(.system(size: 14, weight: .medium))
-                .frame(width: 28, height: 28)
-                .background(hovering ? AnyShapeStyle(Glass.buttonHover) : AnyShapeStyle(.clear), in: Circle())
-                .contentShape(Circle())
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .onHover { hovering = $0 }
-        .accessibilityLabel("Settings, updates and more")
-        .help("Settings, updates and more")
-        .alert("This build is updated from source", isPresented: $showingSourceNotice) {
-            Button("OK") { }
-        } message: {
-            Text("To update this copy of Inkpluck, pull the latest code from GitHub and rebuild the app.")
-        }
+        SymbolMenu(symbol: "ellipsis", name: "Settings, updates and more") { commands }
+            .alert("This build is updated from source", isPresented: $showingSourceNotice) {
+                Button("OK") { }
+            } message: {
+                Text("To update this copy of Inkpluck, pull the latest code from GitHub and rebuild the app.")
+            }
     }
 
     @ViewBuilder var commands: some View {

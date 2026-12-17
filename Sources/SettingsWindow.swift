@@ -14,6 +14,9 @@ final class SettingsNavigation {
 /// The menu-bar app has no document window to activate when settings are requested.
 @MainActor
 final class SettingsWindowPresenter: NSObject, NSWindowDelegate {
+    /// The longest pane, Storage, fits without scrolling.
+    static let size = CGSize(width: 420, height: 440)
+
     private let model: PanelModel
     private let preferences: Preferences
     private let clips: ClipHistory
@@ -45,7 +48,7 @@ final class SettingsWindowPresenter: NSObject, NSWindowDelegate {
 
         navigation.pane = pane
         let screen = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1024, height: 768)
-        let size = CGSize(width: min(420, screen.width - 24), height: min(400, screen.height - 64))
+        let size = CGSize(width: min(Self.size.width, screen.width - 24), height: min(Self.size.height, screen.height - 64))
         let window = InkpluckWindow(contentRect: CGRect(origin: .zero, size: size),
                                     styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                     backing: .buffered, defer: false)

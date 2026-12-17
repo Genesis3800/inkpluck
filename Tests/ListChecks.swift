@@ -469,6 +469,10 @@ enum ListChecks {
         try await waitUntil("pausing") { empty.model.isPaused }
         try await empty.settle()
         try check(empty.spoken.contains("Paused, not saving copies"), "While Inkpluck is paused the bottom bar says so")
+        await empty.model.reader.setAutomaticCollection(false, pausedUntil: .now + 900)
+        try await empty.settle()
+        let text = empty.model.reader.pauseText
+        try check(text.hasPrefix("Paused until ") && empty.spoken.contains(text), "With an end it says when that is")
         try await empty.press("Resume")
         try await waitUntil("resuming") { !empty.model.isPaused }
 
@@ -538,9 +542,12 @@ enum ListChecks {
     }
 
     private static func checkBottomBar(_ directory: URL) async throws {
-        func find(_ role: NSAccessibility.Role, _ label: String? = nil, in element: AnyObject) -> AnyObject? {
-            if element.accessibilityRole?() == role, label == nil || element.accessibilityLabel?() == label { return element }
-            return (element.accessibilityChildren?() ?? []).lazy.compactMap { find(role, label, in: $0 as AnyObject) }.first
+        /// A menu button tells only its tooltip here, not its name.
+        func find(_ role: NSAccessibility.Role, _ name: String? = nil, in element: AnyObject) -> AnyObject? {
+            if element.accessibilityRole?() == role, name == nil || element.accessibilityLabel?() == name || element.accessibilityHelp?() == name {
+                return element
+            }
+            return (element.accessibilityChildren?() ?? []).lazy.compactMap { find(role, name, in: $0 as AnyObject) }.first
         }
         func place(_ element: AnyObject?) -> CGRect? { element?.accessibilityFrame?().integral }
         let usual = try await Stage(directory.appending(path: "usual"), filled: false)
@@ -553,6 +560,24 @@ enum ListChecks {
                   pause != nil && place(pause) == place(find(.button, "Pause", in: offered.host)) &&
                   find(.button, arrow, in: usual.host) == nil && find(.button, arrow, in: offered.host) != nil,
                   "An update shows as an arrow in the bottom bar, where nothing moves for it")
+
+        let length = "Choose how long to pause"
+        try check(find(.menuButton, length, in: usual.host) == nil, "At rest nothing new is beside Pause")
+        usual.model.setPaused(true)
+        try await waitUntil("pausing") { usual.model.isPaused }
+        try await usual.settle()
+        try check(find(.menuButton, length, in: usual.host) != nil, "Once paused, an arrow in the bar offers an end")
+        let lengths = NSHostingMenu(rootView: PauseLengths(model: usual.model))
+        lengths.update()
+        try check(lengths.items.map(\.title) == ["For 15 Minutes", "For 1 Hour", "Until I Resume"] && lengths.items.map(\.state) == [.off, .off, .on],
+                  "Its menu has two ends, and a tick at the pause without one")
+        lengths.performActionForItem(at: 1)
+        try await waitUntil("an end in an hour") { usual.model.reader.pausedUntil.map { (58...60).contains($0.timeIntervalSinceNow / 60) } == true }
+        lengths.update()
+        try check(lengths.items.map(\.state) == [.off, .off, .off], "With an end the tick is gone")
+        lengths.performActionForItem(at: 2)
+        try await waitUntil("no end") { usual.model.reader.pausedUntil == nil }
+        try check(usual.model.isPaused, "Choosing the last one takes the end away, and the pause goes on")
 
         // Opening the menu itself would show it on the screen.
         let commands = NSHostingMenu(rootView: MoreMenu(model: offered.model, actions: WindowActions(updates: StandInUpdates())).commands)

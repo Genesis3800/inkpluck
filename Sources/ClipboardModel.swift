@@ -719,6 +719,20 @@ final class ClipboardModel {
         }
     }
 
+    /// Removes items once they are older than the user wants to keep them, for as long as Inkpluck runs. Not while the window
+    /// is open, as its rows stay where they are then.
+    func keepRemovingOldItems() async {
+        while !Task.isCancelled {
+            // Another running copy may have pinned one of them, or been told to keep everything. The window may open meanwhile.
+            if !isOpen, !reader.keepTime.oldItems(in: reader, clips).isEmpty, await reader.refreshHistory(), !isOpen {
+                clips.refresh()
+                await reader.keepTime.removeOldItems(from: reader, clips)
+            }
+            // Right after the launch the pictures are still being read.
+            try? await clock.sleep(seconds: reader.historySettingsReady ? 60 : 1)
+        }
+    }
+
     // MARK: Editing a text
 
     func edit(_ id: UUID) {
@@ -788,7 +802,11 @@ final class ClipboardModel {
 
     var isPaused: Bool { !reader.automaticCollection && !reader.historyNeedsRepair && reader.historySettingsReady }
 
-    func setPaused(_ paused: Bool) { Task { await reader.setAutomaticCollection(!paused) } }
+    /// A pause for some minutes ends by itself when the clock shows the time that the bar names.
+    func setPaused(_ paused: Bool, for minutes: Double? = nil) {
+        let end = minutes.flatMap { Calendar.current.dateInterval(of: .minute, for: .now + $0 * 60)?.start }
+        Task { await reader.setAutomaticCollection(!paused, pausedUntil: end) }
+    }
 
     /// macOS doesn't let Inkpluck see what is copied.
     var isBlocked: Bool { !isPaused && !reader.backgroundAccessAllowed }

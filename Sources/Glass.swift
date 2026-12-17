@@ -204,3 +204,31 @@ struct SymbolButton: View {
         .accessibilityLabel(name)
     }
 }
+
+/// Looks the same, but opens a menu.
+struct SymbolMenu<Content: View>: View {
+    let symbol: String
+    let name: LocalizedStringKey
+    var size: CGFloat = 28
+    var symbolSize: CGFloat = 14
+    @ViewBuilder let content: Content
+    @State private var hovering = false
+
+    var body: some View {
+        Menu {
+            content
+        } label: {
+            Image(systemName: symbol).font(.system(size: symbolSize, weight: .medium))
+                .frame(width: size, height: size)
+                .background(hovering ? AnyShapeStyle(Glass.buttonHover) : AnyShapeStyle(.clear), in: Circle())
+                .contentShape(Circle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .help(name)
+        .accessibilityLabel(name)
+    }
+}

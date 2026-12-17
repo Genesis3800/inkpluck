@@ -41,6 +41,7 @@ private final class StandInClips: ClipHistory {
         change(id) { $0.date = Date() }
         return true
     }
+    override func refresh() {}
     override func text(of id: UUID) -> String? { texts[id] }
     /// Only the text changes, as when the edit is beyond the part that the list shows.
     override func edit(_ id: UUID, text: String) { texts[id] = text }
@@ -163,7 +164,7 @@ enum ClipboardModelChecks {
             ("cells", checkCells), ("escape", checkEscape), ("arrows", checkArrows), ("return", checkReturn),
             ("numbers", checkNumbers), ("order", checkOrder), ("pins", checkPins), ("deleting", checkDeleting),
             ("captions", checkDeletedCaption), ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
-            ("late-results", checkLateResults), ("pausing", checkPausing), ("pictures", checkPictures),
+            ("late-results", checkLateResults), ("pausing", checkPausing), ("old", checkOldItems), ("pictures", checkPictures),
             ("picture-text", checkPictureText), ("failures", checkFailures), ("speed", checkSpeed)
         ]
         for (name, part) in parts { try await part(directory.appending(path: name)) }
@@ -1095,10 +1096,101 @@ enum ClipboardModelChecks {
         model.setPaused(false)
         try await waitUntil("resumed") { !model.isPaused }
         try check(stage.reader.automaticCollection, "Resume starts it again")
+        let start = Date()
+        model.setPaused(true, for: 15)
+        try await waitUntil("paused for a while") { model.isPaused }
+        guard let end = stage.reader.pausedUntil else { throw CheckFailure("The pause has no end.") }
+        let shown = end.formatted(date: .omitted, time: .shortened)
+        try check((14 * 60...15 * 60).contains(end.timeIntervalSince(start)) && Calendar.current.component(.second, from: end) == 0 &&
+                  stage.reader.pauseText == "Paused until \(shown)",
+                  "A pause for 15 minutes ends when the clock shows the time that the bar names")
         let blind = ClipboardModel(reader: PanelModel(pasteboard: stage.board), clips: stage.clips,
                                    preferences: stage.preferences, pasteboard: stage.board, clock: stage.clock)
         try check(blind.isBlocked && !blind.isPaused, "Without access to the clipboard it says so instead of Paused")
         await stage.finish()
+    }
+
+    // MARK: Old items
+
+    private static func checkOldItems(_ root: URL) async throws {
+        // The pictures are from 2001.
+        let stage = try await Stage(root, pictures: 3)
+        let model = stage.model, ids = stage.pictures.ids, store = stage.pictures.store
+        func copied(_ text: String, daysAgo days: Double) -> UUID {
+            stage.clips.copied(text, at: Date().timeIntervalSinceReferenceDate - days * 86_400)
+        }
+        let texts = [copied("Harbour", daysAgo: 0.9), copied("Old Quay", daysAgo: 6.9), copied("Skerry", daysAgo: 27), copied("Lock Lane", daysAgo: 32)]
+        func left(_ time: KeepTime) -> Int { texts.count - time.oldItems(in: stage.reader, stage.clips).count { !$0.isImage } }
+        try check([KeepTime.day, .week, .month, .forever].map(left) == [1, 2, 3, 4], "A day, a week, a month and forever each keep what is younger")
+
+        stage.clips.setPin(0, for: texts[3])
+        await stage.reader.pinImage(ids[0], at: 1)
+        try stage.copyPicture(1)
+        try await waitUntil("a picture copied again") { stage.reader.historyEntries.first?.id == ids[1] }
+        let everything = Set(texts + ids)
+        func rows() -> Set<UUID> { Set((model.pinnedItems + model.recentItems).map(\.id)) }
+        let cleaning = Task { await model.keepRemovingOldItems() }
+        try await stage.settle()
+        try await stage.pass(60)
+        try check(rows() == everything, "Unless the user chooses a time, everything stays")
+        await stage.reader.setKeepTime(.day)
+        try await stage.open()
+        try await stage.pass(60)
+        try check(rows() == everything, "Nothing goes while the window is open")
+        // This copy of Inkpluck hasn't heard of either.
+        try store.setKeepTime(.forever)
+        model.closed()
+        try await stage.pass(60)
+        try await waitUntil("the other choice") { stage.reader.keepTime == .forever }
+        try check(rows() == everything, "Nothing goes either once another running copy keeps everything")
+        await stage.reader.setKeepTime(.day)
+        try store.setPin(2, for: ids[2])
+        try await stage.pass(60)
+        try await waitUntil("the old texts to go") { rows() == [texts[0], texts[3], ids[0], ids[1], ids[2]] }
+        await stage.reader.pinImage(ids[2], at: nil)
+        try await stage.pass(60)
+        try await waitUntil("the old picture to go") { rows() == [texts[0], texts[3], ids[0], ids[1]] }
+        let saved = try await store.snapshot().entries.map(\.id)
+        try check(Set(saved) == [ids[0], ids[1]],
+                  "Then the old items go, but none that is pinned, also in another running copy, and none that was copied again")
+        cleaning.cancel()
+        // The window opens, and the user pins an old picture, while the disk is read again.
+        await stage.reader.pinImage(ids[0], at: nil)
+        try store.setPin(3, for: ids[1])
+        let opening = Task.immediate { await model.keepRemovingOldItems() }
+        try await stage.open()
+        model.togglePin(ids[0])
+        try await stage.settle()
+        try await waitUntil("the pin on disk") { (try? store.settings()) != nil && stage.reader.historyEntries.first { $0.id == ids[0] }?.pin != nil }
+        let pinned = try await store.snapshot().entries.first { $0.id == ids[0] }?.pin
+        try check(pinned != nil && rows().contains(ids[0]), "A picture pinned as the window opens stays, also while the disk is read again")
+        opening.cancel()
+        model.closed()
+        await stage.finish()
+
+        // Inkpluck was closed while they got old. Another running copy has pinned one of the texts.
+        let board = NSPasteboard.forChecks(), clock = ManualReadingClock()
+        defer { board.releaseGlobally() }
+        let next = try await ReadingStage(root.appending(path: "closed"), images: 2, autostart: false)
+        try next.store.setKeepTime(.day)
+        let folder = root.appending(path: "closed-clips"), kept = ClipHistory(store: ClipStore(directory: folder))
+        kept.start()
+        for text in ["Pinned elsewhere", "Old Quay"] { kept.add(.text(text), at: .now - 2 * 86_400, limit: 200) }
+        guard let elsewhere = kept.clips.first(where: { $0.title == "Pinned elsewhere" })?.id else { throw CheckFailure("No old text.") }
+        _ = try ClipStore(directory: folder).update(elsewhere) { $0.clip.pin = 0 }
+        let reader = PinChecks.makeModel(next.directory, board)
+        let launched = ClipboardModel(reader: reader, clips: kept, preferences: stage.preferences, pasteboard: board, clock: clock)
+        let launchCleaning = Task { await launched.keepRemovingOldItems() }
+        try await stage.settle()
+        reader.startHistory()
+        try await waitUntil("both pictures") { reader.historyEntries.count == 2 }
+        try await clock.pass(1)
+        try await waitUntil("an empty history") { reader.historyEntries.isEmpty }
+        try check(kept.clips.map(\.id) == [elsewhere], "What got old while Inkpluck was closed goes right after the launch, but not what another copy pinned")
+        await kept.finish()
+        launchCleaning.cancel()
+        await reader.finishHistory()
+        await next.finish()
     }
 
     // MARK: Pictures in the history

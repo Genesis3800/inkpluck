@@ -64,7 +64,7 @@ class ClipHistory {
     }
 
     /// Changes made off the main thread are read again here, as they can arrive in any order.
-    private func refresh() { publish("open the saved copies") { try store.snapshot() } }
+    func refresh() { publish("open the saved copies") { try store.snapshot() } }
 
     /// Puts a clip back on the clipboard. Returns false if it can't, as when its file is missing.
     func copy(_ id: UUID, plain: Bool, to pasteboard: NSPasteboard) async -> Bool {

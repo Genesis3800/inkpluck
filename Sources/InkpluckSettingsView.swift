@@ -127,7 +127,7 @@ private struct GeneralSettingsView: View {
         if model.historySettingsReady && !model.automaticCollection {
             SettingsCard {
                 HStack(spacing: 16) {
-                    SettingsLabel("Paused, not saving copies")
+                    SettingsLabel("\(model.pauseText)")
                     Button("Resume") { Task { await model.setAutomaticCollection(true) } }
                         .buttonStyle(PanelButtonStyle(small: true))
                         .disabled(model.isChangingHistory)
@@ -184,7 +184,7 @@ private struct GeneralSettingsView: View {
 @Observable
 final class StorageSettings {
     enum Removal: Equatable {
-        case pictures(Int), texts(Int, newLimit: Int), everything(pictures: Int, texts: Int)
+        case pictures(Int), texts(Int, newLimit: Int), old(Int, KeepTime), everything(pictures: Int, texts: Int)
     }
 
     let model: PanelModel
@@ -212,6 +212,11 @@ final class StorageSettings {
         if extra > 0 { asked = .texts(extra, newLimit: limit) } else { preferences.textLimit = limit }
     }
 
+    func keep(for time: KeepTime) async {
+        let count = time.oldItems(in: model, clips).count
+        if count > 0 { asked = .old(count, time) } else { await model.setKeepTime(time) }
+    }
+
     func clearEverything() { asked = .everything(pictures: model.historyEntries.count, texts: clips.clips.count) }
 
     func cancel() {
@@ -223,15 +228,18 @@ final class StorageSettings {
         guard let removal else { return }
         asked = nil
         switch removal {
-        case .pictures: break
+        case .pictures: await model.confirmStorageChange()
         case .texts(_, let limit):
             preferences.textLimit = limit
             clips.trim(to: limit)
+        case .old(_, let time):
+            await model.setKeepTime(time)
+            await model.keepTime.removeOldItems(from: model, clips)
         case .everything:
             clips.removeAll()
             if model.storageConfirmation == nil { await model.requestClearHistory() }
+            await model.confirmStorageChange()
         }
-        await model.confirmStorageChange()
     }
 }
 
@@ -275,6 +283,15 @@ struct StorageSettingsView: View {
             LimitRow(title: "Keep pictures", limit: model.imageLimit, choices: [10, 20, 50, 100],
                      range: HistorySettings.imageLimits, change: limitPictures)
                 .disabled(!canChangePictures)
+            HStack(spacing: 8) {
+                SettingsLabel("Keep items for")
+                ChoiceMenu(title: "Keep items for", choice: model.keepTime.name) {
+                    ForEach(KeepTime.allCases, id: \.self) { time in
+                        Toggle(time.name, isOn: Binding(get: { time == model.keepTime }, set: { _ in Task { await storage.keep(for: time) } }))
+                    }
+                }
+            }
+            .disabled(!canChangePictures || !clips.isReady)
             UsageBar(title: "Pictures", bytes: model.storageBytes, total: usedBytes)
             UsageBar(title: "Text, links and files", bytes: clips.isReady ? clips.usedBytes : nil, total: usedBytes)
             Text("Pinned items are always kept. Files stay where they are. Inkpluck only remembers where to find them.")
@@ -337,7 +354,7 @@ struct LimitRow: View {
                     .onExitCommand { isTyping = false }
                 Button("Set", action: apply).buttonStyle(PanelButtonStyle(small: true))
             } else {
-                Menu {
+                ChoiceMenu(title: title, choice: limit.formatted()) {
                     ForEach(Set(choices + [limit]).sorted(), id: \.self) { choice in
                         Toggle(isOn: Binding(get: { choice == limit }, set: { _ in change(choice) })) {
                             Text(choice, format: .number)
@@ -349,13 +366,7 @@ struct LimitRow: View {
                         isInvalid = false
                         isTyping = true
                     }
-                } label: {
-                    Text("\(limit) \(Image(systemName: "chevron.down"))")
                 }
-                .menuStyle(.button).menuIndicator(.hidden)
-                .buttonStyle(PanelButtonStyle(small: true))
-                .accessibilityLabel(title)
-                .accessibilityValue(Text(limit, format: .number))
             }
         }
     }
@@ -368,6 +379,25 @@ struct LimitRow: View {
         }
         isTyping = false
         change(number)
+    }
+}
+
+/// The right side of a setting with a few choices.
+private struct ChoiceMenu<Content: View>: View {
+    let title: LocalizedStringKey
+    let choice: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        Menu {
+            content
+        } label: {
+            Text("\(choice) \(Image(systemName: "chevron.down"))")
+        }
+        .menuStyle(.button).menuIndicator(.hidden)
+        .buttonStyle(PanelButtonStyle(small: true))
+        .accessibilityLabel(title)
+        .accessibilityValue(choice)
     }
 }
 
@@ -404,6 +434,8 @@ extension StorageSettings.Removal {
         switch self {
         case .pictures(let count): count == 1 ? "Remove the oldest picture?" : "Remove the \(count) oldest pictures?"
         case .texts(let count, _): count == 1 ? "Remove the oldest item?" : "Remove the \(count) oldest items?"
+        case .old(let count, let time):
+            (count == 1 ? "Remove 1 item" : "Remove \(count) items") + " older than \(time.name.lowercased())?"
         case .everything: "Clear everything?"
         }
     }
@@ -412,6 +444,7 @@ extension StorageSettings.Removal {
         switch self {
         case .pictures: return "Pinned pictures stay. What you selected or edited in the removed ones is deleted too."
         case .texts: return "Pinned items stay. Copied files stay where they are."
+        case .old: return "An item’s age counts from when you last copied it. Pinned items stay. Copied files stay where they are."
         case .everything(let pictures, let texts):
             var parts: [String] = []
             if pictures > 0 { parts.append(pictures == 1 ? "1 picture" : "\(pictures) pictures") }
@@ -425,7 +458,7 @@ extension StorageSettings.Removal {
     var button: String {
         switch self {
         case .pictures(let count): count == 1 ? "Remove Picture" : "Remove \(count) Pictures"
-        case .texts(let count, _): count == 1 ? "Remove Item" : "Remove \(count) Items"
+        case .texts(let count, _), .old(let count, _): count == 1 ? "Remove Item" : "Remove \(count) Items"
         case .everything: "Clear Everything"
         }
     }

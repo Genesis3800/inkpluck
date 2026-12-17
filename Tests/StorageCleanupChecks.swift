@@ -19,7 +19,7 @@ enum StorageCleanupChecks {
                                                          loginItem: LoginItem(), navigation: navigation)
                 .environment(\.accessibilityEnabled, true))
         }
-        let panel = NSPanel(contentRect: NSRect(x: -16000, y: -16000, width: 420, height: 400),
+        let panel = NSPanel(contentRect: NSRect(origin: NSPoint(x: -16000, y: -16000), size: SettingsWindowPresenter.size),
                             styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.contentView = settings(model)
         panel.isReleasedWhenClosed = false

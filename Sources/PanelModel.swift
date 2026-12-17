@@ -191,11 +191,17 @@ final class PanelModel {
     func requestHistoryAccess() { history?.requestAccess() }
 
     var imageLimit: Int { history?.limit ?? 20 }
+    var keepTime: KeepTime { history?.keepTime ?? .forever }
     var storageBytes: Int64? {
         guard let history, history.isReady else { return nil }
         return history.usedBytes + history.search.storageBytes
     }
     var automaticCollection: Bool { !(history?.isPaused ?? false) && !historyNeedsRepair }
+    /// When the pause ends by itself. Nil while the user has to resume.
+    var pausedUntil: Date? { history?.pausedUntil }
+    var pauseText: String {
+        pausedUntil.map { "Paused until \($0.formatted(date: .omitted, time: .shortened))" } ?? "Paused, not saving copies"
+    }
     var historySettingsReady: Bool { history?.isReady == true }
     var historyCleanupPending: Bool { history?.cleanupPending == true }
     var historyNeedsRepair: Bool { history?.needsRepair == true }
@@ -209,14 +215,23 @@ final class PanelModel {
         catch { settingsError = "Couldn’t repair image history. \(error.localizedDescription)" }
     }
 
-    func setAutomaticCollection(_ enabled: Bool) async {
+    func setAutomaticCollection(_ enabled: Bool, pausedUntil end: Date? = nil) async {
         guard let history, history.isReady, !isChangingHistory else { return }
         isChangingHistory = true
         defer { isChangingHistory = false }
         settingsError = nil
-        do { try await history.setPaused(!enabled) }
+        do { try await history.setPaused(!enabled, until: end) }
         catch { settingsError = "Couldn’t pause or resume saving copies. \(error.localizedDescription)" }
     }
+
+    func setKeepTime(_ time: KeepTime) async {
+        settingsError = nil
+        do { try await history?.setKeepTime(time) }
+        catch { settingsError = "Couldn’t change how long items are kept. \(error.localizedDescription)" }
+    }
+
+    /// Reads the list and the settings again, as another running copy may have changed them. Returns false if it can't.
+    func refreshHistory() async -> Bool { (try? await history?.refresh()) != nil }
 
     func requestImageLimit(_ limit: Int) async {
         guard HistorySettings.imageLimits.contains(limit), let history else { return }

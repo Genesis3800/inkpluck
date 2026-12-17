@@ -154,8 +154,16 @@ struct HistorySettings: Codable, Sendable {
     static let imageLimits = 1...499
     var limit = 20
     var isPaused = false
+    /// When the pause ends by itself. Added after 1.0.0, which stays paused until the user resumes.
+    var pausedUntil: Date?
+    /// For all items. 1.0.0 drops this together with the pins, and so does a repair, so that nothing goes for its age until the
+    /// user chooses again.
+    var keepTime: KeepTime?
     var ignoredClipboard: HistoryClipboardVersion?
     var clearedAt: HistoryMoment?
+
+    /// Goes by the time too, as the running copy that was paused may have quit before it could resume.
+    var refusesCopies: Bool { isPaused && pausedUntil.map { $0 > .now } != false }
 }
 
 final class HistoryStore: Sendable {
@@ -649,12 +657,15 @@ final class HistoryStore: Sendable {
         try withIndexLock { try readIndex().settings }
     }
 
-    func setPaused(_ paused: Bool, clipboard: HistoryClipboardVersion) throws -> HistorySettings {
+    func setPaused(_ paused: Bool, until end: Date? = nil, clipboard: HistoryClipboardVersion) throws -> HistorySettings {
         try changeSettings {
             $0.isPaused = paused
+            $0.pausedUntil = end
             $0.ignoredClipboard = clipboard
         }
     }
+
+    func setKeepTime(_ time: KeepTime) throws { _ = try changeSettings { $0.keepTime = time } }
 
     /// This copy isn't collected at the next launch.
     func ignore(_ clipboard: HistoryClipboardVersion?) throws {
@@ -831,7 +842,7 @@ final class HistoryStore: Sendable {
     private func accepts(_ settings: HistorySettings, _ clipboard: HistoryClipboardVersion?, _ submitted: HistoryMoment) -> Bool {
         if let cleared = settings.clearedAt, submitted.boot == cleared.boot, submitted.uptime <= cleared.uptime { return false }
         guard let clipboard else { return true }
-        return !settings.isPaused && settings.ignoredClipboard != clipboard
+        return !settings.refusesCopies && settings.ignoredClipboard != clipboard
     }
 
     private func fileSize(_ url: URL) throws -> Int64 { try fileSize(atPath: url.path) }

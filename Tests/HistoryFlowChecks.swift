@@ -284,6 +284,7 @@ enum HistoryFlowChecks {
                 try store.saveSelection(SavedSelection(nativeText: "edit \(entry.id)"), for: entry.id)
             }
             _ = try store.setPaused(true, clipboard: HistoryClipboardVersion(board))
+            try store.setKeepTime(.day)
             let index = folder.appending(path: "index.json")
             if unreadable {
                 try Data("{".utf8).write(to: index)
@@ -305,6 +306,7 @@ enum HistoryFlowChecks {
             try check(Set(model.historyEntries.map(\.id)) == Set(ids) &&
                       (try ids.allSatisfy { try store.selection(for: $0).nativeText == "edit \($0)" }),
                       "Repair keeps all 20 images and edits with another image on the clipboard")
+            try check(model.keepTime == .forever, "Repair has lost the pins, so no image goes for its age until the user chooses again")
             if unreadable {
                 let names = try files.contentsOfDirectory(atPath: folder.path)
                 try check(names.contains { $0.hasPrefix("index-damaged-") } && names.contains("entry-\(ids[1])"),

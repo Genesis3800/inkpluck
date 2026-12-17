@@ -23,6 +23,8 @@ enum PinChecks {
         try await checkNewLogin(directory.appending(path: "login"))
         try await checkCrashes(directory.appending(path: "crashes"))
         try await checkTwoRunningCopies(directory.appending(path: "two-copies"))
+        try await checkPausesWithAnEnd(directory.appending(path: "pause-ends"))
+        try await checkPausesAcrossLaunches(directory.appending(path: "pause-launches"))
         try await checkUnreadableFiles(directory.appending(path: "unreadable"))
     }
 
@@ -205,9 +207,20 @@ enum PinChecks {
             var date: Date
             let fingerprint: String
         }
+        struct Settings: Codable {
+            let limit: Int
+            let isPaused: Bool
+            let ignoredClipboard: HistoryClipboardVersion?
+            let clearedAt: HistoryMoment?
+        }
         var entries: [Record]
         var activeID: UUID?
-        var preferences: HistorySettings?
+        var preferences: Settings?
+
+        /// What 1.0.0 does to an index when it saves anything: it writes back only what it knows.
+        static func visit(_ index: URL) throws {
+            try JSONEncoder().encode(JSONDecoder().decode(OldIndex.self, from: Data(contentsOf: index))).write(to: index, options: .atomic)
+        }
     }
 
     private static func checkOldFormat(_ directory: URL) async throws {
@@ -215,6 +228,7 @@ enum PinChecks {
         let index = directory.appending(path: "index.json")
         let before = try JSONDecoder().decode(OldIndex.self, from: Data(contentsOf: index))
         let store = HistoryStore(directory: directory)
+        try store.setKeepTime(.day)
         try store.setPin(-1, for: ids[1])
         let records = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any]
         let keys = (records?["entries"] as? [[String: Any]])?.map { Set($0.keys) }
@@ -226,10 +240,14 @@ enum PinChecks {
         try check(opened.entries.map(\.id) == before.entries.map(\.id) &&
                   opened.entries.map(\.fingerprint) == before.entries.map(\.fingerprint),
                   "Inkpluck 1.0.0 can read an index with a pin")
-        try JSONEncoder().encode(opened).write(to: index, options: .atomic)
+        try OldIndex.visit(index)
         let returned = try await store.snapshot()
         try check(returned.entries.map(\.id) == ids.reversed() && returned.entries.allSatisfy { $0.pin == nil },
                   "An index rewritten by 1.0.0 keeps every picture and has lost only the pin")
+        try check(returned.settings.keepTime == nil, "With the pins goes the time to keep items, so that no picture that was pinned goes for its age")
+        try store.setKeepTime(.week)
+        try String(contentsOf: index, encoding: .utf8).replacing("\"week\"", with: "\"decade\"").write(to: index, atomically: true, encoding: .utf8)
+        try check(store.settings().keepTime == .forever, "A choice of a later version can be read, and keeps everything")
         try store.setPin(4, for: ids[0])
         try check((try await store.snapshot()).entries.map(\.pin) == [nil, nil, 4], "Pictures from an old index can be pinned")
     }
@@ -242,7 +260,7 @@ enum PinChecks {
         /// What 1.0.0 would remove at the next copy, as it goes by the limit it finds and not by pins.
         func lost() throws -> Int {
             let index = try JSONDecoder().decode(OldIndex.self, from: Data(contentsOf: directory.appending(path: "index.json")))
-            return index.entries.dropFirst((index.preferences ?? HistorySettings()).limit - 1).count
+            return index.entries.dropFirst((index.preferences?.limit ?? HistorySettings().limit) - 1).count
         }
         func savedLimit() throws -> Int { try HistoryStore(directory: directory).settings().limit }
 
@@ -813,6 +831,79 @@ enum PinChecks {
         try await waitUntil("text after resuming") { second.texts == ["after resuming"] }
         await paused.finishHistory()
         await other.finishHistory()
+    }
+
+    private static func checkPausesWithAnEnd(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let app = Connection(), store = HistoryStore(directory: directory)
+        let model = try await app.launch(directory, board)
+        // Not a whole number of seconds, as the end must be on time anyway.
+        let end = Date.now + 1.2
+        await model.setAutomaticCollection(false, pausedUntil: end)
+        try check(!model.automaticCollection && model.pausedUntil == end && store.settings().isPaused, "A pause can have an end")
+        copyText("during the pause", to: board)
+        try await ReadingChecks.settle(end.timeIntervalSinceNow + 0.3)
+        copyText("right after it", to: board)
+        try await waitUntil("a text") { !app.texts.isEmpty }
+        try check(app.texts == ["right after it"] && model.automaticCollection && model.pausedUntil == nil && !store.settings().isPaused,
+                  "It ends by itself and on time, also on disk. What was copied during it stays out, and the next copy is saved")
+
+        await model.setAutomaticCollection(false, pausedUntil: .now + 1)
+        await model.setAutomaticCollection(false)
+        try await ReadingChecks.settle(2.5)
+        try check(!model.automaticCollection && model.pausedUntil == nil, "During a pause its end can be taken away again")
+        await model.setAutomaticCollection(false, pausedUntil: .now + 600)
+        await model.setAutomaticCollection(false, pausedUntil: .now + 1)
+        try await waitUntil("the nearer end", timeout: .seconds(4)) { model.automaticCollection }
+        try check(true, "It can also be given one, or another one")
+
+        // The end can't be saved, as on a full disk.
+        await model.setAutomaticCollection(false, pausedUntil: .now + 0.5)
+        let index = directory.appending(path: "index.json")
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: index.path)
+        try await ReadingChecks.settle(2)
+        let stayed = !model.automaticCollection
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: index.path)
+        try await waitUntil("the end after all", timeout: .seconds(4)) { model.automaticCollection }
+        try check(stayed, "A pause whose end can't be saved goes on, and ends as soon as it can be")
+        await model.finishHistory()
+    }
+
+    private static func checkPausesAcrossLaunches(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let first = Connection(), second = Connection()
+        let paused = try await first.launch(directory, board), other = try await second.launch(directory, board)
+        await paused.setAutomaticCollection(false, pausedUntil: .now + 2.5)
+        let end = paused.pausedUntil
+        await paused.finishHistory()
+        copyText("during the pause", to: board)
+        let relaunched = try await first.launch(directory, board)
+        try check(!relaunched.automaticCollection && relaunched.pausedUntil == end && second.texts.isEmpty,
+                  "A pause goes on after a relaunch, with the same end")
+        await relaunched.finishHistory()
+        try await waitUntil("the end", timeout: .seconds(4)) { end.map { $0 < .now } == true }
+        copyText("after the pause", to: board)
+        try await waitUntil("the text after the pause") { second.texts == ["after the pause"] }
+        try check(true, "It also ends for another running copy, when the one that was paused has quit")
+        await other.finishHistory()
+
+        let store = HistoryStore(directory: directory)
+        _ = try store.setPaused(true, until: .now - 1, clipboard: HistoryClipboardVersion(board))
+        try copyPicture(1, to: board)
+        let late = try await first.launch(directory, board)
+        try await waitUntil("resuming") { late.automaticCollection }
+        try await ReadingChecks.settle(0.5)
+        try check(late.historyEntries.isEmpty, "A picture that may have been copied during a pause that ended while Inkpluck was closed stays out")
+        _ = try await collect(2, in: late, from: board)
+        try check(late.historyEntries.count == 1, "The next one is saved")
+        await late.finishHistory()
+
+        _ = try store.setPaused(true, until: .now - 1, clipboard: HistoryClipboardVersion(board))
+        let isOver = try !store.settings().refusesCopies
+        try OldIndex.visit(directory.appending(path: "index.json"))
+        try check(isOver && store.settings().refusesCopies, "After a visit to 1.0.0 a pause lasts until the user resumes")
     }
 
     private static func checkUnreadableFiles(_ directory: URL) async throws {

@@ -75,6 +75,7 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
         updates?.resumeAfterFailedRelaunch = reader.resumeAfterFailedUpdate
         updates?.start()
         #endif
+        Task(name: "Remove old items") { [model] in await model.keepRemovingOldItems() }
         _ = statusItem
         // The window never has to wait for an app's icon.
         observing { [reader, clips] in

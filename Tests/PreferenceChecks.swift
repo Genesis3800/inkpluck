@@ -11,6 +11,7 @@ enum PreferenceChecks {
         try await checkExcludedApps(directory: directory)
         try await checkTypedLimit()
         try await checkStorage(directory: directory.appending(path: "storage"))
+        try await checkKeepTime(directory: directory.appending(path: "keep"))
     }
 
     private static func checkSavedChoices() throws {
@@ -248,6 +249,62 @@ enum PreferenceChecks {
         try await answer("Clear Everything", on: window.panel)
         try await waitUntil("an empty Inkpluck again", timeout: .seconds(4)) { clips.clips.isEmpty }
         try check(storage.removal == nil, "Clear Everything also works with only texts")
+        await stage.finish()
+        await clips.finish()
+    }
+
+    private static func checkKeepTime(directory: URL) async throws {
+        // The pictures are from 2001.
+        let stage = try await ReadingStage(directory.appending(path: "images"), images: 3)
+        let model: PanelModel = stage.model
+        let clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips")))
+        clips.start()
+        for days in [0.5, 3, 40, 50] { clips.add(.text("From \(days) days ago"), at: .now - days * 86_400, limit: 200) }
+        try await waitUntil("four texts and three pictures", timeout: .seconds(5)) {
+            clips.isReady && clips.clips.count == 4 && model.historySettingsReady
+        }
+        clips.setPin(0, for: clips.clips[3].id)
+        let storage = StorageSettings(model: model, preferences: Preferences(defaults: MemoryDefaults()), clips: clips)
+        let window = PanelWindow(StorageSettingsView(storage: storage), width: 392)
+        defer { window.close() }
+        func asks(_ words: String) async throws {
+            try await waitUntil(words, timeout: .seconds(4)) {
+                guard let question = window.panel.attachedSheet?.contentView else { return false }
+                let found: NSTextField? = descendant(of: question) { $0.stringValue == words }
+                return found != nil
+            }
+        }
+        await storage.keep(for: .month)
+        try await asks("Remove 4 items older than a month?")
+        try await answer("Cancel", on: window.panel)
+        try check(model.keepTime == .forever && clips.clips.count == 4 && model.historyEntries.count == 3,
+                  "A new user keeps everything forever. A time that removes items asks first, and Cancel keeps everything as it was")
+        await storage.keep(for: .month)
+        try await answer("Remove 4 Items", on: window.panel)
+        try await waitUntil("the old items to go", timeout: .seconds(4)) { clips.clips.count == 3 && model.historyEntries.isEmpty }
+        try check(model.keepTime == .month && clips.clips.map(\.title) == ["From 0.5 days ago", "From 3.0 days ago", "From 50.0 days ago"],
+                  "Confirm removes old texts and pictures, but nothing that is pinned")
+        await storage.keep(for: .week)
+        try check(model.keepTime == .week && stage.store.settings().keepTime == .week && storage.removal == nil,
+                  "A time that removes nothing applies at once, also on disk")
+        await storage.keep(for: .day)
+        try await asks("Remove 1 item older than a day?")
+        try await answer("Remove Item", on: window.panel)
+        try await waitUntil("one more to go", timeout: .seconds(4)) { clips.clips.count == 2 }
+        await storage.keep(for: .forever)
+        try check(model.keepTime == .forever && storage.removal == nil, "So does Forever")
+
+        // Fewer pictures are asked about while old items are still being removed.
+        for number in 7...8 { _ = try await stage.store.insert(ImageImport.decode(.bytes(ReadingStage.picture(number: number))), at: .now) }
+        _ = await model.refreshHistory()
+        clips.add(.text("From 2 days ago"), at: .now - 2 * 86_400, limit: 200)
+        await storage.keep(for: .day)
+        let confirming = Task.immediate { await storage.confirm() }
+        await model.requestImageLimit(1)
+        await confirming.value
+        try check(model.imageLimit == 20 && model.historyEntries.count == 2 && storage.removal == .pictures(1),
+                  "Confirming one question doesn't answer another one that came up meanwhile")
+        storage.cancel()
         await stage.finish()
         await clips.finish()
     }
