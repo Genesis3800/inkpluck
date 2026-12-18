@@ -28,7 +28,8 @@ final class Preferences {
     var isTypingShortcut = false
     /// Resting the pointer on a row opens the side pane.
     var opensPaneOnHover: Bool { didSet { defaults.set(opensPaneOnHover, forKey: "opensPaneOnHover") } }
-    /// The window opens with the newest copy in the side pane when that copy is a picture.
+    /// The window opens with the newest copy in the side pane when that copy is a picture. Off at first, so that the window
+    /// opens the same way whatever was copied last.
     var startsWithNewestPicture: Bool { didSet { defaults.set(startsWithNewestPicture, forKey: "startsWithNewestPicture") } }
     /// How many texts, links, colours and files to keep. Pinned ones are kept on top of these.
     var textLimit: Int { didSet { defaults.set(textLimit, forKey: "textLimit") } }
@@ -43,7 +44,7 @@ final class Preferences {
             shortcut = .standard
         }
         opensPaneOnHover = defaults.object(forKey: "opensPaneOnHover") as? Bool ?? true
-        startsWithNewestPicture = defaults.object(forKey: "startsWithNewestPicture") as? Bool ?? true
+        startsWithNewestPicture = defaults.object(forKey: "startsWithNewestPicture") as? Bool ?? false
         let limit = defaults.object(forKey: "textLimit") as? Int ?? Self.usualTextLimit
         textLimit = min(max(limit, Self.textLimits.lowerBound), Self.textLimits.upperBound)
         excludedApps = defaults.stringArray(forKey: "excludedApps") ?? Self.usualExcludedApps

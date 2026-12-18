@@ -554,30 +554,38 @@ enum ListChecks {
         defer { usual.close() }
         let offered = try await Stage(directory.appending(path: "offered"), filled: false, actions: WindowActions(updates: StandInUpdates()))
         defer { offered.close() }
-        let menu = find(.menuButton, in: usual.host), pause = find(.button, "Pause", in: usual.host)
+        let more = "Settings, updates and more", pauseMenu = "Pause saving copies"
+        let menu = find(.menuButton, more, in: usual.host), pause = find(.menuButton, pauseMenu, in: usual.host)
         let arrow = "Inkpluck 9.9 is available"
-        try check(menu != nil && place(menu) == place(find(.menuButton, in: offered.host)) &&
-                  pause != nil && place(pause) == place(find(.button, "Pause", in: offered.host)) &&
+        try check(menu != nil && place(menu) == place(find(.menuButton, more, in: offered.host)) &&
+                  pause != nil && place(pause) == place(find(.menuButton, pauseMenu, in: offered.host)) &&
                   find(.button, arrow, in: usual.host) == nil && find(.button, arrow, in: offered.host) != nil,
                   "An update shows as an arrow in the bottom bar, where nothing moves for it")
+        try check(find(.button, "Pause", in: usual.host) == nil, "Pause is a menu, so a click always asks how long first")
 
-        let length = "Choose how long to pause"
-        try check(find(.menuButton, length, in: usual.host) == nil, "At rest nothing new is beside Pause")
-        usual.model.setPaused(true)
-        try await waitUntil("pausing") { usual.model.isPaused }
-        try await usual.settle()
-        try check(find(.menuButton, length, in: usual.host) != nil, "Once paused, an arrow in the bar offers an end")
+        // Opening the menu itself would show it on the screen.
         let lengths = NSHostingMenu(rootView: PauseLengths(model: usual.model))
         lengths.update()
-        try check(lengths.items.map(\.title) == ["For 15 Minutes", "For 1 Hour", "Until I Resume"] && lengths.items.map(\.state) == [.off, .off, .on],
-                  "Its menu has two ends, and a tick at the pause without one")
+        try check(lengths.items.map { $0.isSeparatorItem ? "-" : $0.title } == ["For 15 Minutes", "For 1 Hour", "-", "Until I Resume"] &&
+                  lengths.items.allSatisfy { $0.state == .off },
+                  "Its menu has two ends and the pause without one, set apart, and nothing is ticked")
+        lengths.performActionForItem(at: 0)
+        try await waitUntil("an end in 15 minutes") { usual.model.reader.pausedUntil.map { (13.9...15).contains($0.timeIntervalSinceNow / 60) } == true }
+        try await usual.settle()
+        try check(usual.model.isPaused && find(.menuButton, pauseMenu, in: usual.host) == nil &&
+                  find(.menuButton, more, in: usual.host) != nil && find(.button, "Resume", in: usual.host) != nil,
+                  "Once paused, the bar has only its words, Resume and the menu, and no arrow")
+        usual.model.setPaused(false)
+        try await waitUntil("saving again") { !usual.model.isPaused }
+        lengths.update()
+        try check(lengths.items.allSatisfy { $0.state == .off }, "The next pause asks the same, without a tick at the last choice")
         lengths.performActionForItem(at: 1)
         try await waitUntil("an end in an hour") { usual.model.reader.pausedUntil.map { (58...60).contains($0.timeIntervalSinceNow / 60) } == true }
-        lengths.update()
-        try check(lengths.items.map(\.state) == [.off, .off, .off], "With an end the tick is gone")
-        lengths.performActionForItem(at: 2)
-        try await waitUntil("no end") { usual.model.reader.pausedUntil == nil }
-        try check(usual.model.isPaused, "Choosing the last one takes the end away, and the pause goes on")
+        usual.model.setPaused(false)
+        try await waitUntil("saving again") { !usual.model.isPaused }
+        lengths.performActionForItem(at: 3)
+        try await waitUntil("a pause without an end") { usual.model.isPaused }
+        try check(usual.model.reader.pausedUntil == nil, "Until I Resume pauses without an end")
 
         // Opening the menu itself would show it on the screen.
         let commands = NSHostingMenu(rootView: MoreMenu(model: offered.model, actions: WindowActions(updates: StandInUpdates())).commands)

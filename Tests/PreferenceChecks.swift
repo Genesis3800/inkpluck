@@ -17,8 +17,11 @@ enum PreferenceChecks {
     private static func checkSavedChoices() throws {
         let defaults = MemoryDefaults()
         let first = Preferences(defaults: defaults)
-        try check(first.shortcut == .standard && first.textLimit == 200 && first.excludedApps == Preferences.usualExcludedApps,
-                  "A new user gets ⇧⌘C, 200 texts and the usual password apps left out")
+        try check(first.shortcut == .standard && first.textLimit == 200 && first.excludedApps == Preferences.usualExcludedApps &&
+                  first.opensPaneOnHover && !first.startsWithNewestPicture,
+                  "A new user gets ⇧⌘C, 200 texts, the usual password apps left out, and a window that opens with the list alone")
+        first.startsWithNewestPicture = true
+        try check(Preferences(defaults: defaults).startsWithNewestPicture, "Starting with the newest picture stays on once turned on")
         first.shortcut = nil
         first.excludedApps = []
         first.opensPaneOnHover = false

@@ -353,10 +353,12 @@ enum HistoryFlowChecks {
         await model.finishHistory()
     }
 
-    /// The clipboard window over a history of its own.
+    /// The clipboard window over a history of its own, set to open with the newest picture, as the user can choose.
     private static func window(_ reader: PanelModel, _ board: NSPasteboard, _ directory: URL) -> ClipboardModel {
-        ClipboardModel(reader: reader, clips: ClipHistory(store: ClipStore(directory: directory.appending(path: "clips"))),
-                       preferences: Preferences(defaults: MemoryDefaults()), pasteboard: board)
+        let preferences = Preferences(defaults: MemoryDefaults())
+        preferences.startsWithNewestPicture = true
+        return ClipboardModel(reader: reader, clips: ClipHistory(store: ClipStore(directory: directory.appending(path: "clips"))),
+                              preferences: preferences, pasteboard: board)
     }
 
     private static func checkNewestOnOpen(directory: URL) async throws {

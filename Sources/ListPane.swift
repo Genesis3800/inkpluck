@@ -41,6 +41,8 @@ struct ListPane: View {
             mouse.reset()
         }
         .onChange(of: model.copied) { if model.copied != nil { announce("Copied") } }
+        // After a choice in Pause's menu, which has closed by then.
+        .onChange(of: model.isPaused) { if model.isPaused { announce(model.reader.pauseText) } }
         .onChange(of: model.deleted?.id) { if model.deleted != nil { hasDeleted = true; announce("Deleted") } }
         .onChange(of: model.missing) { if !model.missing.isEmpty { announce("File missing") } }
         .onChange(of: model.isLookingUp) {

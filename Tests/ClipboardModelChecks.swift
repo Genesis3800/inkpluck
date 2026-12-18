@@ -87,6 +87,8 @@ private final class Stage {
         pictures = try await ReadingStage(directory, images: count, liveText: liveText)
         let defaults = MemoryDefaults()
         preferences = Preferences(defaults: defaults)
+        // Many checks here are about the picture that opens with the window, which the user can turn on in Settings.
+        preferences.startsWithNewestPicture = true
         clips = StandInClips(store: ClipStore(directory: directory.appending(path: "clips")))
         model = ClipboardModel(reader: pictures.model, clips: clips, preferences: preferences, pasteboard: pictures.board,
                                clock: clock)
@@ -161,7 +163,7 @@ enum ClipboardModelChecks {
     static func run(directory: URL) async throws {
         let parts: [(String, (URL) async throws -> Void)] = [
             ("opening", checkOpening), ("arrivals", checkArrivals), ("pointing", checkPointing), ("holding", checkHolding),
-            ("cells", checkCells), ("escape", checkEscape), ("arrows", checkArrows), ("return", checkReturn),
+            ("cells", checkCells), ("escape", checkEscape), ("arrows", checkArrows), ("space", checkSpaceAtFirst), ("return", checkReturn),
             ("numbers", checkNumbers), ("order", checkOrder), ("pins", checkPins), ("deleting", checkDeleting),
             ("captions", checkDeletedCaption), ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
             ("late-results", checkLateResults), ("pausing", checkPausing), ("old", checkOldItems), ("pictures", checkPictures),
@@ -177,7 +179,7 @@ enum ClipboardModelChecks {
         let model = stage.model, newest = stage.pictures.ids[1]
         try await stage.open()
         try check(model.shown == newest && model.pane == .reader && !model.isHeld && model.keepsReaderWidth,
-                  "With a picture as the newest copy, the window opens with it in the reader")
+                  "With the setting on and a picture as the newest copy, the window opens with it in the reader")
         try await waitUntil("picture in the reader") { stage.reader.activeHistoryID == newest }
         model.closed()
         try check(!model.isOpen && model.pane == .closed && model.shown == nil && !model.keepsReaderWidth,
@@ -463,6 +465,42 @@ enum ClipboardModelChecks {
         await stage.finish()
     }
 
+    private static func checkSpaceAtFirst(_ root: URL) async throws {
+        let empty = try await Stage(root.appending(path: "empty"))
+        try await empty.open()
+        try check(!empty.model.press(.space) && empty.model.pane == .closed, "With nothing in the list, Space is the search field's")
+        await empty.finish()
+
+        let stage = try await Stage(root.appending(path: "filled"), pictures: 1)
+        let model = stage.model, picture = stage.pictures.ids[0]
+        stage.preferences.startsWithNewestPicture = false
+        let older = stage.clips.copied("Harbour Ferries", at: 500)
+        try await stage.open()
+        try check(model.pane == .closed && model.chosen == nil && model.rows.first?.id == picture,
+                  "With the setting off, the window opens with the list alone, also with a picture on top")
+        try check(model.press(.space) && model.chosen == picture && model.shown == picture && model.pane == .reader && model.isHeld,
+                  "Space right away opens the top row's picture, and chooses its row")
+        try await waitUntil("picture in the reader") { stage.reader.activeHistoryID == picture }
+        try check(model.press(.space) && model.pane == .closed && model.chosen == picture, "Space again closes it, and the row stays chosen")
+        _ = model.press(.down)
+        try check(model.chosen == older && model.pane == .closed, "The arrow keys go on from there")
+        model.closed()
+
+        try await stage.open()
+        stage.point(at: older)
+        try await stage.pass(0.7)
+        try check(model.shown == older && model.chosen == nil, "Pointing shows a row without choosing it")
+        try check(model.press(.space) && model.pane == .closed && model.chosen == older,
+                  "Space then closes the row in the pane, rather than opening another one")
+        model.closed()
+
+        try await stage.open()
+        model.query = "harbour"
+        try await stage.settle()
+        try check(!model.press(.space) && model.pane == .closed, "During a search Space is a space in the query")
+        await stage.finish()
+    }
+
     private static func checkArrows(_ root: URL) async throws {
         let stage = try await Stage(root)
         let model = stage.model
@@ -470,7 +508,7 @@ enum ClipboardModelChecks {
         stage.clips.setPin(0, for: ids[4])
         let rows = [ids[4]] + ids[0..<4]
         try await stage.open()
-        let needRows: [ClipboardModel.Key] = [.space, .enter, .tab, .pin, .delete, .copy]
+        let needRows: [ClipboardModel.Key] = [.enter, .tab, .pin, .delete, .copy]
         try check(!needRows.contains(where: model.press) && model.pane == .closed,
                   "With nothing chosen, keys that need a row do what they normally do")
         _ = model.press(.down)

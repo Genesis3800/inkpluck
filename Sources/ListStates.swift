@@ -1,8 +1,8 @@
 import Accessibility
 import SwiftUI
 
-/// Pause on the left, and the menu on the right. While nothing is saved the whole bar says so, and how long that lasts can be
-/// chosen there.
+/// Pause on the left, and the menu on the right. Pause asks how long every time, and while nothing is saved the whole bar
+/// says so.
 struct BottomBar: View {
     let model: ClipboardModel
     let actions: WindowActions
@@ -13,9 +13,6 @@ struct BottomBar: View {
                 Image(systemName: "pause.fill").font(.system(size: 11)).frame(width: 15).accessibilityHidden(true)
                 // With an update waiting as well, the words have a little less room.
                 Text(verbatim: model.reader.pauseText).fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.8)
-                SymbolMenu(symbol: "chevron.down", name: "Choose how long to pause", size: 22, symbolSize: 10) {
-                    PauseLengths(model: model)
-                }
                 Spacer(minLength: 0)
                 Button { model.setPaused(false) } label: {
                     Text("Resume").font(.system(size: 12, weight: .medium)).foregroundStyle(Glass.ink)
@@ -24,13 +21,19 @@ struct BottomBar: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                Button { model.setPaused(true) } label: {
+                // A menu without an action of its own, so that a click always asks first. The Mac draws and places it.
+                Menu { PauseLengths(model: model) } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "pause.fill").font(.system(size: 11)).frame(width: 15)
                         Text("Pause")
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).foregroundStyle(.secondary)
                     }
                 }
+                .menuStyle(.button)
                 .buttonStyle(PanelButtonStyle(kind: .quiet, small: true))
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Pause saving copies")
                 .disabled(!model.reader.historySettingsReady || model.reader.historyNeedsRepair)
                 Spacer(minLength: 0)
             }
@@ -52,14 +55,16 @@ struct BottomBar: View {
     }
 }
 
-/// The menu of a pause that is already on. A pause starts out lasting until the user resumes.
+/// How long a pause lasts. Nothing is ticked, as nothing is remembered from the last pause. The one that never ends by
+/// itself stands a little apart.
 struct PauseLengths: View {
     let model: ClipboardModel
 
     var body: some View {
         Button("For 15 Minutes") { model.setPaused(true, for: 15) }
         Button("For 1 Hour") { model.setPaused(true, for: 60) }
-        Toggle("Until I Resume", isOn: Binding(get: { model.reader.pausedUntil == nil }, set: { _ in model.setPaused(true) }))
+        Divider()
+        Button("Until I Resume") { model.setPaused(true) }
     }
 }
 

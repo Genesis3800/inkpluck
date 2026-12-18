@@ -541,8 +541,17 @@ final class ClipboardModel {
                 return false
             }
         case .space:
-            guard isChoosing, !readerHasKeyboard, let chosen else { return false }
-            if shown == chosen { closePane() } else { show(chosen, hold: true) }
+            guard !readerHasKeyboard else { return false }
+            if isChoosing, let chosen {
+                if shown == chosen { closePane() } else { show(chosen, hold: true) }
+            } else if !isSearching, let first = item(shown)?.id ?? rows.first?.id {
+                // Before any arrow key, Space starts on the row in the pane, or else on the top row, where Down would start.
+                // During a search it is a space in the query.
+                picked = first
+                if shown == first { closePane() } else { show(first, hold: true) }
+            } else {
+                return false
+            }
         case .escape:
             escape()
         case .tab:
