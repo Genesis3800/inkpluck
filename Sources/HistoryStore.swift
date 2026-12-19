@@ -105,13 +105,16 @@ struct SavedSelection: Codable, Sendable {
 }
 
 enum HistoryChange: Equatable, Sendable {
-    case limit(Int), remove(Set<UUID>), clear
+    /// `expire` removes the images that aren't pinned and were last copied before a date, except those in `keeping`. The store
+    /// finds them when it applies the change.
+    case limit(Int), remove(Set<UUID>), clear, expire(before: Date, keeping: Set<UUID>)
 
-    /// A limit leaves pinned images alone. The others don't.
+    /// A limit leaves pinned images alone. Clearing and removing don't.
     func plan(for orderedIDs: [UUID], pinned: Set<UUID> = []) -> HistoryChangePlan {
         switch self {
         case .clear: return HistoryChangePlan(change: self, affectedIDs: Set(orderedIDs))
         case .remove(let ids): return HistoryChangePlan(change: self, affectedIDs: ids)
+        case .expire: return HistoryChangePlan(change: self, affectedIDs: [])
         case .limit(let limit):
             let counted = orderedIDs.filter { !pinned.contains($0) }
             return HistoryChangePlan(change: self, affectedIDs: Set(counted.dropFirst(max(0, limit))))
@@ -132,6 +135,10 @@ struct HistoryClipboardVersion: Codable, Equatable, Sendable {
     let board: String
     let boot: String
     let version: Int
+
+    /// Whether this copy was made after the other one, as far as their numbers tell. The clipboard counts from the start again
+    /// after logging in.
+    func isLater(than other: Self) -> Bool { board == other.board && boot == other.boot && version > other.version }
 }
 
 struct HistoryMoment: Codable, Sendable {
@@ -161,9 +168,28 @@ struct HistorySettings: Codable, Sendable {
     var keepTime: KeepTime?
     var ignoredClipboard: HistoryClipboardVersion?
     var clearedAt: HistoryMoment?
+    /// When the last pause with an end ran out. Added after 1.0.0, which drops it.
+    var pauseRanOut: Date?
+    /// What was on the clipboard once that pause had been ended. `ignoredClipboard` can't tell for long, as another running copy
+    /// may still save an older number there.
+    var clipboardAfterPause: HistoryClipboardVersion?
 
-    /// Goes by the time too, as the running copy that was paused may have quit before it could resume.
-    var refusesCopies: Bool { isPaused && pausedUntil.map { $0 > .now } != false }
+    /// Another running copy looks at the clipboard every 200 ms, so it may notice a copy from a pause's last moment only after
+    /// the end. A second leaves room for a busy Mac.
+    static let lateNotice: TimeInterval = 1
+
+    /// Whether a copy noticed at `date` may have been made during a pause. Goes by the time too, as the running copy that was
+    /// paused may have quit before it could resume.
+    func refuses(_ copy: HistoryClipboardVersion, noticedAt date: Date) -> Bool {
+        if isPaused { return pausedUntil.map { date < $0 + Self.lateNotice } ?? true }
+        // What was on the clipboard once the pause was ended stays out, however late it is noticed. After logging in again a new
+        // copy can get the same number, but by then a launch has cleared `ignoredClipboard`.
+        if copy == clipboardAfterPause, copy == ignoredClipboard { return true }
+        // Not if the clock was set back to before the end, as every copy would then stay out while nothing shows a pause.
+        guard let pauseRanOut, pauseRanOut <= .now, date < pauseRanOut + Self.lateNotice else { return false }
+        // The clipboard counts its copies. In the second after the end, a higher number than it had by then means a later copy.
+        return date < pauseRanOut || clipboardAfterPause.map { copy.isLater(than: $0) } != true
+    }
 }
 
 final class HistoryStore: Sendable {
@@ -345,8 +371,9 @@ final class HistoryStore: Sendable {
     }
 
     /// `pixelsPerPoint` is saved in the picture as its resolution, so the zoom can show it at the size it had on screen.
+    /// `noticed` is when the copy was first seen, if that was before `date`.
     @concurrent
-    func capture(_ pixels: CGImage, at date: Date, promoteExisting: Bool,
+    func capture(_ pixels: CGImage, at date: Date, noticedAt noticed: Date? = nil, promoteExisting: Bool,
                  automaticClipboard: HistoryClipboardVersion?, submittedAt: HistoryMoment,
                  pixelsPerPoint: Double = 1, source: CopySource? = nil) async throws -> Insertion? {
         try Task.checkCancellation()
@@ -354,7 +381,7 @@ final class HistoryStore: Sendable {
         let promotionDate = promoteExisting ? date : nil
         let duplicate = try withIndexLock {
             var index = try readIndex()
-            guard accepts(index.settings, automaticClipboard, submittedAt) else { return (false, nil as HistoryEntry?) }
+            guard accepts(index.settings, automaticClipboard, submittedAt, noticedAt: noticed ?? date) else { return (false, nil as HistoryEntry?) }
             let existing = try existingEntry(fingerprint, promotingTo: promotionDate, from: source, index: &index)
             return (existing != nil || index.unpinned.count <= HistorySettings.imageLimits.upperBound, existing)
         }
@@ -375,7 +402,7 @@ final class HistoryStore: Sendable {
         return try withIndexLock {
             try Task.checkCancellation()
             var index = try readIndex()
-            guard accepts(index.settings, automaticClipboard, submittedAt) else { return nil }
+            guard accepts(index.settings, automaticClipboard, submittedAt, noticedAt: noticed ?? date) else { return nil }
             if let duplicate = try existingEntry(fingerprint, promotingTo: promotionDate, from: source, index: &index) {
                 return Insertion(entry: duplicate)
             }
@@ -657,24 +684,38 @@ final class HistoryStore: Sendable {
         try withIndexLock { try readIndex().settings }
     }
 
-    func setPaused(_ paused: Bool, until end: Date? = nil, clipboard: HistoryClipboardVersion) throws -> HistorySettings {
+    /// With `ifOverBy`, only a pause that ran out by then is ended. Otherwise the settings stay as they are, as the user may have
+    /// resumed in another running copy, or chosen a later end there.
+    func setPaused(_ paused: Bool, until end: Date? = nil, ifOverBy date: Date? = nil,
+                   clipboard: HistoryClipboardVersion) throws -> HistorySettings {
         try changeSettings {
+            let isOver = $0.isPaused && $0.pausedUntil.map { $0 <= date ?? .now } == true
+            if date != nil, !isOver { return }
+            // A pause that the user ends leaves nothing behind, so that the next copy is saved at once.
+            if isOver { ($0.pauseRanOut, $0.clipboardAfterPause) = ($0.pausedUntil, clipboard) }
             $0.isPaused = paused
             $0.pausedUntil = end
             $0.ignoredClipboard = clipboard
         }
     }
 
-    func setKeepTime(_ time: KeepTime) throws { _ = try changeSettings { $0.keepTime = time } }
+    /// 1.0.0 may just have dropped every pin, and the old time with them, which keeps the pictures from going for their age. A new
+    /// time would undo that, so the pins that the list shows are put back where they are missing.
+    func setKeepTime(_ time: KeepTime, keeping pins: [UUID: Double] = [:]) throws {
+        _ = try changeSettings(keeping: pins) { $0.keepTime = time }
+    }
 
     /// This copy isn't collected at the next launch.
     func ignore(_ clipboard: HistoryClipboardVersion?) throws {
         _ = try changeSettings { $0.ignoredClipboard = clipboard }
     }
 
-    private func changeSettings(_ change: (inout HistorySettings) -> Void) throws -> HistorySettings {
+    private func changeSettings(keeping pins: [UUID: Double] = [:], _ change: (inout HistorySettings) -> Void) throws -> HistorySettings {
         try withIndexLock {
             var index = try readIndex()
+            for place in index.entries.indices where index.entries[place].pin == nil {
+                index.entries[place].pin = pins[index.entries[place].id]
+            }
             var settings = index.settings
             change(&settings)
             index.preferences = settings
@@ -691,9 +732,15 @@ final class HistoryStore: Sendable {
                 throw CocoaError(value < HistorySettings.imageLimits.lowerBound ? .validationNumberTooSmall : .validationNumberTooLarge)
             }
             let orderedIDs = index.entries.map(\.id)
+            var removing = plan.affectedIDs
             if case .remove(let ids) = plan.change {
                 // These images were chosen one by one, so it doesn't matter what else changed meanwhile.
                 guard ids.isSubset(of: Set(orderedIDs)) else { return .targetsMissing }
+            } else if case .expire(let cutoff, let kept) = plan.change {
+                // Which ones are old is decided here, as another running copy may have pinned one, or the user copied one
+                // again, since the list was read.
+                removing = Set(index.entries.filter { $0.pin == nil && $0.date < cutoff }.map(\.id)).subtracting(kept)
+                guard !removing.isEmpty else { return .applied }
             } else {
                 let pinned = Set(index.entries.filter { $0.pin != nil }.map(\.id))
                 let current = plan.change.plan(for: orderedIDs, pinned: pinned)
@@ -711,8 +758,13 @@ final class HistoryStore: Sendable {
                 // A delivered batch can contain removed images. An undelivered version
                 // may still publish a new image, which a partial clear must preserve.
                 if clearing || clipboardWasDelivered { settings.ignoredClipboard = clipboard }
+            case .expire:
+                // Old images going is never a clear, also when all of them go, as a clear refuses a copy that is on its way.
+                // An old one that is still on the clipboard mustn't come back at the next launch.
+                clearing = false
+                if clipboardWasDelivered { settings.ignoredClipboard = clipboard }
             }
-            try commit(&index, removing: plan.affectedIDs, settings: settings, clearing: clearing)
+            try commit(&index, removing: removing, settings: settings, clearing: clearing)
             return .applied
         }
     }
@@ -839,10 +891,18 @@ final class HistoryStore: Sendable {
         return firstError
     }
 
-    private func accepts(_ settings: HistorySettings, _ clipboard: HistoryClipboardVersion?, _ submitted: HistoryMoment) -> Bool {
+    /// Whether a copied text or file may be saved. Another running copy may have paused saving. If that can't be told, nothing is
+    /// saved. Reading the settings can wait for the history's lock, so the copy is judged by when it was noticed.
+    func accepts(_ copy: HistoryClipboardVersion, noticedAt date: Date) -> Bool {
+        (try? accepts(settings(), copy, .now, noticedAt: date)) == true
+    }
+
+    /// The writer can reach a copy long after it was noticed, so it is judged by when that was.
+    private func accepts(_ settings: HistorySettings, _ clipboard: HistoryClipboardVersion?, _ submitted: HistoryMoment,
+                         noticedAt date: Date) -> Bool {
         if let cleared = settings.clearedAt, submitted.boot == cleared.boot, submitted.uptime <= cleared.uptime { return false }
         guard let clipboard else { return true }
-        return !settings.refusesCopies && settings.ignoredClipboard != clipboard
+        return !settings.refuses(clipboard, noticedAt: date) && settings.ignoredClipboard != clipboard
     }
 
     private func fileSize(_ url: URL) throws -> Int64 { try fileSize(atPath: url.path) }
@@ -1063,8 +1123,8 @@ final class HistoryStore: Sendable {
         return image
     }
 
-    /// The list shows a picture 140 by 56 points at most. A strip is at least 28 points high there and a long page 46 points
-    /// wide, with the rest cut off, so those are saved larger.
+    /// Two pixels for each point a row shows, as on a Retina screen: a picture 140 by 56 points at most, a strip at least 28
+    /// points high and a long page 46 points wide, with the rest cut off. Rounded up, as ImageIO can round the short side down.
     private static func thumbnail(of url: URL) throws -> CGImage {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let size = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -1072,7 +1132,8 @@ final class HistoryStore: Sendable {
         else { throw CocoaError(.fileReadCorruptFile) }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: min(max(280, 56 * width / height, 92 * height / width), 2000),
+            kCGImageSourceThumbnailMaxPixelSize: min(height > 2 * width ? 92 * height / width
+                : max(min(280, 112 * width / height), 112, 56 * width / height), 2000).rounded(.up),
             kCGImageSourceShouldCacheImmediately: true
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)

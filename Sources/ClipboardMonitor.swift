@@ -14,23 +14,26 @@ final class ClipboardMonitor {
     private static let batchLimit = 5
 
     private let pasteboard: NSPasteboard
-    private let onImage: (Int, ImageImport.Input, CopySource?) -> Void
+    private let onImage: (Int, ImageImport.Input, CopySource?, _ noticed: Date) -> Void
     private let onCopy: (_ skipped: Int) -> Void
     private let onAccessChange: (NSPasteboard.AccessBehavior) -> Void
     /// Reads a copied text or files.
     private let captureClip: (NSPasteboard) -> ClipCapture?
-    private let onClip: (ClipCapture, CopySource?) -> Void
+    private let onClip: (ClipCapture, CopySource?, _ version: Int, _ noticed: Date) -> Void
     /// A copy from an excluded app, which the next launch mustn't save either.
     private let onExcluded: (Int) -> Void
     /// Where a copy made now would come from. macOS doesn't tell which app copied something.
     private let currentSource: () -> CopySource?
     /// Whether the app in front is one whose copies are never saved. That also counts while Inkpluck's window is open over it.
     private let isExcluded: () -> Bool
-    private var polling: Task<Void, Never>?
+    /// Letting go of it stops it too, so it never outlives the monitor.
+    private var polling: (any DispatchSourceTimer)?
     private var previousAccess: NSPasteboard.AccessBehavior?
     private var seenVersion: Int?
+    /// When that copy was first seen. The app that copied can take a while to hand it over.
+    private var noticed = Date.distantPast
     private var examinedVersion: Int?
-    /// The copy that was delivered, or left out because of the app it came from. It is never read again.
+    /// The copy that was delivered or left out for good. It is never read again.
     private(set) var settled: Int?
     private var wasExcluded = false
     private var lastSource: CopySource?
@@ -44,11 +47,11 @@ final class ClipboardMonitor {
 
     init(
         pasteboard: NSPasteboard,
-        onImage: @escaping (Int, ImageImport.Input, CopySource?) -> Void,
+        onImage: @escaping (Int, ImageImport.Input, CopySource?, _ noticed: Date) -> Void,
         onCopy: @escaping (_ skipped: Int) -> Void,
         onAccessChange: @escaping (NSPasteboard.AccessBehavior) -> Void,
         captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
-        onClip: @escaping (ClipCapture, CopySource?) -> Void = { _, _ in },
+        onClip: @escaping (ClipCapture, CopySource?, _ version: Int, _ noticed: Date) -> Void = { _, _, _, _ in },
         onExcluded: @escaping (Int) -> Void = { _ in },
         currentSource: @escaping () -> CopySource? = { nil },
         isExcluded: @escaping () -> Bool = { false }
@@ -66,13 +69,13 @@ final class ClipboardMonitor {
 
     func start() {
         guard polling == nil else { return }
-        polling = Task(name: "Watch for copies") { [weak self] in
-            while self != nil {
-                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-                guard !Task.isCancelled else { return }
-                self?.checkNow()
-            }
-        }
+        // One timer that repeats, as a new sleep before every check would wake other threads too. It doesn't go by the Mac's
+        // clock: if that were set back, the timer would wait until the old time came round again.
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200), leeway: .milliseconds(20))
+        timer.setEventHandler { [weak self] in self?.checkNow() }
+        timer.resume()
+        polling = timer
         checkNow()
     }
 
@@ -92,6 +95,7 @@ final class ClipboardMonitor {
             // Nobody knows where a copy from before the launch was made.
             source = seenVersion == nil ? nil : lastSource ?? currentSource
             seenVersion = version
+            noticed = .now
             // The app that copied is in front now, or it was at the last check. It may not be once the copy can be read.
             if isExcluded || wasExcluded { settled = version; onExcluded(version) }
         }
@@ -106,7 +110,11 @@ final class ClipboardMonitor {
         // Once the user has chosen Ask, background polling must not repeatedly prompt.
         guard !paused, access == .alwaysAllow || access == .default else { return }
         guard version != examinedVersion, version != settled else { return }
-        if let ignoredVersion, ignoredVersion == HistoryClipboardVersion(pasteboard, version: version) { return }
+        if let ignoredVersion, ignoredVersion == HistoryClipboardVersion(pasteboard, version: version) {
+            // For good, as the settings read next can have an older number from another running copy.
+            settled = version
+            return
+        }
         // An owner may have cleared the pasteboard but not yet advertised its new representations.
         guard pasteboard.types?.isEmpty == false else { return }
         examinedVersion = version
@@ -120,9 +128,9 @@ final class ClipboardMonitor {
         onCopy(skipped)
         let isRemote = pasteboard.types?.contains { $0.rawValue == CopySource.otherDevice.rawValue } == true
         let source = isRemote ? .otherDevice : source
-        if let clip { onClip(clip, source) }
+        if let clip { onClip(clip, source, version, noticed) }
         // History puts new captures at the top. Deliver the first copied item last.
-        for input in inputs.reversed() { onImage(version, input, source) }
+        for input in inputs.reversed() { onImage(version, input, source, noticed) }
     }
 
     func requestAccess() {

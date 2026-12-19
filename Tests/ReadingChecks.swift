@@ -1313,6 +1313,10 @@ func processorSeconds() -> Double {
     return seconds(usage.ru_utime) + seconds(usage.ru_stime)
 }
 
+/// CPU time that the main thread has used. Unlike time on a clock, it hardly changes when the Mac is busy.
+@MainActor
+func mainThreadTime() -> Duration { .nanoseconds(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) }
+
 final class CallCounter: Sendable {
     private let count = Mutex(0)
     var calls: Int { count.withLock { $0 } }

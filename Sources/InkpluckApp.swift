@@ -61,13 +61,10 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
         model.closeWindow = { [panel] in panel.close() }
         reader.captureClip = ClipImport.capture(from:)
         reader.onClip = { [clips, preferences] in clips.add($0, from: $1, at: Date(), limit: preferences.textLimit) }
+        let front = FrontApp()
         // The window doesn't make Inkpluck the app in front, but while it is open, copies come from there.
-        reader.currentSource = { [model] in
-            model.isOpen ? .inkpluck : NSWorkspace.shared.frontmostApplication?.bundleIdentifier.map(CopySource.init)
-        }
-        reader.isExcluded = { [preferences] in
-            NSWorkspace.shared.frontmostApplication?.bundleIdentifier.map(preferences.excludedApps.contains) == true
-        }
+        reader.currentSource = { [model] in model.isOpen ? .inkpluck : front.identifier.map(CopySource.init) }
+        reader.isExcluded = { [preferences] in front.isOne(of: preferences.excludedApps) }
         clips.start()
         reader.startHistory()
         #if DEBUG || INKPLUCK_DIRECT_DOWNLOAD
@@ -77,6 +74,11 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
         #endif
         Task(name: "Remove old items") { [model] in await model.keepRemovingOldItems() }
         _ = statusItem
+        // Otherwise the first opening would have to wait until the whole window is made. The launch itself goes first.
+        Task(name: "Prepare the window") {
+            try? await Task.sleep(for: .seconds(3))
+            if !quitting { panel.prepare(below: statusItem.frame) }
+        }
         // The window never has to wait for an app's icon.
         observing { [reader, clips] in
             let sources = Set(clips.clips.compactMap(\.source) + reader.historyEntries.compactMap(\.source))

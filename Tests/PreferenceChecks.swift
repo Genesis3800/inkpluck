@@ -12,6 +12,9 @@ enum PreferenceChecks {
         try await checkTypedLimit()
         try await checkStorage(directory: directory.appending(path: "storage"))
         try await checkKeepTime(directory: directory.appending(path: "keep"))
+        try await checkKeepTimeElsewhere(directory: directory.appending(path: "keep-elsewhere"))
+        try await checkAskingAgain(directory: directory.appending(path: "keep-again"))
+        try await checkOneQuestion(directory: directory.appending(path: "keep-waiting"))
     }
 
     private static func checkSavedChoices() throws {
@@ -252,6 +255,38 @@ enum PreferenceChecks {
         try await answer("Clear Everything", on: window.panel)
         try await waitUntil("an empty Inkpluck again", timeout: .seconds(4)) { clips.clips.isEmpty }
         try check(storage.removal == nil, "Clear Everything also works with only texts")
+
+        // All that is left was saved by a later version, which has kinds that this one doesn't know.
+        func canClear() -> Bool {
+            window.host.layoutSubtreeIfNeeded()
+            return accessibilityButton("clearEverything", in: window.host)?.isAccessibilityEnabled?() == true
+        }
+        func files() throws -> [URL] {
+            try FileManager.default.contentsOfDirectory(at: directory.appending(path: "clips"), includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "json" }
+        }
+        try await waitUntil("nothing to clear") { !canClear() }
+        clips.add(.text("Harbour plan"), at: .now, limit: 2)
+        for file in try files() {
+            let saved = try String(contentsOf: file, encoding: .utf8)
+            try saved.replacing("\"kind\":\"text\"", with: "\"kind\":\"snippet\"").write(to: file, atomically: true, encoding: .utf8)
+        }
+        clips.start()
+        let list = ClipboardModel(reader: stage.model, clips: clips, preferences: preferences, pasteboard: stage.board)
+        try await waitUntil("something to clear", timeout: .seconds(4)) { canClear() }
+        try check(list.isEmpty && clips.notice == nil, "Clear Everything can be used while all that is left is an item of a later version, which the list doesn't show")
+        try await pressButton("clearEverything", in: window.host)
+        try await waitUntil("a question that says so", timeout: .seconds(4)) {
+            guard let question = window.panel.attachedSheet?.contentView else { return false }
+            let words: NSTextField? = descendant(of: question) { $0.stringValue == "This removes items that this version can’t show." }
+            return words != nil
+        }
+        try await answer("Clear Everything", on: window.panel)
+        try await waitUntil("nothing to clear any more", timeout: .seconds(4)) { !clips.hasUnreadable && !stage.model.isChangingHistory && !canClear() }
+        try check(try files().map(\.lastPathComponent) == ["index.json"], "It removes that too")
+        try check(StorageSettings.Removal.everything(pictures: 1, texts: 2, unreadable: true).details ==
+                  "This removes 1 picture and 2 texts, links and files from Inkpluck, also pinned ones. Copied files stay where they are. " +
+                  "It also removes items that this version can’t show.", "Beside other items the question names it as well")
         await stage.finish()
         await clips.finish()
     }
@@ -312,6 +347,155 @@ enum PreferenceChecks {
         await clips.finish()
     }
 
+    /// Another running copy pins items, and 1.0.0 drops the pins of pictures together with the choice.
+    private static func checkKeepTimeElsewhere(directory: URL) async throws {
+        // The pictures are from 2001.
+        let stage = try await ReadingStage(directory.appending(path: "images"), images: 2)
+        let model: PanelModel = stage.model, index = stage.directory.appending(path: "index.json")
+        let folder = directory.appending(path: "clips")
+        let clips = ClipHistory(store: ClipStore(directory: folder)), other = ClipHistory(store: ClipStore(directory: folder))
+        clips.start()
+        for title in ["Pinned before", "Pinned meanwhile", "Old Quay"] { clips.add(.text(title), at: .now - 2 * 86_400, limit: 200) }
+        try await waitUntil("three texts and two pictures", timeout: .seconds(5)) { model.historyEntries.count == 2 && clips.clips.count == 3 }
+        for (place, id) in stage.ids.enumerated() { await model.pinImage(id, at: Double(place)) }
+        let defaults = MemoryDefaults()
+        let storage = StorageSettings(model: model, preferences: Preferences(defaults: defaults), clips: clips)
+        let window = PanelWindow(StorageSettingsView(storage: storage), width: 392)
+        defer { window.close() }
+        func pinElsewhere(_ title: String) {
+            other.refresh()
+            if let id = other.clips.first(where: { $0.title == title })?.id { other.setPin(0, for: id) }
+        }
+        pinElsewhere("Pinned before")
+        await storage.keep(for: .day)
+        try check(storage.removal == .old(2, .day), "Settings counts what is old on disk, so not what another running copy has pinned")
+        pinElsewhere("Pinned meanwhile")
+        await storage.confirm()
+        let kept = try ClipStore(directory: folder).snapshot().clips.map(\.title)
+        try check(Set(kept) == ["Pinned before", "Pinned meanwhile"] && model.keepTime == .day,
+                  "What another running copy pins while Settings asks stays too")
+
+        try PinChecks.OldIndex.visit(index)
+        await storage.keep(for: .week)
+        try check(storage.removal == .old(2, .week), "Pictures whose pins 1.0.0 dropped are counted too")
+        storage.cancel()
+        let later = StorageSettings(model: model, preferences: Preferences(defaults: defaults), clips: clips)
+        let relaunched = PanelWindow(StorageSettingsView(storage: later), width: 392)
+        defer { relaunched.close() }
+        func lines() -> [String] { [window, relaunched].flatMap { texts(in: $0.host) }.filter { $0.hasPrefix("Your choice, ") } }
+        try await waitUntil("the lines about the choice", timeout: .seconds(4)) {
+            lines() == Array(repeating: "Your choice, A Day, was reset. Choose again.", count: 2)
+        }
+        try check(model.keepTime == .forever, "When 1.0.0 drops the choice, nothing goes for its age, and Settings says so, also after a relaunch")
+        await storage.keep(for: .week)
+        await storage.confirm()
+        try await waitUntil("the lines going away", timeout: .seconds(4)) { lines().isEmpty }
+        try check(model.keepTime == .week && model.historyEntries.isEmpty, "Choosing again takes the line away")
+        await storage.keep(for: .forever)
+        try PinChecks.OldIndex.visit(index)
+        _ = await model.refreshHistory()
+        try await ReadingChecks.settle(0.2)
+        try check(lines().isEmpty, "After Forever there is nothing to choose again")
+        await stage.finish()
+        await clips.finish()
+    }
+
+    /// By the time the user answers, more can be old, or 1.0.0 may have dropped the pins of pictures.
+    private static func checkAskingAgain(directory: URL) async throws {
+        // The pictures are from 2001.
+        let stage = try await ReadingStage(directory.appending(path: "images"), images: 2)
+        let model: PanelModel = stage.model, pinned = stage.ids[0], folder = directory.appending(path: "clips")
+        let clips = InterruptedClips(store: ClipStore(directory: folder)), other = ClipStore(directory: folder)
+        func visitOldVersion() throws { try PinChecks.OldIndex.visit(stage.directory.appending(path: "index.json")) }
+        clips.start()
+        clips.add(.text("Old Quay"), at: .now - 2 * 86_400, limit: 200)
+        try await waitUntil("a text and two pictures") { model.historyEntries.count == 2 && clips.clips.count == 1 }
+        await model.pinImage(pinned, at: 0)
+        let storage = StorageSettings(model: model, preferences: Preferences(defaults: MemoryDefaults()), clips: clips)
+        let window = PanelWindow(StorageSettingsView(storage: storage), width: 392)
+        defer { window.close() }
+        /// Answers the question, and tells whether it is followed by one about three items, with nothing gone or saved so far.
+        func asksAgain(after button: String) async throws -> Bool {
+            try await answer(button, on: window.panel)
+            try await waitUntil("another question") { window.panel.attachedSheet != nil }
+            let saved = try await stage.store.snapshot()
+            return storage.removal == .old(3, .day) && saved.entries.count == 2 && saved.settings.keepTime == nil
+        }
+        await storage.keep(for: .day)
+        _ = try other.add(.text("Skerry"), at: .now - 2 * 86_400, limit: 200)
+        try check(try await asksAgain(after: "Remove 2 Items") && clips.clips.count == 2,
+                  "If more has become old while Settings asks, it asks again with the new number")
+        _ = try other.add(.text("Old Quay"), at: .now, limit: 200)
+        try visitOldVersion()
+        try check(try await asksAgain(after: "Remove 3 Items"), "It also does if 1.0.0 has dropped a pin, even when the number is the same")
+
+        try await answer("Cancel", on: window.panel)
+        await model.pinImage(pinned, at: 0)
+        await storage.keep(for: .day)
+        clips.interrupt = visitOldVersion
+        try await answer("Remove 2 Items", on: window.panel)
+        try await waitUntil("the old items to go") { clips.clips.count == 1 && model.historyEntries.count < 2 }
+        try check(model.historyEntries.map(\.id) == [pinned] && model.keepTime == .day && storage.removal == nil,
+                  "An answer never takes a picture that was pinned when Settings asked, also if its pin is dropped at the last moment")
+        /// Whether the picture is still there, and pinned, after Inkpluck's next look for old items.
+        func staysPinned() async throws -> Bool {
+            clips.interrupt = {}
+            let clock = ManualReadingClock()
+            let list = ClipboardModel(reader: model, clips: clips, preferences: storage.preferences, pasteboard: stage.board, clock: clock)
+            let removing = Task { await list.keepRemovingOldItems() }
+            try await waitUntil("the look for old items") { clock.sleepers(until: 60) == 1 }
+            removing.cancel()
+            try await clock.pass(60)
+            let saved = try await stage.store.snapshot().entries
+            return saved.map(\.id) == [pinned] && saved[0].pin == 0
+        }
+        try check(try await staysPinned(), "Nor is it gone a minute later")
+        clips.interrupt = visitOldVersion
+        await storage.keep(for: .week)
+        let isUnasked = storage.removal == nil && model.keepTime == .week
+        try check(try await staysPinned() && isUnasked, "It also stays when nothing is old, so that nothing is asked")
+        await stage.finish()
+        await clips.finish()
+    }
+
+    /// What Storage changes waits until copied pictures have been saved. Here something else holds the history's lock.
+    private static func checkOneQuestion(directory: URL) async throws {
+        let stage = try await ReadingStage(directory.appending(path: "images"), images: 2)
+        let clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips")))
+        clips.start()
+        try await waitUntil("two pictures") { clips.isReady && stage.model.historyEntries.count == 2 }
+        let storage = StorageSettings(model: stage.model, preferences: Preferences(defaults: MemoryDefaults()), clips: clips)
+        let window = PanelWindow(StorageSettingsView(storage: storage), width: 392)
+        defer { window.close() }
+        /// Whether the pane's menus and buttons can be used: only true or only false if that is the same for all of them.
+        func canBeUsed() -> Set<Bool?> {
+            window.host.layoutSubtreeIfNeeded()
+            return Set(elements(in: window.host).filter { [.menuButton, .button].contains($0.accessibilityRole?()) }.map { $0.isAccessibilityEnabled?() })
+        }
+        try await waitUntil("the pane") { canBeUsed() == [true] }
+        let file = stage.directory.appending(path: ".lock")
+        var lock = try HeldLock(file)
+        defer { lock.release() }
+        let limiting = Task.immediate { await storage.limitPictures(to: 30) }
+        try await waitUntil("the pane to wait for the limit") { canBeUsed() == [false] }
+        lock.release()
+        await limiting.value
+        try await waitUntil("the pane after the limit") { canBeUsed() == [true] }
+        lock = try HeldLock(file)
+        let choosing = Task.immediate { await storage.keep(for: .week) }
+        try await waitUntil("the pane to wait for the old items") { canBeUsed() == [false] }
+        try check(storage.removal == nil, "Nothing in Storage can be used while pictures are changed or old items looked for, as that can end in a question")
+        storage.clearEverything()
+        lock.release()
+        await choosing.value
+        try check(storage.removal == .everything(pictures: 2, texts: 0), "A question that has come up meanwhile stays")
+        try await answer("Cancel", on: window.panel)
+        try await waitUntil("the pane after the question") { canBeUsed() == [true] }
+        try check(stage.model.keepTime == .forever && storage.removal == nil, "After it the pane can be used again")
+        await stage.finish()
+        await clips.finish()
+    }
+
     /// Clicks a button of the question on a window, and waits until it has gone.
     static func answer(_ button: String, on window: NSWindow) async throws {
         try await waitUntil("the question", timeout: .seconds(4)) { window.attachedSheet != nil }
@@ -333,6 +517,15 @@ enum PreferenceChecks {
             let value: String? = element.accessibilityValue?()
             return value
         }
+    }
+}
+
+/// Lets something else happen right after the texts were read again.
+private final class InterruptedClips: ClipHistory {
+    var interrupt: () throws -> Void = {}
+    override func refresh() {
+        super.refresh()
+        try? interrupt()
     }
 }
 

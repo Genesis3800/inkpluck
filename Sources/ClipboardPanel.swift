@@ -43,9 +43,14 @@ final class ClipboardPanel: NSPanel {
     func toggle(below icon: CGRect?) {
         guard attachedSheet == nil else { return }
         guard !isVisible else { return close() }
-        guard let screen = NSScreen.screens.first(where: { icon.map($0.frame.intersects) == true }) ?? .main else { return }
+        guard let layout = layout(below: icon) else { return }
         self.icon = icon
-        open(PanelLayout(icon: icon, visible: screen.visibleFrame))
+        open(layout)
+    }
+
+    private func layout(below icon: CGRect?) -> PanelLayout? {
+        let screen = NSScreen.screens.first { icon.map($0.frame.intersects) == true } ?? .main
+        return screen.map { PanelLayout(icon: icon, visible: $0.visibleFrame) }
     }
 
     func open(_ layout: PanelLayout) {
@@ -61,6 +66,30 @@ final class ClipboardPanel: NSPanel {
         // Otherwise the window could appear with what was in it when it closed.
         CATransaction.flush()
         makeKeyAndOrderFront(nil)
+    }
+
+    /// Makes what is in the window and draws it once, unseen, so that the first opening is as fast as the others. From then on
+    /// its rows follow every copy, as they do after a closing. It doesn't count as open, and the keyboard stays where it is.
+    func prepare(below icon: CGRect?) {
+        if let layout = layout(below: icon) { prepare(layout) }
+    }
+
+    func prepare(_ layout: PanelLayout) {
+        // Right after a login the icon may not have its place yet. Below where it is then, there can be no room for the list,
+        // and AppKit throws an exception at such a frame.
+        guard host == nil, !isVisible, layout.list.height > 0 else { return }
+        setFrame(layout.window, display: false)
+        show(ClipboardView(model: model, actions: actions, layout: layout))
+        // AppKit draws a window only when it goes on the screen. So this one does, clear and closed to other apps' recordings,
+        // and leaves again. A flush in between would keep it there until the next turn of the run loop.
+        let sharing = sharingType
+        alphaValue = 0
+        sharingType = .none
+        orderBack(nil)
+        displayIfNeeded()
+        orderOut(nil)
+        sharingType = sharing
+        alphaValue = 1
     }
 
     private func show(_ view: ClipboardView) {

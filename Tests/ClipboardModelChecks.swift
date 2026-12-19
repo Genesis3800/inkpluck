@@ -47,6 +47,7 @@ private final class StandInClips: ClipHistory {
     override func edit(_ id: UUID, text: String) { texts[id] = text }
     override func setPin(_ pin: Double?, for id: UUID) { change(id) { $0.pin = pin } }
     override func remove(_ ids: Set<UUID>) { list.removeAll { ids.contains($0.id) } }
+    override func removeOld(before cutoff: Date) { list.removeAll { $0.pin == nil && $0.date < cutoff } }
     override func matches(_ normalizedQuery: String) async -> Set<UUID> {
         let found = Set(list.map(\.id).filter { TranscriptIndex.normalize(texts[$0] ?? "").contains(normalizedQuery) })
         if holdsSearches { await withCheckedContinuation { searches.append((normalizedQuery, $0)) } }
@@ -166,8 +167,8 @@ enum ClipboardModelChecks {
             ("cells", checkCells), ("escape", checkEscape), ("arrows", checkArrows), ("space", checkSpaceAtFirst), ("return", checkReturn),
             ("numbers", checkNumbers), ("order", checkOrder), ("pins", checkPins), ("deleting", checkDeleting),
             ("captions", checkDeletedCaption), ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
-            ("late-results", checkLateResults), ("pausing", checkPausing), ("old", checkOldItems), ("pictures", checkPictures),
-            ("picture-text", checkPictureText), ("failures", checkFailures), ("speed", checkSpeed)
+            ("late-results", checkLateResults), ("pausing", checkPausing), ("old", checkOldItems), ("old-on-disk", checkOldOnDisk),
+            ("pictures", checkPictures), ("picture-text", checkPictureText), ("failures", checkFailures), ("speed", checkSpeed)
         ]
         for (name, part) in parts { try await part(directory.appending(path: name)) }
     }
@@ -1139,9 +1140,9 @@ enum ClipboardModelChecks {
         try await waitUntil("paused for a while") { model.isPaused }
         guard let end = stage.reader.pausedUntil else { throw CheckFailure("The pause has no end.") }
         let shown = end.formatted(date: .omitted, time: .shortened)
-        try check((14 * 60...15 * 60).contains(end.timeIntervalSince(start)) && Calendar.current.component(.second, from: end) == 0 &&
+        try check((15 * 60...16 * 60).contains(end.timeIntervalSince(start)) && Calendar.current.component(.second, from: end) == 0 &&
                   stage.reader.pauseText == "Paused until \(shown)",
-                  "A pause for 15 minutes ends when the clock shows the time that the bar names")
+                  "A pause for 15 minutes lasts at least that long, and ends when the clock shows the time that the bar names")
         let blind = ClipboardModel(reader: PanelModel(pasteboard: stage.board), clips: stage.clips,
                                    preferences: stage.preferences, pasteboard: stage.board, clock: stage.clock)
         try check(blind.isBlocked && !blind.isPaused, "Without access to the clipboard it says so instead of Paused")
@@ -1229,6 +1230,77 @@ enum ClipboardModelChecks {
         launchCleaning.cancel()
         await reader.finishHistory()
         await next.finish()
+    }
+
+    /// The lists can be behind the disk, which decides.
+    private static func checkOldOnDisk(_ root: URL) async throws {
+        // The pictures are from 2001.
+        let pictures = try await ReadingStage(root.appending(path: "pictures"), images: 3)
+        let reader: PanelModel = pictures.model, ids = pictures.ids
+        let folder = root.appending(path: "clips"), clips = ClipHistory(store: ClipStore(directory: folder)), other = ClipStore(directory: folder)
+        clips.start()
+        for text in ["Pinned elsewhere", "Copied again", "Old Quay"] { clips.add(.text(text), at: .now - 2 * 86_400, limit: 200) }
+        try await waitUntil("three pictures") { reader.historySettingsReady && reader.historyEntries.count == 3 }
+        guard let pinned = clips.clips.first(where: { $0.title == "Pinned elsewhere" })?.id else { throw CheckFailure("No old text.") }
+        _ = try other.update(pinned) { $0.clip.pin = 0 }
+        _ = try other.add(.text("Copied again"), at: .now, limit: 200)
+        try pictures.store.setPin(1, for: ids[0])
+        // Copied again in another app, just before the old ones go.
+        pictures.board.clearContents()
+        guard pictures.board.setData(try ReadingStage.picture(number: 1), forType: .png) else { throw CheckFailure("Could not copy a picture.") }
+        await KeepTime.day.removeOldItems(from: reader, clips)
+        let texts = try other.snapshot().clips.map(\.title), saved = try await pictures.store.snapshot()
+        try check(Set(texts) == ["Pinned elsewhere", "Copied again"],
+                  "When old texts go, one stays that another running copy has just pinned, or copied again")
+        try check(Set(saved.entries.map(\.id)) == [ids[0], ids[1]], "So does a picture that was pinned there, or copied again a moment before")
+
+        // Nothing here is pinned or copied again.
+        let old = try await ReadingStage(root.appending(path: "all"), images: 2)
+        try await waitUntil("two pictures") { old.model.historySettingsReady && old.model.historyEntries.count == 2 }
+        await KeepTime.day.removeOldItems(from: old.model, clips)
+        let settings = try old.store.settings()
+        try check(old.model.historyEntries.isEmpty && settings.clearedAt == nil && settings.ignoredClipboard == nil,
+                  "When every picture is old they all go, but not as a clear, which would refuse a copy that is on its way")
+        await old.finish()
+
+        // 1.0.0 drops every pin when it saves something, here just after this copy has read the list.
+        let dropped = try await ReadingStage(root.appending(path: "dropped"), images: 2)
+        try await waitUntil("two more pictures") { dropped.model.historySettingsReady && dropped.model.historyEntries.count == 2 }
+        await dropped.model.pinImage(dropped.ids[0], at: 0)
+        await dropped.model.setKeepTime(.day)
+        try PinChecks.OldIndex.visit(dropped.directory.appending(path: "index.json"))
+        await KeepTime.day.removeOldItems(from: dropped.model, clips)
+        let left = try await dropped.store.snapshot().entries.map(\.id)
+        try check(left == [dropped.ids[0]] && dropped.model.keepTime == .forever,
+                  "A picture that the list shows as pinned stays if 1.0.0 has just dropped its pin on disk. After that nothing goes for its age")
+        await dropped.finish()
+
+        // The last thing that was copied is an old picture.
+        let copied = try await ReadingStage(root.appending(path: "copied"), images: 1, autostart: false)
+        copied.board.clearContents()
+        guard copied.board.setData(try ReadingStage.picture(number: 0), forType: .png) else { throw CheckFailure("Could not copy a picture.") }
+        copied.start()
+        // The history is read again only after a launch has dealt with what it found on the clipboard.
+        let wasThere = await copied.model.refreshHistory() && copied.model.historyEntries.map(\.id) == copied.ids
+        await KeepTime.day.removeOldItems(from: copied.model, clips)
+        let isGone = copied.model.historyEntries.isEmpty
+        await copied.model.finishHistory()
+        let relaunched = PinChecks.makeModel(copied.directory, copied.board)
+        relaunched.startHistory()
+        let staysAway = await relaunched.refreshHistory() && relaunched.historyEntries.isEmpty
+        try check(wasThere && isGone && staysAway, "An old picture that goes while it is still on the clipboard doesn't come back at the next launch")
+        await relaunched.finishHistory()
+        await copied.finish()
+
+        let ancient = Date(timeIntervalSinceReferenceDate: -1e12)
+        clips.add(.text("Before the year 1"), at: ancient, limit: 200)
+        _ = try await pictures.store.insert(ImageImport.decode(.bytes(ReadingStage.picture(number: 5))), at: ancient)
+        _ = await reader.refreshHistory()
+        await KeepTime.forever.removeOldItems(from: reader, clips)
+        try check(KeepTime.forever.oldItems(in: reader, clips).isEmpty && clips.clips.contains { $0.date == ancient } &&
+                  reader.historyEntries.contains { $0.date == ancient }, "Forever keeps an item, whatever date a file gives it")
+        await pictures.finish()
+        await clips.finish()
     }
 
     // MARK: Pictures in the history

@@ -9,6 +9,8 @@ class ClipHistory {
     private(set) var clips: [Clip] = []
     private(set) var notice: String?
     private(set) var usedBytes: Int64 = 0
+    /// Whether there are also clips or files that this version can't read. The list doesn't show them.
+    private(set) var hasUnreadable = false
     private(set) var isReady = false
 
     private let store: ClipStore
@@ -27,6 +29,7 @@ class ClipHistory {
             let snapshot = try change()
             clips = snapshot.clips
             usedBytes = snapshot.usedBytes
+            hasUnreadable = snapshot.hasUnreadable
             revision += 1
             isReady = true
             notice = nil
@@ -102,6 +105,13 @@ class ClipHistory {
         try? store.contents(of: id).text
     }
 
+    /// The same, off the main thread. A search reads the texts of rows on view again at each letter, and a text can be many
+    /// megabytes.
+    @concurrent
+    func loadText(of id: UUID) async -> String? {
+        try? store.contents(of: id).text
+    }
+
     /// Replaces a clip's text, without formatting.
     func edit(_ id: UUID, text: String) {
         guard !Clip.title(of: text).isEmpty else { return }
@@ -118,6 +128,9 @@ class ClipHistory {
     }
 
     func remove(_ ids: Set<UUID>) { publish("delete the item") { try store.remove(ids) } }
+
+    /// Removes the clips that aren't pinned and were last copied before `cutoff`, as the disk has them, not as this list does.
+    func removeOld(before cutoff: Date) { publish("delete the old items") { try store.removeOld(before: cutoff) } }
 
     func removeAll() { publish("delete the items") { try store.removeAll() } }
 

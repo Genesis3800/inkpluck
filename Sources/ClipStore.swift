@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Synchronization
 import UniformTypeIdentifiers
 
 /// Keeps copied texts, links, colours and file locations on disk, beside the image history but apart from it. Every clip has
@@ -18,9 +19,11 @@ final class ClipStore: Sendable {
         /// Newest first.
         let clips: [Clip]
         let usedBytes: Int64
+        /// Whether there are also clips or files that this version can't read, and so doesn't show.
+        let hasUnreadable: Bool
     }
 
-    private struct Index: Codable {
+    private struct Index: Codable, Equatable {
         struct Row: Codable, Equatable {
             /// Without the bookmarks of its files.
             var clip: Clip
@@ -28,8 +31,61 @@ final class ClipStore: Sendable {
             let digest: Data?
             let storedBytes: Int64
         }
+        /// A row that this version can't decode, such as one with a kind that only a later version knows. It stays as it was,
+        /// and so does its file, so that the later version still has the clip. This version doesn't show it.
+        struct LaterRow: Codable, Equatable {
+            private enum Key: CodingKey { case clip, id, date }
+            /// Where its file is, and where it goes in the list when this version can tell.
+            let id: UUID, date: Date?
+            private let saved: JSONValue
+
+            /// For a file that can't be decoded either, when the index is rebuilt. A later version that can decode it rebuilds the
+            /// rest of the row from it.
+            init(id: UUID) { (self.id, date, saved) = (id, nil, .object(["clip": .object(["id": .string(id.uuidString)])])) }
+
+            init(from decoder: any Decoder) throws {
+                let clip = try decoder.container(keyedBy: Key.self).nestedContainer(keyedBy: Key.self, forKey: .clip)
+                // Without an id, its file would look like a leftover, so the index counts as damaged and is rebuilt from the files.
+                id = try clip.decode(UUID.self, forKey: .id)
+                date = try? clip.decode(Date.self, forKey: .date)
+                saved = try JSONValue(from: decoder)
+            }
+
+            func encode(to encoder: any Encoder) throws { try saved.encode(to: encoder) }
+        }
         /// Newest first.
         var rows: [Row] = []
+        /// In the order of the index, which the later version keeps newest first too.
+        var later: [LaterRow] = []
+        /// All its clips, also those that only a later version can read.
+        var ids: Set<UUID> { Set(rows.map(\.clip.id) + later.map(\.id)) }
+
+        private enum CodingKeys: CodingKey { case rows }
+
+        init() {}
+
+        init(from decoder: any Decoder) throws {
+            var saved = try decoder.container(keyedBy: CodingKeys.self).nestedUnkeyedContainer(forKey: .rows)
+            while !saved.isAtEnd {
+                // A row that can't be decoded leaves the container where it was, so it is read again as it is.
+                if let row = try? saved.decode(Row.self) { rows.append(row) } else { later.append(try saved.decode(LaterRow.self)) }
+            }
+        }
+
+        func encode(to encoder: any Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            var saved = container.nestedUnkeyedContainer(forKey: .rows)
+            // The later rows go back among the others by date.
+            var waiting = later[...]
+            for row in rows {
+                while let next = waiting.first, let date = next.date,
+                      HistoryStore.isNewer((date, next.id), than: (row.clip.date, row.clip.id)) {
+                    try saved.encode(waiting.removeFirst())
+                }
+                try saved.encode(row)
+            }
+            try saved.encode(contentsOf: waiting)
+        }
 
         mutating func sort() {
             rows.sort { HistoryStore.isNewer(($0.clip.date, $0.clip.id), than: ($1.clip.date, $1.clip.id)) }
@@ -47,6 +103,8 @@ final class ClipStore: Sendable {
     /// Texts as TranscriptIndex.normalize leaves them, by digest. Preparing a long one takes much longer than searching it.
     /// NSCache can be used from any thread.
     nonisolated(unsafe) private let searchable = NSCache<NSData, NSData>()
+    /// Whether `load` has kept files that no row names. Looking for them at every change would slow down each copy.
+    private let hasStrayFiles = Atomic(false)
 
     init(directory: URL? = nil) {
         self.directory = directory ??
@@ -58,12 +116,31 @@ final class ClipStore: Sendable {
 
     /// The saved clips. Removes what an interrupted save or removal left behind.
     func load() throws -> Snapshot {
-        try change { index in
+        try change(checkingFiles: true) { index in
             let names = try Set(FileManager.default.contentsOfDirectory(atPath: directory.path))
-            index.rows.removeAll { !names.contains(clipURL($0.clip.id).lastPathComponent) }
-            let known = Set(index.rows.map { clipURL($0.clip.id).lastPathComponent })
+            // Only a damaged index has two rows for a clip. One that can be read is enough.
+            let shown = Set(index.rows.map(\.clip.id))
+            index.later.removeAll { shown.contains($0.id) }
+            // A row that can't be decoded while its clip's file can is damaged, or a later version only changed how it writes rows.
+            for id in Set(index.later.map(\.id)) {
+                guard let data = try? Data(contentsOf: clipURL(id)), let contents = try? JSONDecoder().decode(Contents.self, from: data),
+                      contents.clip.id == id else { continue }
+                index.later.removeAll { $0.id == id }
+                index.rows.append(Self.row(for: contents, storedBytes: data.count))
+                index.sort()
+            }
+            // A row that only a later version can read keeps its file too.
+            let known = Set(index.ids.map { clipURL($0).lastPathComponent })
+            hasStrayFiles.store(false, ordering: .relaxed)
             for name in names where name.hasSuffix(Self.draftSuffix) || (name.hasPrefix("clip-") && !known.contains(name)) {
-                try? FileManager.default.removeItem(at: directory.appending(path: name))
+                let file = directory.appending(path: name)
+                // Only a later version can tell whether it still needs a file that this one can't decode.
+                if !name.hasSuffix(Self.draftSuffix),
+                   (try? JSONDecoder().decode(Contents.self, from: Data(contentsOf: file))) == nil {
+                    hasStrayFiles.store(true, ordering: .relaxed)
+                    continue
+                }
+                try? FileManager.default.removeItem(at: file)
             }
         }
     }
@@ -150,19 +227,25 @@ final class ClipStore: Sendable {
         }
     }
 
-    func remove(_ ids: Set<UUID>) throws -> Snapshot { try remove { ids.contains($0) } }
+    func remove(_ ids: Set<UUID>) throws -> Snapshot { try remove { ids.contains($0.id) } }
 
-    /// Removes every clip, also one that another running copy of Inkpluck has just saved.
-    func removeAll() throws -> Snapshot { try remove { _ in true } }
+    /// Removes the clips that aren't pinned and were last copied before `cutoff`, as they are on disk now. Another running copy
+    /// may have pinned one, or copied it again, since this one read them.
+    func removeOld(before cutoff: Date) throws -> Snapshot { try remove { $0.pin == nil && $0.date < cutoff } }
 
-    private func remove(_ isChosen: (UUID) -> Bool) throws -> Snapshot {
-        try change { index in
-            for id in index.rows.map(\.clip.id) where isChosen(id) {
+    /// Removes every clip, also one that another running copy of Inkpluck has just saved, and one that only a later version
+    /// can read.
+    func removeAll() throws -> Snapshot { try remove(clearing: true) { _ in true } }
+
+    private func remove(clearing: Bool = false, _ isChosen: (Clip) -> Bool) throws -> Snapshot {
+        try change(clearing: clearing) { index in
+            for row in index.rows where isChosen(row.clip) {
                 // As with pictures, a locked file keeps its row, so that the user can unlock it and try again.
-                let isLocked = try? clipURL(id).resourceValues(forKeys: [.isUserImmutableKey]).isUserImmutable
+                let isLocked = try? clipURL(row.clip.id).resourceValues(forKeys: [.isUserImmutableKey]).isUserImmutable
                 if isLocked == true { throw CocoaError(.fileWriteNoPermission) }
             }
-            index.rows.removeAll { isChosen($0.clip.id) }
+            index.rows.removeAll { isChosen($0.clip) }
+            if clearing { index.later = [] }
         }
     }
 
@@ -171,26 +254,32 @@ final class ClipStore: Sendable {
         try change { $0.trim(to: limit) }
     }
 
-    /// Changes the index while no other running copy of Inkpluck can. `undo` runs if the new index can't be saved.
-    private func change(_ body: (inout Index) throws -> Void, undo: () -> Void = {}) throws -> Snapshot {
+    /// Changes the index while no other running copy of Inkpluck can. `undo` runs if the new index can't be saved. `clearing`
+    /// also takes the files that `load` keeps although no row names them. `checkingFiles` looks first whether every row has its file.
+    private func change(clearing: Bool = false, checkingFiles: Bool = false, _ body: (inout Index) throws -> Void,
+                        undo: () -> Void = {}) throws -> Snapshot {
         try locked {
-            var index = try readIndex()
-            let before = index.rows
+            var index = try readIndex(checkingFiles: checkingFiles)
+            let before = index
             try body(&index)
-            func removeFiles(of rows: [Index.Row], except kept: [Index.Row]) {
-                for id in Set(rows.map(\.clip.id)).subtracting(kept.map(\.clip.id)) { try? FileManager.default.removeItem(at: clipURL(id)) }
-            }
-            do { if index.rows != before { try write(JSONEncoder().encode(index), to: indexURL) } }
+            // All ids count together, as a rebuilt row goes from the later ones to the others and still needs its file.
+            func removeFiles(of ids: Set<UUID>) { for id in ids { try? FileManager.default.removeItem(at: clipURL(id)) } }
+            do { if index != before { try write(JSONEncoder().encode(index), to: indexURL) } }
             catch {
                 // Without its row, a new clip can't be seen or deleted.
-                removeFiles(of: index.rows, except: before)
+                removeFiles(of: index.ids.subtracting(before.ids))
                 undo()
                 throw error
             }
             // The files go last. A crash leaves one that nothing needs, rather than a row without its text.
-            removeFiles(of: before, except: index.rows)
-            forgetTexts(of: before, except: index.rows)
-            return Snapshot(clips: index.rows.map(\.clip), usedBytes: index.rows.reduce(0) { $0 + $1.storedBytes })
+            removeFiles(of: before.ids.subtracting(index.ids))
+            if clearing, let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) {
+                for name in names where name.hasPrefix("clip-") { try? FileManager.default.removeItem(at: directory.appending(path: name)) }
+                hasStrayFiles.store(false, ordering: .relaxed)
+            }
+            forgetTexts(of: before.rows, except: index.rows)
+            return Snapshot(clips: index.rows.map(\.clip), usedBytes: index.rows.reduce(0) { $0 + $1.storedBytes },
+                            hasUnreadable: !index.later.isEmpty || hasStrayFiles.load(ordering: .relaxed))
         }
     }
 
@@ -202,18 +291,30 @@ final class ClipStore: Sendable {
 
     // MARK: Files on disk
 
-    private func readIndex() throws -> Index {
-        if FileManager.default.fileExists(atPath: indexURL.path) {
-            do { return try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL)) }
-            catch is DecodingError {}
-        }
-        // Without an index, the clips' own files tell everything. One that can't be decoded loses only that clip.
+    private func readIndex(checkingFiles: Bool = false) throws -> Index {
         var index = Index()
-        for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) where name.hasPrefix("clip-") {
+        if FileManager.default.fileExists(atPath: indexURL.path) {
+            do {
+                index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL))
+                guard checkingFiles else { return index }
+                // Files are written before the index and removed after it, so no crash leaves a row without its file. If there is
+                // one, its id is damaged, and the file that it meant has no row.
+                let names = try Set(FileManager.default.contentsOfDirectory(atPath: directory.path)), count = index.rows.count
+                index.rows.removeAll { !names.contains(clipURL($0.clip.id).lastPathComponent) }
+                if index.rows.count == count { return index }
+            } catch is DecodingError {}
+        }
+        // Without a row, a clip's own file tells everything. One that can't be decoded loses only that clip. It still gets a
+        // row, in case a later version can read it.
+        let known = Set(index.ids.map { clipURL($0).lastPathComponent })
+        for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) where name.hasPrefix("clip-") && !known.contains(name) {
             let data = try Data(contentsOf: directory.appending(path: name))
-            guard let contents = try? JSONDecoder().decode(Contents.self, from: data),
-                  clipURL(contents.clip.id).lastPathComponent == name else { continue }
-            index.rows.append(Self.row(for: contents, storedBytes: data.count))
+            let contents = try? JSONDecoder().decode(Contents.self, from: data)
+            if let contents, clipURL(contents.clip.id).lastPathComponent == name {
+                index.rows.append(Self.row(for: contents, storedBytes: data.count))
+            } else if contents == nil, let id = UUID(uuidString: String(name.dropFirst("clip-".count).dropLast(".json".count))) {
+                index.later.append(Index.LaterRow(id: id))
+            }
         }
         index.sort()
         try write(JSONEncoder().encode(index), to: indexURL)
@@ -245,6 +346,37 @@ final class ClipStore: Sendable {
         try data.write(to: draft)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: draft.path)
         guard rename(draft.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+}
+
+/// Any JSON, kept as it was read, for a row that only a later version can decode.
+private enum JSONValue: Codable, Equatable {
+    case null, bool(Bool), number(Double), string(String), array([JSONValue]), object([String: JSONValue])
+
+    init(from decoder: any Decoder) throws {
+        // A few hundred levels overflow the small stack of the threads that search, and no version needs nearly this many.
+        guard decoder.codingPath.count < 50 else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Nested too deeply."))
+        }
+        let value = try decoder.singleValueContainer()
+        if value.decodeNil() { self = .null }
+        else if let bool = try? value.decode(Bool.self) { self = .bool(bool) }
+        else if let number = try? value.decode(Double.self) { self = .number(number) }
+        else if let string = try? value.decode(String.self) { self = .string(string) }
+        else if let array = try? value.decode([JSONValue].self) { self = .array(array) }
+        else { self = .object(try value.decode([String: JSONValue].self)) }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var value = encoder.singleValueContainer()
+        switch self {
+        case .null: try value.encodeNil()
+        case .bool(let bool): try value.encode(bool)
+        case .number(let number): try value.encode(number)
+        case .string(let string): try value.encode(string)
+        case .array(let array): try value.encode(array)
+        case .object(let object): try value.encode(object)
+        }
     }
 }
 

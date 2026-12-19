@@ -18,29 +18,30 @@ enum KeepTime: String, CaseIterable, Codable {
         }
     }
 
-    /// Items last copied before this have been kept long enough.
-    private var start: Date {
+    /// Items last copied before this have been kept long enough. Forever has none, whatever date a file gives an item.
+    private var start: Date? {
         let day = 86_400.0
         return switch self {
         case .day: .now - day
         case .week: .now - 7 * day
         case .month: .now - 30 * day
-        case .forever: .distantPast
+        case .forever: nil
         }
     }
 
     @MainActor
     func oldItems(in reader: PanelModel, _ clips: ClipHistory) -> [ClipboardItem] {
-        let start = start
+        guard let start else { return [] }
         return (reader.historyEntries.map(ClipboardItem.image) + clips.clips.map(ClipboardItem.clip))
             .filter { $0.pin == nil && $0.date < start }
     }
 
+    /// Each store decides under its lock which of its items are old, as another running copy may have pinned one, or the user
+    /// copied one again, since the lists were read. The pictures in `pinned` stay.
     @MainActor
-    func removeOldItems(from reader: PanelModel, _ clips: ClipHistory) async {
-        let old = oldItems(in: reader, clips)
-        let pictures = Set(old.filter(\.isImage).map(\.id)), others = Set(old.map(\.id)).subtracting(pictures)
-        if !others.isEmpty { clips.remove(others) }
-        await reader.removeImages(pictures)
+    func removeOldItems(from reader: PanelModel, _ clips: ClipHistory, keeping pinned: Set<UUID> = []) async {
+        guard let start else { return }
+        clips.removeOld(before: start)
+        await reader.removeOldImages(before: start, keeping: pinned)
     }
 }

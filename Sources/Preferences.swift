@@ -33,6 +33,12 @@ final class Preferences {
     var startsWithNewestPicture: Bool { didSet { defaults.set(startsWithNewestPicture, forKey: "startsWithNewestPicture") } }
     /// How many texts, links, colours and files to keep. Pinned ones are kept on top of these.
     var textLimit: Int { didSet { defaults.set(textLimit, forKey: "textLimit") } }
+    /// How long the user last chose to keep items, also in another running copy of Inkpluck. The choice beside the images
+    /// counts. When 1.0.0 or a repair has dropped it there, Settings says so.
+    var chosenKeepTime: KeepTime? {
+        get { (defaults.object(forKey: "chosenKeepTime") as? String).flatMap(KeepTime.init(rawValue:)) }
+        set { defaults.set(newValue?.rawValue, forKey: "chosenKeepTime") }
+    }
     /// Bundle identifiers.
     var excludedApps: [String] { didSet { defaults.set(excludedApps, forKey: "excludedApps") } }
 

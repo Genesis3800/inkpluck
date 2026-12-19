@@ -192,6 +192,8 @@ final class PanelModel {
 
     var imageLimit: Int { history?.limit ?? 20 }
     var keepTime: KeepTime { history?.keepTime ?? .forever }
+    /// False until the user chooses, and once 1.0.0 or a repair has dropped the choice.
+    var hasKeepTime: Bool { history?.keepTime != nil }
     var storageBytes: Int64? {
         guard let history, history.isReady else { return nil }
         return history.usedBytes + history.search.storageBytes
@@ -221,7 +223,11 @@ final class PanelModel {
         defer { isChangingHistory = false }
         settingsError = nil
         do { try await history.setPaused(!enabled, until: end) }
-        catch { settingsError = "Couldn’t pause or resume saving copies. \(error.localizedDescription)" }
+        catch {
+            settingsError = "Couldn’t pause or resume saving copies. \(error.localizedDescription)"
+            // Pause is chosen in the clipboard window, so the failure is told there too.
+            if !enabled { history.report("Couldn’t pause saving copies. \(error.localizedDescription)", from: .pause) }
+        }
     }
 
     func setKeepTime(_ time: KeepTime) async {
@@ -1321,6 +1327,16 @@ extension PanelModel {
         } catch {
             history.report("Couldn’t delete from history. \(error.localizedDescription)")
         }
+    }
+
+    /// Removes the images that aren't pinned and were last copied before `cutoff`, as the index has them. The list tells whether
+    /// there is anything to remove. What it shows as pinned stays too, and so do the images in `pinned`.
+    func removeOldImages(before cutoff: Date, keeping pinned: Set<UUID>) async {
+        guard let history, historyEntries.contains(where: { $0.pin == nil && $0.date < cutoff }) else { return }
+        // 1.0.0 drops every pin in the index when it saves something. It may do that while this copy still saves a new picture.
+        let kept = pinned.union(historyEntries.filter { $0.pin != nil }.map(\.id))
+        do { _ = try await history.apply(history.plan(.expire(before: cutoff, keeping: kept))) }
+        catch { history.report("Couldn’t delete from history. \(error.localizedDescription)") }
     }
 
     func checkClipboard() { history?.checkClipboard() }

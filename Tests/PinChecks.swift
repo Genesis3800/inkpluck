@@ -15,7 +15,10 @@ enum PinChecks {
         try await checkRemoval(directory.appending(path: "remove"))
         try await checkReports(directory.appending(path: "reports"))
         try checkMonitor(directory.appending(path: "files"))
+        try checkNoticedTimes()
+        try await checkPolling()
         try checkExcludedApps()
+        try checkAnnouncedApps()
         try checkSources()
         try await checkSavedSources(directory.appending(path: "sources"))
         try await checkPausesAndRestarts(directory.appending(path: "collect"))
@@ -25,6 +28,10 @@ enum PinChecks {
         try await checkTwoRunningCopies(directory.appending(path: "two-copies"))
         try await checkPausesWithAnEnd(directory.appending(path: "pause-ends"))
         try await checkPausesAcrossLaunches(directory.appending(path: "pause-launches"))
+        try await checkCopiesAroundTheEnd(directory.appending(path: "pause-around"))
+        try checkJudgingCopies(directory.appending(path: "pause-numbers"))
+        try await checkEndsElsewhere(directory.appending(path: "pause-elsewhere"))
+        try await checkSlowCopies(directory.appending(path: "pause-slow"))
         try await checkUnreadableFiles(directory.appending(path: "unreadable"))
     }
 
@@ -201,7 +208,7 @@ enum PinChecks {
     }
 
     /// The index as Inkpluck 1.0.0 reads and writes it.
-    private struct OldIndex: Codable {
+    struct OldIndex: Codable {
         struct Record: Codable {
             let id: UUID
             var date: Date
@@ -250,6 +257,10 @@ enum PinChecks {
         try check(store.settings().keepTime == .forever, "A choice of a later version can be read, and keeps everything")
         try store.setPin(4, for: ids[0])
         try check((try await store.snapshot()).entries.map(\.pin) == [nil, nil, 4], "Pictures from an old index can be pinned")
+        try store.setKeepTime(.week, keeping: [ids[0]: 1, ids[1]: -1, UUID(): 2])
+        let pins = try await store.snapshot().entries.map(\.pin)
+        try check(pins == [nil, -1, 4] && store.settings().keepTime == .week,
+                  "With a new time the pins that the list shows come back, and one that is on disk stays in its place")
     }
 
     private static func checkOldLimit(_ directory: URL) async throws {
@@ -451,27 +462,37 @@ enum PinChecks {
         var reads = 0
         var isExcluded = false
         var front: CopySource? = "com.apple.Safari"
+        /// Takes over from the two above, as in the app.
+        var frontApp: FrontApp?
         private(set) var sources: [CopySource?] = []
+        /// When each delivered text and picture was first seen.
+        private(set) var noticed: [Date] = []
         var whileReading: () -> Void = {}
         private(set) var monitor: ClipboardMonitor!
 
         init() {
-            monitor = ClipboardMonitor(pasteboard: board, onImage: { [unowned self] _, _, source in
+            monitor = ClipboardMonitor(pasteboard: board, onImage: { [unowned self] _, _, source, date in
                 events.append("picture")
                 sources.append(source)
+                noticed.append(date)
             }, onCopy: { _ in },
                                        onAccessChange: { _ in }, captureClip: { [unowned self] board in
                 reads += 1
                 defer { whileReading() }
                 let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
                 return files.isEmpty ? texts(board) : .files(files)
-            }, onClip: { [unowned self] clip, source in
+            }, onClip: { [unowned self] clip, source, _, date in
                 sources.append(source)
+                noticed.append(date)
                 switch clip {
                 case .text(let text, _, _): events.append(text)
                 case .files(let files): events.append("\(files.count) files")
                 }
-            }, currentSource: { [unowned self] in front }, isExcluded: { [unowned self] in isExcluded })
+            }, currentSource: { [unowned self] in
+                frontApp.map { $0.identifier.map(CopySource.init(rawValue:)) } ?? front
+            }, isExcluded: { [unowned self] in
+                frontApp?.isOne(of: Preferences.usualExcludedApps) ?? isExcluded
+            })
         }
 
         /// Checks the clipboard now and returns what that delivered.
@@ -550,12 +571,51 @@ enum PinChecks {
         try check(suspended.isEmpty && collector.check() == ["during an update"], "A text copied during an update is delivered afterwards")
     }
 
+    /// An app can claim the clipboard before its copy is on it, and then take a while to hand it over.
+    private static func checkNoticedTimes() throws {
+        let collector = Collector()
+        let board = collector.board
+        defer { board.releaseGlobally() }
+        let start = Date.now
+        board.clearContents()
+        _ = collector.check()
+        let seen = Date.now
+        board.setString("caption", forType: .string)
+        board.setData(try ReadingStage.picture(number: 1), forType: .png)
+        try check(collector.check() == ["caption", "picture"] && collector.noticed.count == 2 && collector.noticed.allSatisfy { (start...seen).contains($0) },
+                  "A text and a picture come with the time when their copy was first seen, not when it could be read")
+    }
+
     private final class MarkingProvider: NSObject, NSPasteboardItemDataProvider {
         func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
             pasteboard?.addTypes([concealed], owner: nil)
             pasteboard?.setData(Data(), forType: concealed)
             item.setString("secret", forType: type)
         }
+    }
+
+    /// The monitor's own timer. The other checks look at the clipboard when they need to.
+    private static func checkPolling() async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        var checks = 0
+        var monitor: ClipboardMonitor? = ClipboardMonitor(pasteboard: board, onImage: { _, _, _, _ in }, onCopy: { _ in }, onAccessChange: { _ in },
+                                                          isExcluded: { checks += 1; return false })
+        let start = ContinuousClock.now
+        monitor?.start()
+        try await waitUntil("five checks") { checks >= 5 }
+        try check(.now - start >= .milliseconds(790), "The clipboard is checked again and again, but no more than five times a second")
+        monitor?.stop()
+        checks = 0
+        try await ReadingChecks.settle(0.5)
+        try check(checks == 0, "A stopped monitor doesn't check it any more")
+        monitor?.start()
+        try await waitUntil("two more checks") { checks >= 2 }
+        weak let released = monitor
+        monitor = nil
+        checks = 0
+        try await ReadingChecks.settle(0.5)
+        try check(released == nil && checks == 0, "It can start again, and it also ends when nothing holds on to it")
     }
 
     private static func checkExcludedApps() throws {
@@ -599,6 +659,71 @@ enum PinChecks {
         try check(suspended.isEmpty && collector.check().isEmpty, "A copy from an excluded app during an update stays out afterwards")
     }
 
+    /// What macOS sends along when it announces an app.
+    private final class AnnouncedApp: NSRunningApplication, @unchecked Sendable {
+        private let id: String
+        override var bundleIdentifier: String? { id }
+
+        init(_ id: String) {
+            self.id = id
+            super.init()
+        }
+    }
+
+    /// macOS announces an app a moment after it came to the front, so an announcement can arrive after a check or after the copy.
+    private static func checkAnnouncedApps() throws {
+        let safari = "com.apple.Safari", passwords = "com.apple.Passwords"
+        let collector = Collector(), center = NotificationCenter()
+        let board = collector.board
+        defer { board.releaseGlobally() }
+        var front = safari, asked = 0
+        collector.frontApp = FrontApp(pasteboard: board, announcements: center) { asked += 1; return front }
+        func announce(_ id: String) {
+            center.post(name: NSWorkspace.didActivateApplicationNotification, object: nil,
+                        userInfo: [NSWorkspace.applicationUserInfoKey: AnnouncedApp(id)])
+        }
+        _ = collector.check()
+        front = passwords
+        _ = collector.check()
+        copyText("secret before any announcement", to: board)
+        front = safari
+        try check(collector.check().isEmpty, "Until macOS has announced an app, every check asks which one is in front")
+
+        announce(safari)
+        _ = collector.check()
+        asked = 0
+        for _ in 1...5 { _ = collector.check() }
+        let between = asked
+        copyText("ordinary", to: board)
+        try check(collector.check() == ["ordinary"] && between == 0 && asked == 1, "After that, only a check that finds a new copy asks")
+        announce("com.apple.mail")
+        _ = collector.check()
+        copyText("from a mail", to: board)
+        try check(collector.check() == ["from a mail"] && collector.sources.last == "com.apple.mail" && asked == 2,
+                  "In between, the announced app counts")
+
+        front = passwords
+        copyText("secret right after switching apps", to: board)
+        try check(collector.check().isEmpty, "A copy stays out if an excluded app is in front, also before that is announced")
+        announce(passwords)
+        _ = collector.check()
+        copyText("secret right before switching apps", to: board)
+        front = safari
+        try check(collector.check().isEmpty, "It stays out if an excluded app was announced and has just been left")
+        announce(safari)
+        _ = collector.check()
+        front = passwords
+        _ = collector.check()
+        announce(passwords)
+        copyText("secret around a late announcement", to: board)
+        front = safari
+        announce(safari)
+        try check(collector.check().isEmpty && collector.check().isEmpty && collector.reads == 2,
+                  "It stays out if an excluded app was announced only after the last check and has been left since")
+        copyText("ordinary again", to: board)
+        try check(collector.check() == ["ordinary again"], "The next copy from another app is delivered")
+    }
+
     private static func checkSources() throws {
         let collector = Collector()
         let board = collector.board
@@ -627,11 +752,19 @@ enum PinChecks {
         private(set) var texts: [String] = []
         private(set) var files: [String] = []
         private(set) var sources: [CopySource?] = []
+        /// When the last text or files arrived.
+        private(set) var arrival = Date.distantPast
         var isExcluded = false
+        /// Until then, the app that copied doesn't hand anything over. Inkpluck waits for it on the main thread.
+        var slowUntil = Date.distantPast
 
         func connect(_ model: PanelModel) {
-            model.captureClip = ClipImport.capture(from:)
+            model.captureClip = { [unowned self] board in
+                Thread.sleep(until: slowUntil)
+                return ClipImport.capture(from: board)
+            }
             model.onClip = { [unowned self] clip, source in
+                arrival = .now
                 sources.append(source)
                 switch clip {
                 case .text(let text, _, _): texts.append(text)
@@ -845,7 +978,8 @@ enum PinChecks {
         copyText("during the pause", to: board)
         try await ReadingChecks.settle(end.timeIntervalSinceNow + 0.3)
         copyText("right after it", to: board)
-        try await waitUntil("a text") { !app.texts.isEmpty }
+        board.setData(try ReadingStage.picture(number: 1), forType: .png)
+        try await waitUntil("a text and a picture") { !app.texts.isEmpty && model.historyEntries.count == 1 }
         try check(app.texts == ["right after it"] && model.automaticCollection && model.pausedUntil == nil && !store.settings().isPaused,
                   "It ends by itself and on time, also on disk. What was copied during it stays out, and the next copy is saved")
 
@@ -883,7 +1017,7 @@ enum PinChecks {
         try check(!relaunched.automaticCollection && relaunched.pausedUntil == end && second.texts.isEmpty,
                   "A pause goes on after a relaunch, with the same end")
         await relaunched.finishHistory()
-        try await waitUntil("the end", timeout: .seconds(4)) { end.map { $0 < .now } == true }
+        try await waitUntil("the end", timeout: .seconds(4)) { end.map { $0 + HistorySettings.lateNotice < .now } == true }
         copyText("after the pause", to: board)
         try await waitUntil("the text after the pause") { second.texts == ["after the pause"] }
         try check(true, "It also ends for another running copy, when the one that was paused has quit")
@@ -900,10 +1034,236 @@ enum PinChecks {
         try check(late.historyEntries.count == 1, "The next one is saved")
         await late.finishHistory()
 
-        _ = try store.setPaused(true, until: .now - 1, clipboard: HistoryClipboardVersion(board))
-        let isOver = try !store.settings().refusesCopies
+        _ = try store.setPaused(true, until: .now - 2, clipboard: HistoryClipboardVersion(board))
+        let isOver = try !store.settings().refuses(HistoryClipboardVersion(board), noticedAt: .now)
         try OldIndex.visit(directory.appending(path: "index.json"))
-        try check(isOver && store.settings().refusesCopies, "After a visit to 1.0.0 a pause lasts until the user resumes")
+        try check(isOver && store.settings().refuses(HistoryClipboardVersion(board), noticedAt: .now),
+                  "After a visit to 1.0.0 a pause lasts until the user resumes")
+    }
+
+    /// Another running copy can notice a copy just after a pause ran out, or notice it during the pause but save it only after that.
+    private static func checkCopiesAroundTheEnd(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let store = HistoryStore(directory: directory.appending(path: "store"))
+        func copied() -> HistoryClipboardVersion {
+            board.clearContents()
+            return HistoryClipboardVersion(board)
+        }
+        func saves(_ number: Int, _ copy: HistoryClipboardVersion, noticedAt date: Date) async throws -> Bool {
+            let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: number)))
+            return try await store.insert(pixels, at: date, automaticClipboard: copy) != nil
+        }
+        let end = Date.now - 2
+        _ = try store.setPaused(true, until: end, clipboard: copied())
+        let during = copied(), last = copied()
+        // The running copy that was paused has quit.
+        let quit = [try await saves(1, during, noticedAt: end - 0.1), try await saves(2, last, noticedAt: end + 0.5)]
+        _ = try store.setPaused(false, clipboard: copied())
+        let resumed = [try await saves(3, during, noticedAt: end - 0.1), try await saves(4, last, noticedAt: end + 0.5)]
+        let next = try await saves(5, copied(), noticedAt: end + 0.5), later = try await saves(6, last, noticedAt: end + 1.5)
+        try check(!quit.contains(true) && !resumed.contains(true) && next && later,
+                  "A picture copied during a pause that ran out stays out however late it is saved, also if it was noticed right after the end. " +
+                  "One copied once the pause was ended is saved at once, and after a second every one is")
+        _ = try store.setPaused(true, until: .now + 60, clipboard: copied())
+        _ = try store.setPaused(false, clipboard: copied())
+        try check(try await saves(7, copied(), noticedAt: .now), "When the user ends a pause, the next picture is saved at once")
+
+        let shared = directory.appending(path: "shared")
+        let first = Connection(), second = Connection()
+        let paused = try await first.launch(shared, board), other = try await second.launch(shared, board)
+        let damaged = directory.appending(path: "Paper birds.png"), good = directory.appending(path: "Harbour.png")
+        try Data("damaged".utf8).write(to: damaged)
+        try ReadingStage.picture(number: 7).write(to: good)
+        let runsOut = Date.now + 1.5
+        await paused.setAutomaticCollection(false, pausedUntil: runsOut)
+        // Until well after the end something holds the history's lock, as a long change in a third running copy does. Only then can
+        // the other one save the picture, and look at the pause for the text and the file.
+        let held = EventList()
+        Thread.detachNewThread {
+            guard let lock = try? HeldLock(shared.appending(path: ".lock")) else { return }
+            held.add("held")
+            Thread.sleep(until: runsOut + HistorySettings.lateNotice + 0.2)
+            lock.release()
+        }
+        try await waitUntil("the lock") { held.all == ["held"] }
+        board.clearContents()
+        board.writeObjects([damaged, good] as [NSURL])
+        try await ReadingChecks.settle(0.5)
+        copyText("during the pause", to: board)
+        try await waitUntil("the end") { paused.automaticCollection }
+        try await ReadingChecks.settle(0.5)
+        try check(second.texts.isEmpty && second.files.isEmpty && other.historyEntries.isEmpty,
+                  "Another running copy saves no text, picture or file that it noticed during a pause and could only look at well after it")
+        copyText("after the pause", to: board)
+        try await waitUntil("the text after the pause") { first.texts == ["after the pause"] && second.texts == ["after the pause"] }
+        try check(true, "Both running copies save the next text")
+
+        /// This keeps the main thread until the text is copied, so the pause can't be ended before that.
+        func copyLast(at date: Date) {
+            Thread.sleep(until: date)
+            copyText("in the last moment", to: board)
+        }
+        for (number, bothKnow) in [false, true].enumerated() {
+            let soon = Date.now + 0.5
+            await paused.setAutomaticCollection(false, pausedUntil: soon)
+            if bothKnow { _ = await other.refreshHistory() }
+            copyLast(at: soon)
+            try await waitUntil("end \(number)") { paused.automaticCollection && other.automaticCollection }
+            try await ReadingChecks.settle(0.3)
+            copyText("right after end \(number)", to: board)
+            try await waitUntil("the text right after it") { [first, second].allSatisfy { $0.texts.last == "right after end \(number)" } }
+        }
+        try check([first, second].allSatisfy { $0.texts == ["after the pause", "right after end 0", "right after end 1"] },
+                  "A text from a pause's last moment stays out, and one from right after the end is saved at once, also if both know the end")
+        await paused.finishHistory()
+        await other.finishHistory()
+    }
+
+    /// What a copy's number and time tell about a pause that ran out, and which pause a running copy may end.
+    private static func checkJudgingCopies(_ directory: URL) throws {
+        let store = HistoryStore(directory: directory)
+        func copy(_ version: Int, boot: String = "today") -> HistoryClipboardVersion {
+            HistoryClipboardVersion(board: "fixture", boot: boot, version: version)
+        }
+        let end = Date.now - 0.1
+        _ = try store.setPaused(true, until: end, clipboard: copy(100))
+        _ = try store.setPaused(false, ifOverBy: .now, clipboard: copy(110))
+        func refuses(_ copy: HistoryClipboardVersion, noticedAt date: Date) throws -> Bool { try store.settings().refuses(copy, noticedAt: date) }
+        try check(refuses(copy(110), noticedAt: end + 0.5) && !refuses(copy(111), noticedAt: end + 0.5) && refuses(copy(111), noticedAt: end - 0.1),
+                  "Right after a pause, the clipboard's number tells which copies were made after it. One noticed before the end never was")
+        try check(refuses(copy(111, boot: "yesterday"), noticedAt: end + 0.5) && !refuses(copy(5), noticedAt: end + 1.5),
+                  "Numbers from another start of the Mac tell nothing, and after logging in again a low one stays out for no longer than a second")
+        let isLeftOut = try refuses(copy(110), noticedAt: end + 60)
+        try store.ignore(nil)
+        try check(isLeftOut && !refuses(copy(110), noticedAt: end + 60),
+                  "What was on the clipboard at the end stays out however late it is noticed, but not a copy that gets its number after logging in again")
+        // Another running copy gets round to a copy from an excluded app, which it noticed during the pause.
+        try store.ignore(copy(105))
+        try check(refuses(copy(106), noticedAt: end + 0.5), "An older number that another running copy saves late lets nothing from the pause through")
+        var settings = HistorySettings()
+        settings.pauseRanOut = .now + 600
+        try check(!settings.refuses(copy(1), noticedAt: .now), "If the clock was set back to before a pause's end, copies are saved")
+
+        // What the user may have done in another running copy by the time that a pause runs out in this one.
+        var isLeftAlone = true
+        for (isPaused, until) in [(true, .now + 60), (true, nil), (false, nil)] as [(Bool, Date?)] {
+            _ = try store.setPaused(isPaused, until: until, clipboard: copy(200))
+            for settings in [try store.setPaused(false, ifOverBy: .now, clipboard: copy(210)), try store.settings()] {
+                isLeftAlone = isLeftAlone && settings.isPaused == isPaused && settings.pausedUntil == until && settings.ignoredClipboard == copy(200)
+            }
+        }
+        _ = try store.setPaused(true, until: end, clipboard: copy(300))
+        let early = try store.setPaused(false, ifOverBy: end - 1, clipboard: copy(310))
+        let over = try store.setPaused(false, ifOverBy: .now, clipboard: copy(320))
+        try check(isLeftAlone && early.isPaused && !over.isPaused && over.pauseRanOut == end && over.clipboardAfterPause == copy(320),
+                  "The end of a pause ends the one on disk only if that was over by then too, and otherwise changes nothing")
+    }
+
+    /// Two running copies know the same end, and the user goes on in the first one.
+    private static func checkEndsElsewhere(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let first = Connection(), second = Connection(), store = HistoryStore(directory: directory)
+        let model = try await first.launch(directory, board), other = try await second.launch(directory, board)
+        func pauseBoth() async throws -> Date {
+            let end = Date.now + 1.5
+            await model.setAutomaticCollection(false, pausedUntil: end)
+            guard await other.refreshHistory(), other.pausedUntil == end else { throw CheckFailure("The other running copy doesn't know the end.") }
+            return end
+        }
+        var end = try await pauseBoth()
+        let later = end + 600
+        await model.setAutomaticCollection(true)
+        await model.setAutomaticCollection(false, pausedUntil: later)
+        try await ReadingChecks.settle(end.timeIntervalSinceNow + 0.5)
+        copyText("during the pause", to: board)
+        try await ReadingChecks.settle(0.5)
+        let settings = try store.settings()
+        try check(settings.isPaused && settings.pausedUntil == later && other.pausedUntil == later && first.texts.isEmpty && second.texts.isEmpty,
+                  "When its own pause runs out, a running copy goes on with the one that the user has chosen in another since")
+
+        end = try await pauseBoth()
+        await model.setAutomaticCollection(true)
+        copyText("after resuming", to: board)
+        try await waitUntil("the text after resuming") { first.texts == ["after resuming"] }
+        try await ReadingChecks.settle(end.timeIntervalSinceNow + 0.5)
+        let resumed = other.automaticCollection
+        _ = await other.refreshHistory()
+        try await ReadingChecks.settle(0.5)
+        try check(resumed && second.texts.isEmpty,
+                  "If the user has resumed there, it resumes too. A text copied before that isn't saved again, as it may have been deleted since")
+        copyText("later", to: board)
+        try await waitUntil("a later text") { first.texts.last == "later" && second.texts.last == "later" }
+        try check(second.texts == ["later"], "The next one is saved")
+
+        // Now the other running copy only finds out when it reads the history again, which is the only way without an end.
+        for until in [nil, Date.now + 600] {
+            let saved = second.texts
+            await model.setAutomaticCollection(false, pausedUntil: until)
+            _ = await other.refreshHistory()
+            let isPaused = !other.automaticCollection
+            await model.setAutomaticCollection(true)
+            copyText("deleted since", to: board)
+            try await waitUntil("the text after resuming") { first.texts.last == "deleted since" }
+            // The second time, the number on disk would let it through.
+            for _ in 1...2 { _ = await other.refreshHistory() }
+            try await ReadingChecks.settle(0.5)
+            copyText("later", to: board)
+            try await waitUntil("a later text") { [first, second].allSatisfy { $0.texts.last == "later" && $0.texts.count > saved.count } }
+            try check(isPaused && other.automaticCollection && second.texts == saved + ["later"],
+                      "Once it learns from the disk that a pause \(until == nil ? "without" : "with") an end is over, " +
+                      "what is on the clipboard then stays out for good, and the next text is saved")
+        }
+        await model.finishHistory()
+        await other.finishHistory()
+    }
+
+    /// A running copy that hasn't heard of a pause notices a copy during it, and the app that copied hands it over only well after
+    /// the end. The running copy that was paused has quit.
+    private static func checkSlowCopies(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let shared = directory.appending(path: "shared"), store = HistoryStore(directory: shared)
+        let app = Connection()
+        let model = try await app.launch(shared, board)
+        let damaged = directory.appending(path: "Paper birds.png"), good = directory.appending(path: "Harbour.png")
+        try Data("damaged".utf8).write(to: damaged)
+        try ReadingStage.picture(number: 1).write(to: good)
+        func copyCaptionedPicture(_ number: Int) throws {
+            board.clearContents()
+            board.setString("caption", forType: .string)
+            board.setData(try ReadingStage.picture(number: number), forType: .png)
+        }
+        let copies: [() throws -> Void] = [{ try copyCaptionedPicture(2) }, { board.clearContents(); board.writeObjects([damaged, good] as [NSURL]) }]
+        for copy in copies {
+            let runsOut = Date.now + 0.5
+            _ = try store.setPaused(true, until: runsOut, clipboard: HistoryClipboardVersion(board))
+            app.slowUntil = runsOut + HistorySettings.lateNotice + 0.1
+            try copy()
+            try await ReadingChecks.settle(app.slowUntil.timeIntervalSinceNow + 0.5)
+        }
+        try check(app.texts.isEmpty && app.files.isEmpty && model.historyEntries.isEmpty,
+                  "No text, picture or file is saved that was noticed during a pause and could only be read well after it")
+        for copy in copies {
+            _ = try store.setPaused(true, clipboard: HistoryClipboardVersion(board))
+            app.slowUntil = .now + 1
+            try copy()
+            let copied = HistoryClipboardVersion(board)
+            Thread.detachNewThread {
+                Thread.sleep(forTimeInterval: 0.5)
+                _ = try? store.setPaused(false, clipboard: copied)
+            }
+            try await waitUntil("the user resuming") { (try? store.settings().isPaused) == false }
+            try await ReadingChecks.settle(app.slowUntil.timeIntervalSinceNow + 0.5)
+        }
+        try check(app.texts.isEmpty && app.files.isEmpty && model.historyEntries.isEmpty,
+                  "Nor one that the app hands over only after the user has resumed in the other running copy")
+        app.slowUntil = .now + 0.5
+        try copyCaptionedPicture(3)
+        try await waitUntil("a text and a picture") { !app.texts.isEmpty && model.historyEntries.count == 1 }
+        try check(model.historyEntries[0].date > app.arrival, "A slow copy from after it is saved, its picture above its text in the list")
+        await model.finishHistory()
     }
 
     private static func checkUnreadableFiles(_ directory: URL) async throws {
@@ -937,6 +1297,17 @@ enum PinChecks {
         let restarted = try await next.launch(history, board)
         try check(next.files.isEmpty && restarted.historyEntries.count == 1,
                   "None of them comes back as a file at the next launch, also not a picture whose file has been deleted since")
+
+        /// The main thread gets to the file only after the picture has been deleted.
+        func beBusy() { Thread.sleep(forTimeInterval: 0.3) }
+        board.clearContents()
+        board.writeObjects([damaged as NSURL])
+        let deletion = Task.immediate { await restarted.removeImages([restarted.historyEntries[0].id]) }
+        beBusy()
+        await deletion.value
+        try await ReadingChecks.settle(0.3)
+        try check(next.files == ["Paper birds.png"] && restarted.historyEntries.isEmpty,
+                  "A copied picture file that can't be read is also kept when a picture is deleted right after")
         await restarted.finishHistory()
     }
 }

@@ -15,6 +15,8 @@ enum ClipChecks {
         try checkRepeatedCopies(directory: directory.appending(path: "repeated"))
         try checkLimits(directory: directory.appending(path: "limits"))
         try checkDamage(directory: directory.appending(path: "damage"))
+        try await checkDamagedRows(directory: directory.appending(path: "rows"))
+        try checkLaterVersion(directory: directory.appending(path: "later"))
         try await checkSharedFolder(directory: directory.appending(path: "shared"))
         try await checkSearch(directory: directory.appending(path: "search"))
         try await checkLargeText(directory: directory.appending(path: "large"))
@@ -286,6 +288,9 @@ enum ClipChecks {
         try check(saved.title.hasPrefix("Can we move Thursday’s review to 3:30? 👨‍👩‍👧 word word") && saved.title.count == 301 && saved.title.hasSuffix("…"),
                   "The title is the start of the text on one line, without control characters")
         try check(second.text(of: saved.id) == text, "The whole text is kept as it was copied")
+        let read = (await second.loadText(of: saved.id), await second.loadText(of: pinned), await second.loadText(of: UUID()))
+        try check(read.0 == text && read.1 == "inkpluck.app" && read.2 == nil,
+                  "A search reads the same texts, and nothing for a clip that is gone")
         try check(try mode(directory) == 0o700 && names(in: directory, prefix: "").allSatisfy { try mode(directory.appending(path: $0)) == 0o600 },
                   "Only the user can read the folder and its files")
 
@@ -393,8 +398,10 @@ enum ClipChecks {
         try Data("damaged".utf8).write(to: index)
         try Data("damaged".utf8).write(to: file(before[1]))
         let rebuilt = history(directory)
-        try check(rebuilt.clips == clips.clips.filter { $0.id != before[1].id } && rebuilt.notice == nil,
-                  "With a damaged clip beside it, only that clip is lost")
+        try check(rebuilt.clips == clips.clips.filter { $0.id != before[1].id } && rebuilt.notice == nil &&
+                  (try? Data(contentsOf: file(before[1]))) == Data("damaged".utf8),
+                  "With a damaged clip beside it, only that clip is lost, and its file stays")
+        try FileManager.default.removeItem(at: file(before[1]))
 
         // What a crash leaves behind: a clip that never reached the index, and half-written files.
         let leftover = directory.appending(path: "clip-\(UUID().uuidString).json")
@@ -434,6 +441,144 @@ enum ClipChecks {
         let failing = history(blocked)
         failing.add(.text("Crossing 6"), at: date(6), limit: 200)
         try check(failing.clips.isEmpty && failing.notice?.hasPrefix("Couldn’t save what you copied.") == true, "A copy that can't be saved says so")
+    }
+
+    private static func json(_ url: URL) throws -> [String: Any] {
+        try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] ?? [:]
+    }
+
+    private static func rows(in folder: URL) throws -> [[String: Any]] {
+        try json(folder.appending(path: "index.json"))["rows"] as? [[String: Any]] ?? []
+    }
+
+    private static func save(_ rows: [[String: Any]], in folder: URL) throws {
+        try JSONSerialization.data(withJSONObject: ["rows": rows]).write(to: folder.appending(path: "index.json"))
+    }
+
+    /// A row, or a clip's file, with another value in its clip.
+    private static func changing(_ key: String, to value: Any?, in saved: [String: Any]) -> [String: Any] {
+        var saved = saved, clip = saved["clip"] as? [String: Any] ?? [:]
+        clip[key] = value
+        saved["clip"] = clip
+        return saved
+    }
+
+    /// The clips' own files are fine here, so no clip may go, whatever happened to the rows of the index.
+    private static func checkDamagedRows(directory: URL) async throws {
+        typealias Change = (inout [[String: Any]]) -> Void
+        struct Folder { let url: URL, clips: [Clip], rows: [[String: Any]] }
+        let texts = [3, 2, 1].map { "Crossing \($0)\nby boat" }
+        /// Three clips, the middle one pinned, whose rows are then changed.
+        func folder(_ name: String, _ change: Change) throws -> Folder {
+            let url = directory.appending(path: name), clips = history(url)
+            for (number, text) in texts.reversed().enumerated() { clips.add(.text(text), at: date(Double(number)), limit: 200) }
+            clips.setPin(0, for: clips.clips[1].id)
+            let saved = try rows(in: url)
+            var changed = saved
+            change(&changed)
+            try save(changed, in: url)
+            return Folder(url: url, clips: clips.clips, rows: saved)
+        }
+        /// Whether a launch finds every clip as it was, with its text, and leaves the index as it was too.
+        func isWhole(_ folder: Folder) throws -> Bool {
+            let now = history(folder.url)
+            return try now.clips == folder.clips && now.notice == nil && now.clips.compactMap { now.text(of: $0.id) } == texts &&
+                names(in: folder.url, prefix: "clip-").count == 3 && (rows(in: folder.url) as NSArray).isEqual(to: folder.rows)
+        }
+        let changes: [(String, Change)] = [
+            ("a date that is a word", { $0[1] = changing("date", to: "yesterday", in: $0[1]) }),
+            ("a kind that its file doesn't have", { $0[1] = changing("kind", to: "snippet", in: $0[1]) }),
+            ("no title", { $0[1] = changing("title", to: nil, in: $0[1]) }),
+            ("no size", { $0[1]["storedBytes"] = nil }),
+            ("a damaged id", { $0[1] = changing("id", to: "G4D", in: $0[1]) }),
+            ("another id", { $0[1] = changing("id", to: UUID().uuidString, in: $0[1]) }),
+            ("no id", { $0[1] = changing("id", to: nil, in: $0[1]) }),
+            ("nothing in it", { $0[1] = [:] }),
+            ("a damaged row beside the good one", { $0.append(changing("date", to: "yesterday", in: $0[1])) }),
+            ("two damaged rows", { $0[1]["storedBytes"] = nil; $0.append($0[1]) }),
+            ("all sizes under another name", { for row in $0.indices { $0[row]["bytes"] = $0[row].removeValue(forKey: "storedBytes") } }),
+            ("all rows in another shape", { $0 = $0.compactMap { $0["clip"] as? [String: Any] } })
+        ]
+        let folders = try changes.map { wrong, change in (wrong, try folder(UUID().uuidString, change)) }
+        for launch in ["first", "next"] {
+            let lost = try folders.filter { try !isWhole($1) }.map(\.0)
+            try check(lost.isEmpty, "Whatever is wrong with a row, the \(launch) launch has its clip in its place, with its pin and its text" + listed(lost))
+        }
+
+        for (wrong, change) in changes where ["no size", "another id"].contains(wrong) {
+            let stuck = try folder("stuck with \(wrong)", change), index = stuck.url.appending(path: "index.json")
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: index.path)
+            let notice = history(stuck.url).notice
+            try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: index.path)
+            try check(notice?.hasPrefix("Couldn’t open the saved copies.") == true && isWhole(stuck),
+                      "With \(wrong), a repair that can't be saved costs no text either, and the next launch makes it")
+        }
+
+        // A search reads the index on a thread with a small stack.
+        for (kind, nest) in [("lists", { [$0] }), ("objects", { ["a": $0] })] as [(String, (Any) -> Any)] {
+            let levels = (1...400).reduce(1 as Any) { level, _ in nest(level) }
+            let nested = try folder(kind) { $0[1] = changing("date", to: levels, in: $0[1]) }
+            let found = await ClipStore(directory: nested.url).matches("by boat")
+            try check(found == Set(nested.clips.map(\.id)) && isWhole(nested), "400 \(kind) inside each other in a row don't crash a search")
+        }
+    }
+
+    private static func checkLaterVersion(directory: URL) throws {
+        let clips = history(directory)
+        for number in 1...3 { clips.add(.text("Crossing \(number)"), at: date(Double(number)), limit: 200) }
+        let later = clips.clips[1].id
+        clips.setPin(0, for: later)
+        let index = directory.appending(path: "index.json"), file = directory.appending(path: "clip-\(later.uuidString).json")
+        let readable = try Data(contentsOf: file)
+        let contents = try JSONSerialization.data(withJSONObject: changing("kind", to: "snippet", in: json(file)))
+        func isLater(_ row: [String: Any]) -> Bool { (row["clip"] as? [String: Any])?["id"] as? String == later.uuidString }
+        /// Saves the clip as a later version with a new kind of clip does.
+        func makeSnippet() throws {
+            try contents.write(to: file)
+            try save(rows(in: directory).map { isLater($0) ? changing("kind", to: "snippet", in: $0) : $0 }, in: directory)
+        }
+        try makeSnippet()
+        let row = try rows(in: directory).first(where: isLater) ?? [:]
+        func isKept() -> Bool { (try? Data(contentsOf: file)) == contents }
+
+        let older = history(directory)
+        try check(older.clips.map(\.title) == ["Crossing 3", "Crossing 1"] && older.notice == nil && isKept() &&
+                  older.hasUnreadable && !clips.hasUnreadable,
+                  "A clip of a kind that only a later version knows isn't shown, but its file stays, and the history says that there is more")
+        older.add(.text("Crossing 4"), at: date(4), limit: 200)
+        older.remove([older.clips[1].id])
+        let kept = try rows(in: directory)
+        try check(kept.count == 3 && (kept[1] as NSDictionary).isEqual(to: row) && isKept(),
+                  "Its row stays as it was too, in its place, while other clips come and go")
+        try save(kept.map { isLater($0) ? $0 : changing("id", to: UUID().uuidString, in: $0) }, in: directory)
+        try check(history(directory).clips == older.clips && (rows(in: directory) as NSArray).isEqual(to: kept) && isKept(),
+                  "It also does when the ids in all the other rows are wrong")
+
+        // Without its row, what this version leaves has to lead the later one to the clip.
+        for (damage, saved) in [("is damaged", "{"), ("has a row without an id", "{\"rows\":[{}]}")] {
+            try Data(saved.utf8).write(to: index)
+            let rebuilt = history(directory)
+            try check(rebuilt.clips == older.clips && rebuilt.notice == nil && isKept(), "When the index \(damage), its file stays all the same")
+            // From here on this is the later version, which can read the file.
+            try readable.write(to: file)
+            let newer = history(directory)
+            try check(newer.clips == [older.clips[0], clips.clips[1], older.clips[1]] && newer.text(of: later) == "Crossing 2",
+                      "The later version then has the clip back in its place, with its pin and its text")
+            try makeSnippet()
+        }
+
+        let stray = directory.appending(path: "clip-\(UUID().uuidString).json")
+        try contents.write(to: stray)
+        let last = history(directory)
+        try check(last.clips == older.clips && isKept() && (try? Data(contentsOf: stray)) == contents,
+                  "A file that only a later version can read stays even without a row")
+        last.removeAll()
+        try check(rows(in: directory).isEmpty && names(in: directory, prefix: "clip-").isEmpty && !last.hasUnreadable,
+                  "Clear Everything removes both as well")
+        try contents.write(to: stray)
+        let bare = history(directory), isKnown = bare.clips.isEmpty && bare.hasUnreadable
+        bare.add(.text("Crossing 5"), at: date(5), limit: 200)
+        try check(isKnown && bare.hasUnreadable, "The history also says so when a file without a row is all there is, and still does after the next copy")
     }
 
     private static func checkSharedFolder(directory: URL) async throws {
@@ -504,7 +649,13 @@ enum ClipChecks {
         let started = ContinuousClock.now
         clips.add(.text(text), at: date(1), limit: 200)
         let time = ContinuousClock.now - started
-        try check(clips.text(of: clips.clips[0].id) == text, "A text of \(text.utf8.count / 1_000_000) MB is kept whole")
+        let id = clips.clips[0].id
+        var start = mainThreadTime()
+        let kept = clips.text(of: id), onMain = mainThreadTime() - start
+        try check(kept == text, "A text of \(text.utf8.count / 1_000_000) MB is kept whole")
+        start = mainThreadTime()
+        let read = await clips.loadText(of: id), offMain = mainThreadTime() - start
+        try check(read == text && offMain < onMain / 4, "A search reads all of it off the main thread (\(offMain) there instead of \(onMain))")
         try check(time < .milliseconds(500), "Saving it doesn't hold up the main thread (\(time))")
         let index = try Data(contentsOf: directory.appending(path: "index.json"))
         try check(index.count < 2000, "The index stays small")

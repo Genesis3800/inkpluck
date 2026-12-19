@@ -19,7 +19,8 @@ final class ImageHistory {
     private(set) var isPaused = false
     /// When the pause ends by itself. Nil while the user has to resume.
     private(set) var pausedUntil: Date?
-    private(set) var keepTime = KeepTime.forever
+    /// Nil until the user chooses, and once 1.0.0 or a repair has dropped the choice. Both count as forever.
+    private(set) var keepTime: KeepTime?
     private(set) var usedBytes: Int64 = 0
     private(set) var isReady = false
     private(set) var cleanupPending = false
@@ -43,14 +44,17 @@ final class ImageHistory {
     // Defer draft saves while a storage change holds the archive lock.
     @ObservationIgnored private var storageChangesInFlight = 0
     /// What kind of operation showed the notice. The next success of the same kind takes it away.
-    private enum NoticeSource { case capture, draftRestore, draftSave, list }
+    enum NoticeSource { case capture, draftRestore, draftSave, list, pause }
     @ObservationIgnored private var noticeSource: NoticeSource?
     @ObservationIgnored private var deferredDrafts: [UUID: SavedSelection] = [:]
 
     private struct Capture: Sendable {
         let input: ImageImport.Input
         let version: HistoryClipboardVersion
+        /// Its place in the list, above a text from the same copy.
         let date: Date
+        /// When the copy was first seen. This tells whether it was made during a pause.
+        let noticed: Date
         let promoteExisting: Bool
         let source: CopySource?
         let submittedAt: HistoryMoment
@@ -71,8 +75,8 @@ final class ImageHistory {
         case ignore(HistoryClipboardVersion)
         case drain(@Sendable () -> Void)
         case change(HistoryChangePlan, HistoryClipboardVersion, clipboardWasDelivered: Bool, HistoryMoment, CheckedContinuation<HistoryChangeOutcome, any Error>)
-        case pause(Bool, until: Date?, HistoryClipboardVersion, UUID, CheckedContinuation<Void, any Error>)
-        case refresh(keeping: KeepTime?, CheckedContinuation<Void, any Error>)
+        case pause(Bool, until: Date?, ifOverBy: Date?, HistoryClipboardVersion, UUID, CheckedContinuation<Void, any Error>)
+        case refresh(keeping: (time: KeepTime, pins: [UUID: Double])?, CheckedContinuation<Void, any Error>)
         case repair(CheckedContinuation<Void, any Error>)
     }
 
@@ -84,7 +88,7 @@ final class ImageHistory {
         case initial(HistoryStore.Snapshot)
         case changed(HistoryStore.Snapshot, HistoryChangeOutcome, CheckedContinuation<HistoryChangeOutcome, any Error>)
         case changeFailed(HistoryStore.Snapshot?, any Error, CheckedContinuation<HistoryChangeOutcome, any Error>)
-        case paused(HistorySettings, UUID, CheckedContinuation<Void, any Error>)
+        case paused(HistorySettings, HistoryClipboardVersion, UUID, CheckedContinuation<Void, any Error>)
         case repaired(HistoryStore.Snapshot, CheckedContinuation<Void, any Error>)
         case unavailable(any Error)
         case failure(String)
@@ -111,10 +115,6 @@ final class ImageHistory {
         guard writer == nil else { return }
         // The clipboard counts from the start again after logging in, so a later copy could get the number of an old one.
         if let ignored = try? store.settings().ignoredClipboard, ignored != HistoryClipboardVersion(pasteboard) { try? store.ignore(nil) }
-        let deliver = { [store] (clip: ClipCapture, source: CopySource?) in
-            // Another running copy may have paused saving. If that can't be told, nothing is saved.
-            if (try? store.settings().refusesCopies) == false { onClip(clip, source) }
-        }
         let (stream, input) = AsyncStream<Command>.makeStream()
         let (updates, output) = AsyncStream<Update>.makeStream()
         commands = input
@@ -130,14 +130,19 @@ final class ImageHistory {
                     if case .file = capture.input, quitting.isRequested { continue }
                     do {
                         let decoded = try await ImageImport.decodeKeepingSize(capture.input)
-                        if let insertion = try await store.capture(decoded.image, at: capture.date, promoteExisting: capture.promoteExisting,
+                        if let insertion = try await store.capture(decoded.image, at: capture.date, noticedAt: capture.noticed,
+                                                                   promoteExisting: capture.promoteExisting,
                                                                    automaticClipboard: capture.version, submittedAt: capture.submittedAt,
                                                                    pixelsPerPoint: decoded.pixelsPerPoint, source: capture.source) {
                             output.yield(.inserted(insertion))
                         }
                     } catch is ImageImport.Failure {
-                        // Still a file that was copied. An advertised clipboard image can disappear while being read.
-                        if case .file(let url) = capture.input, capture.promoteExisting { output.yield(.unreadable(url, capture.source)) }
+                        // Still a file that was copied. An advertised clipboard image can disappear while being read. The file is
+                        // judged in its turn, as a deletion queued after it ignores what is on the clipboard.
+                        if case .file(let url) = capture.input, capture.promoteExisting,
+                           store.accepts(capture.version, noticedAt: capture.noticed) {
+                            output.yield(.unreadable(url, capture.source))
+                        }
                     } catch {
                         output.yield(.failure("Couldn’t save the image in history. \(error.localizedDescription)"))
                     }
@@ -168,12 +173,14 @@ final class ImageHistory {
                         let outcome = try store.apply(plan, clipboard: clipboard, clipboardWasDelivered: delivered, requestedAt: date)
                         output.yield(.changed(try await store.snapshot(), outcome, completion))
                     } catch { output.yield(.changeFailed(try? await store.snapshot(), error, completion)) }
-                case .pause(let paused, let end, let clipboard, let request, let completion):
-                    do { output.yield(.paused(try store.setPaused(paused, until: end, clipboard: clipboard), request, completion)) }
-                    catch { completion.resume(throwing: error) }
-                case .refresh(let time, let completion):
+                case .pause(let paused, let end, let date, let clipboard, let request, let completion):
                     do {
-                        if let time { try store.setKeepTime(time) }
+                        let settings = try store.setPaused(paused, until: end, ifOverBy: date, clipboard: clipboard)
+                        output.yield(.paused(settings, clipboard, request, completion))
+                    } catch { completion.resume(throwing: error) }
+                case .refresh(let choice, let completion):
+                    do {
+                        if let choice { try store.setKeepTime(choice.time, keeping: choice.pins) }
                         output.yield(.initial(try await store.snapshot()))
                         output.yield(.finished { completion.resume() })
                     } catch { completion.resume(throwing: error) }
@@ -224,12 +231,14 @@ final class ImageHistory {
                     search.reloadIndex()
                     await search.refreshStorageUsage()
                     completion.resume(throwing: error)
-                case .paused(let settings, let request, let completion):
+                case .paused(let settings, let clipboard, let request, let completion):
+                    clearNotice(from: .pause)
                     if pauseRequest == request {
                         pauseRequest = nil
                         showPause(settings)
                         monitor?.paused = isPaused
-                        monitor?.ignoredVersion = settings.ignoredClipboard
+                        // Not the number in the settings: if the user has resumed in another running copy, that is from back then.
+                        monitor?.ignoredVersion = clipboard
                         monitor?.checkNow()
                     }
                     completion.resume()
@@ -245,7 +254,7 @@ final class ImageHistory {
                     reportUnavailable(error, doing: "load image history")
                     entriesChanged()
                 case .unreadable(let url, let source):
-                    deliver(.files([url]), source)
+                    onClip(.files([url]), source)
                 case .failure(let message):
                     if !needsRepair { show(message, from: .capture) }
                     if !isReady { entriesChanged() }
@@ -255,7 +264,7 @@ final class ImageHistory {
         let launchVersion = pasteboard.changeCount
         var lastVersion: Int?
         var lastDate = Date.distantPast
-        let watcher = ClipboardMonitor(pasteboard: pasteboard, onImage: { [pasteboard] version, data, source in
+        let watcher = ClipboardMonitor(pasteboard: pasteboard, onImage: { [pasteboard] version, data, source, noticed in
             var date = Date()
             if version == lastVersion, date <= lastDate {
                 date = Date(timeIntervalSinceReferenceDate: lastDate.timeIntervalSinceReferenceDate.nextUp)
@@ -263,15 +272,17 @@ final class ImageHistory {
             lastVersion = version
             lastDate = date
             let stamp = HistoryClipboardVersion(pasteboard, version: version)
-            input.yield(.capture(Capture(input: data, version: stamp, date: date, promoteExisting: version != launchVersion,
-                                         source: source, submittedAt: .now)))
+            input.yield(.capture(Capture(input: data, version: stamp, date: date, noticed: noticed,
+                                         promoteExisting: version != launchVersion, source: source, submittedAt: .now)))
         }, onCopy: { [weak self] skipped in
             self?.skippedFromLastCopy = skipped
         }, onAccessChange: { [weak self] access in self?.access = access },
            captureClip: {
             // Nobody knows which app a text copied before the launch came from, or whether it was deleted from the list since.
             $0.changeCount == launchVersion ? nil : captureClip($0)
-        }, onClip: deliver, onExcluded: { [pasteboard] version in
+        }, onClip: { [store, pasteboard] clip, source, version, noticed in
+            if store.accepts(HistoryClipboardVersion(pasteboard, version: version), noticedAt: noticed) { onClip(clip, source) }
+        }, onExcluded: { [pasteboard] version in
             input.yield(.ignore(HistoryClipboardVersion(pasteboard, version: version)))
         }, currentSource: currentSource, isExcluded: isExcluded)
         // Read the small preference record before the monitor's first synchronous check.
@@ -305,13 +316,16 @@ final class ImageHistory {
         noticeSource = message == nil ? nil : source
     }
 
-    /// Something asked for in the list has failed. The line about it stays until the window closes.
-    func report(_ failure: String) {
+    /// Something asked for in the window has failed. The line about it stays until the window closes.
+    func report(_ failure: String, from source: NoticeSource = .list) {
         // One that stays until a repair is more important.
-        if notice == nil || noticeSource != nil { show(failure, from: .list) }
+        if notice == nil || noticeSource != nil { show(failure, from: source) }
     }
 
-    func dismissReport() { clearNotice(from: .list) }
+    func dismissReport() {
+        clearNotice(from: .list)
+        clearNotice(from: .pause)
+    }
 
     private func clearNotice(from source: NoticeSource) {
         if noticeSource == source { show(nil) }
@@ -322,12 +336,19 @@ final class ImageHistory {
         entries = snapshot.entries
         updateReaderAndSearchEntries()
         limit = snapshot.settings.limit
-        keepTime = snapshot.settings.keepTime ?? .forever
+        keepTime = snapshot.settings.keepTime
         monitor?.historyLimit = limit
+        let wasPaused = isPaused
         showPause(snapshot.settings)
         if pauseRequest == nil {
             monitor?.paused = isPaused
             monitor?.ignoredVersion = snapshot.settings.ignoredClipboard
+            if wasPaused, !isPaused {
+                // Another running copy has ended the pause, and the user may have deleted there what was copied since. So what is on
+                // the clipboard now stays out, as when this copy ends one.
+                monitor?.ignoredVersion = HistoryClipboardVersion(pasteboard)
+                monitor?.checkNow()
+            }
         }
         sizes = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0.byteCount) })
         usedBytes = snapshot.usedBytes
@@ -395,14 +416,19 @@ final class ImageHistory {
         }
         // Queue any available batch before removal, then distinguish a delivered batch
         // from an owner that has claimed the pasteboard but not advertised its images yet.
-        if case .remove = plan.change { monitor?.checkNow() }
+        // An old image that was just copied again then has its new date before the old ones go.
+        switch plan.change {
+        case .remove, .expire: monitor?.checkNow()
+        case .limit, .clear: break
+        }
         let version = HistoryClipboardVersion(pasteboard)
         let delivered = monitor?.settled == version.version
         return try await send { .change(plan, version, clipboardWasDelivered: delivered, .now, $0) }
     }
 
     /// Without an end, a pause lasts until the user resumes.
-    func setPaused(_ paused: Bool, until end: Date? = nil) async throws {
+    /// With `ifOverBy`, only a pause that ran out by then is ended.
+    func setPaused(_ paused: Bool, until end: Date? = nil, ifOverBy date: Date? = nil) async throws {
         guard paused != isPaused || end != pausedUntil || pauseRequest != nil else { return }
         let request = UUID()
         pauseRequest = request
@@ -410,7 +436,7 @@ final class ImageHistory {
         // Stop before any suspension so a copy made while the switch changes cannot slip in.
         monitor?.paused = true
         do {
-            try await send { .pause(paused, until: end, version, request, $0) }
+            try await send { .pause(paused, until: end, ifOverBy: date, version, request, $0) }
         } catch {
             if pauseRequest == request {
                 pauseRequest = nil
@@ -431,13 +457,16 @@ final class ImageHistory {
             // It goes by the clock, as the Mac can sleep in between. What is copied before the end stays out, so this has to be
             // on time. If the end can't be saved, it tries again.
             while !Task.isCancelled, let self {
-                if end <= .now, pauseRequest == nil { try? await setPaused(false) }
+                if end <= .now, pauseRequest == nil { try? await setPaused(false, ifOverBy: .now) }
                 try? await Task.sleep(for: .seconds(end > .now ? min(end.timeIntervalSinceNow, 1) : 1))
             }
         }
     }
 
-    func setKeepTime(_ time: KeepTime) async throws { try await send { .refresh(keeping: time, $0) } }
+    func setKeepTime(_ time: KeepTime) async throws {
+        let pins = entries.reduce(into: [UUID: Double]()) { $0[$1.id] = $1.pin }
+        try await send { .refresh(keeping: (time, pins), $0) }
+    }
 
     func refresh() async throws { try await send { .refresh(keeping: nil, $0) } }
 

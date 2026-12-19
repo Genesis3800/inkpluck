@@ -20,6 +20,7 @@ struct BottomBar: View {
                         .background(Glass.segment, in: Capsule()).contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(model.reader.isChangingHistory)
             } else {
                 // A menu without an action of its own, so that a click always asks first. The Mac draws and places it.
                 Menu { PauseLengths(model: model) } label: {
@@ -34,7 +35,7 @@ struct BottomBar: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .help("Pause saving copies")
-                .disabled(!model.reader.historySettingsReady || model.reader.historyNeedsRepair)
+                .disabled(!model.reader.historySettingsReady || model.reader.historyNeedsRepair || model.reader.isChangingHistory)
                 Spacer(minLength: 0)
             }
             if let updates = actions.updates, let version = updates.availableUpdate {

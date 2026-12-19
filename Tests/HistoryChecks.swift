@@ -228,6 +228,7 @@ extension HistoryChecks {
         try await checkInterruptedEviction(pixels, directory: directory.appending(path: "interrupted-eviction"))
         try await checkDamagedFiles(pixels, directory: directory.appending(path: "damaged-files"))
         try await checkLockedSearchCache(pixels, directory: directory.appending(path: "locked-search"))
+        try await checkRowImages(directory: directory.appending(path: "row-images"))
         try await checkNoticesClear(pixels, directory: directory.appending(path: "notices"))
         let model = PanelModel(pasteboard: board, historyStore: store)
         try await openImage(old.id, in: model)
@@ -1182,6 +1183,33 @@ extension HistoryChecks {
         try expect(deleted == .applied && remaining.entries.map(\.id) == [ids[1]] &&
                    (try store.searchTranscriptIDs("airway")).isEmpty,
                    "Deleting an image works with a search cache that can't be changed, and its text is gone")
+    }
+
+    /// The history keeps every row image in memory, so each has two pixels for each point its row shows and no more.
+    private static func checkRowImages(directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        // A screenshot, a photo, a portrait page, a wide picture, a strip and a long page, then the row image each should get.
+        let shapes = [(2880, 1800, 180, 112), (1600, 1200, 150, 112), (800, 1200, 75, 112),
+                      (3000, 1000, 280, 93), (4000, 500, 448, 56), (600, 2400, 92, 368)]
+        var rows: [(id: UUID, image: CGImage)] = []
+        for (width, height, _, _) in shapes {
+            let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            guard let picture = context?.makeImage(), let entry = try await store.insert(picture), let image = entry.thumbnail
+            else { throw HistoryFailure("Missing row image") }
+            rows.append((entry.id, image))
+        }
+        // Within a pixel, as macOS chooses how to round.
+        func fit(_ range: Range<Int>) -> Bool {
+            range.allSatisfy { abs(rows[$0].image.width - shapes[$0].2) <= 1 && abs(rows[$0].image.height - shapes[$0].3) <= 1 }
+        }
+        try expect(fit(0..<3), "A screenshot, a photo and a portrait page get row images 112 pixels high, two for each point their rows show")
+        try expect(fit(3..<6), "A wide picture's row image is 280 pixels wide, a strip's 56 high and a long page's 92 wide")
+        let screenshot = rows[0]
+        try FileManager.default.removeItem(at: directory.appending(path: "entry-\(screenshot.id.uuidString)/row.png"))
+        let rebuilt = try await store.snapshot().entries.first { $0.id == screenshot.id }?.thumbnail
+        try expect(rebuilt?.width == screenshot.image.width && rebuilt?.height == screenshot.image.height,
+                   "A row image rebuilt from its picture has the same size")
     }
 
     /// A history notice goes away when the same kind of operation next succeeds.

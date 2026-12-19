@@ -184,13 +184,18 @@ private struct GeneralSettingsView: View {
 @Observable
 final class StorageSettings {
     enum Removal: Equatable {
-        case pictures(Int), texts(Int, newLimit: Int), old(Int, KeepTime), everything(pictures: Int, texts: Int)
+        case pictures(Int), texts(Int, newLimit: Int), old(Int, KeepTime)
+        case everything(pictures: Int, texts: Int, unreadable: Bool = false)
     }
 
     let model: PanelModel
     let preferences: Preferences
     let clips: ClipHistory
     private var asked: Removal?
+    /// The pictures that were pinned when it asked about old items.
+    @ObservationIgnored private var pinned: Set<UUID> = []
+    /// Whether it is looking for old items. That waits until copied pictures have been saved, which can take seconds.
+    private(set) var isLooking = false
 
     init(model: PanelModel, preferences: Preferences, clips: ClipHistory) {
         self.model = model
@@ -202,7 +207,7 @@ final class StorageSettings {
     var removal: Removal? {
         guard let plan = model.storageConfirmation else { return asked }
         let count = plan.affectedIDs.count
-        return plan.change == .clear ? .everything(pictures: count, texts: clips.clips.count) : .pictures(count)
+        return plan.change == .clear ? .everything(pictures: count, texts: clips.clips.count, unreadable: clips.hasUnreadable) : .pictures(count)
     }
 
     func limitPictures(to limit: Int) async { await model.requestImageLimit(limit) }
@@ -213,11 +218,44 @@ final class StorageSettings {
     }
 
     func keep(for time: KeepTime) async {
-        let count = time.oldItems(in: model, clips).count
-        if count > 0 { asked = .old(count, time) } else { await model.setKeepTime(time) }
+        let old = await oldItems(for: time)
+        if old.isEmpty { await save(time) } else { ask(about: old, time) }
     }
 
-    func clearEverything() { asked = .everything(pictures: model.historyEntries.count, texts: clips.clips.count) }
+    private func oldItems(for time: KeepTime) async -> [ClipboardItem] {
+        isLooking = true
+        defer { isLooking = false }
+        // Another running copy may have pinned or copied some since the lists were read, and 1.0.0 may have dropped pins.
+        _ = await model.refreshHistory()
+        clips.refresh()
+        return time.oldItems(in: model, clips)
+    }
+
+    /// A question that is already on screen stays.
+    private func ask(about old: [ClipboardItem], _ time: KeepTime) {
+        guard removal == nil else { return }
+        asked = .old(old.count, time)
+        pinned = Set(model.historyEntries.filter { $0.pin != nil }.map(\.id))
+    }
+
+    /// Remembers the choice once it has been saved beside the images, where it counts.
+    private func save(_ time: KeepTime) async {
+        await model.setKeepTime(time)
+        if model.keepTime == time { preferences.chosenKeepTime = time }
+    }
+
+    /// The time the user chose, if 1.0.0 or a repair has dropped it since, together with the pins. Nothing goes for its age
+    /// until the user chooses again.
+    var droppedKeepTime: KeepTime? {
+        guard model.historySettingsReady, !model.hasKeepTime, let chosen = preferences.chosenKeepTime, chosen != .forever else {
+            return nil
+        }
+        return chosen
+    }
+
+    func clearEverything() {
+        asked = .everything(pictures: model.historyEntries.count, texts: clips.clips.count, unreadable: clips.hasUnreadable)
+    }
 
     func cancel() {
         asked = nil
@@ -232,9 +270,13 @@ final class StorageSettings {
         case .texts(_, let limit):
             preferences.textLimit = limit
             clips.trim(to: limit)
-        case .old(_, let time):
-            await model.setKeepTime(time)
-            await model.keepTime.removeOldItems(from: model, clips)
+        case .old(let count, let time):
+            // Once the time is saved, everything old goes within a minute. So it asks again if that is more than the question
+            // said, or if a picture that was pinned then is among it. 1.0.0 may have dropped the pins.
+            let old = await oldItems(for: time)
+            guard old.count <= count, pinned.isDisjoint(with: old.map(\.id)) else { return ask(about: old, time) }
+            await save(time)
+            await model.keepTime.removeOldItems(from: model, clips, keeping: pinned)
         case .everything:
             clips.removeAll()
             if model.storageConfirmation == nil { await model.requestClearHistory() }
@@ -250,8 +292,10 @@ struct StorageSettingsView: View {
     private var clips: ClipHistory { storage.clips }
 
     var body: some View {
-        let canChangePictures = model.historySettingsReady && !model.isChangingHistory
-        let isEmpty = model.historyEntries.isEmpty && clips.clips.isEmpty && !model.historyCleanupPending
+        // A change of the pictures and the look for old items can both end in a question. Nothing else may ask one until then.
+        let isBusy = model.isChangingHistory || storage.isLooking
+        let canChangePictures = model.historySettingsReady && !isBusy
+        let isEmpty = model.historyEntries.isEmpty && clips.clips.isEmpty && !model.historyCleanupPending && !clips.hasUnreadable
         if model.historyNeedsRepair {
             SettingsCard {
                 HStack(spacing: 16) {
@@ -279,12 +323,12 @@ struct StorageSettingsView: View {
         SettingsCard {
             LimitRow(title: "Keep text, links and files", limit: storage.preferences.textLimit, choices: [50, 100, 200, 500],
                      range: Preferences.textLimits, change: storage.limitTexts)
-                .disabled(!clips.isReady)
+                .disabled(!clips.isReady || isBusy)
             LimitRow(title: "Keep pictures", limit: model.imageLimit, choices: [10, 20, 50, 100],
                      range: HistorySettings.imageLimits, change: limitPictures)
                 .disabled(!canChangePictures)
             HStack(spacing: 8) {
-                SettingsLabel("Keep items for")
+                SettingsLabel("Keep items for", note: keepTimeNote)
                 ChoiceMenu(title: "Keep items for", choice: model.keepTime.name) {
                     ForEach(KeepTime.allCases, id: \.self) { time in
                         Toggle(time.name, isOn: Binding(get: { time == model.keepTime }, set: { _ in Task { await storage.keep(for: time) } }))
@@ -311,6 +355,10 @@ struct StorageSettingsView: View {
     }
 
     private var usedBytes: Int64 { (model.storageBytes ?? 0) + clips.usedBytes }
+
+    private var keepTimeNote: Text? {
+        storage.droppedKeepTime.map { Text("Your choice, \($0.name), was reset. Choose again.") }
+    }
 
     /// What keeps items from being shown, saved or removed.
     private var notes: [String] {
@@ -445,13 +493,14 @@ extension StorageSettings.Removal {
         case .pictures: return "Pinned pictures stay. What you selected or edited in the removed ones is deleted too."
         case .texts: return "Pinned items stay. Copied files stay where they are."
         case .old: return "An item’s age counts from when you last copied it. Pinned items stay. Copied files stay where they are."
-        case .everything(let pictures, let texts):
+        case .everything(let pictures, let texts, let hasUnreadable):
+            let unreadable = "items that this version can’t show."
             var parts: [String] = []
             if pictures > 0 { parts.append(pictures == 1 ? "1 picture" : "\(pictures) pictures") }
             if texts > 0 { parts.append(texts == 1 ? "1 text, link or file" : "\(texts) texts, links and files") }
-            guard !parts.isEmpty else { return "This removes what an earlier deletion left on this Mac." }
+            guard !parts.isEmpty else { return "This removes " + (hasUnreadable ? unreadable : "what an earlier deletion left on this Mac.") }
             return "This removes \(parts.joined(separator: " and ")) from Inkpluck, also pinned ones. " +
-                "Copied files stay where they are."
+                "Copied files stay where they are." + (hasUnreadable ? " It also removes " + unreadable : "")
         }
     }
 

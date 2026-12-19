@@ -73,3 +73,44 @@ extension CopySource {
         self == .otherDevice ? "from another device" : "from \u{2068}\(AppIdentity.of(rawValue).name)\u{2069}"
     }
 }
+
+/// The app in front, by its bundle identifier. Asking macOS for it takes a message and an answer, and the clipboard is checked
+/// five times a second. So between copies this goes by what macOS announces when an app comes to the front.
+@MainActor
+final class FrontApp {
+    private let pasteboard: NSPasteboard
+    private let ask: () -> String?
+    private var current: String?
+    private var seenCopy: Int?
+    /// Until the first announcement, nothing shows that they arrive. So until then every check asks macOS.
+    private var isInformed = false
+    /// The apps announced since the last check. By the next one the user may have copied something there and left again.
+    private var announced: [String] = []
+
+    init(pasteboard: NSPasteboard = .general, announcements: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         ask: @escaping () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }) {
+        self.pasteboard = pasteboard
+        self.ask = ask
+        announcements.addObserver(self, selector: #selector(cameToFront(_:)),
+                                  name: NSWorkspace.didActivateApplicationNotification, object: nil)
+    }
+
+    @objc private func cameToFront(_ note: Notification) {
+        isInformed = true
+        current = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+        if let current { announced.append(current) }
+    }
+
+    /// An announcement can come a moment late, so the check that finds a new copy always asks.
+    var identifier: String? {
+        let copy = pasteboard.changeCount
+        if copy != seenCopy || !isInformed { (seenCopy, current) = (copy, ask()) }
+        return current
+    }
+
+    /// Whether one of these apps is in front, or was announced since this was last asked. Every check asks it once.
+    func isOne(of apps: [String]) -> Bool {
+        defer { announced = [] }
+        return identifier.map(apps.contains) == true || announced.contains(where: apps.contains)
+    }
+}

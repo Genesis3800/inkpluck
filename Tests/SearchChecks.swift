@@ -121,7 +121,9 @@ enum SearchChecks {
         }
         model.query = "superseded lookup"
         try await filter("PrOjEcT   NOVA", equals: [first])
-        try check(model.shown == first, "A phrase matches the original OCR across a line break")
+        // The reader follows the results a moment later.
+        try await waitUntil("the phrase's image in the reader") { model.shown == first }
+        try check(true, "A phrase matches the original OCR across a line break")
         try await filter("approval", equals: [second])
         model.click(ids[0])
         try await waitUntil("the edited image") { reader.activeHistoryID == ids[0] && reader.hasSelection }

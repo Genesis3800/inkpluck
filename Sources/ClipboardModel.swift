@@ -87,6 +87,9 @@ final class ClipboardModel {
     @ObservationIgnored private var found: Set<UUID> = []
     /// Original texts of matching pictures, for the words shown in search results.
     private var transcripts: [UUID: String] = [:]
+    /// Each row's words around the match, and the query they belong to. They go with the transcripts when the search ends.
+    @ObservationIgnored private var rowMatches: [UUID: (text: String, room: Int, match: SearchMatch?)] = [:]
+    @ObservationIgnored private var rowMatchesTerm = ""
     @ObservationIgnored private var matching: Task<Void, Never>?
     /// Return, pressed before the results were in.
     @ObservationIgnored private var returning: Task<Void, Never>?
@@ -217,6 +220,16 @@ final class ClipboardModel {
     /// The words around a match in a picture, once its text has been looked up.
     func transcript(of id: UUID) -> String? { transcripts[id] }
 
+    /// The words around the match in a row's text. Rows are drawn again at every move of the pointer, and finding the words
+    /// goes through all of a picture's text, so they are kept until the query or the text changes.
+    func rowMatch(_ id: UUID, query: String, in text: String, room: Int) -> SearchMatch? {
+        if query != rowMatchesTerm { (rowMatches, rowMatchesTerm) = ([:], query) }
+        if let saved = rowMatches[id], saved.room == room, saved.text == text { return saved.match }
+        let match = SearchMatch(query, in: text, room: room)
+        rowMatches[id] = (text, room, match)
+        return match
+    }
+
     private func queryChanged() {
         finishEditing()
         if !isSearching { found = Set(rows.map(\.id)) }
@@ -231,6 +244,7 @@ final class ClipboardModel {
             clipMatches = []
             matchedTerm = ""
             transcripts = [:]
+            rowMatches = [:]
             filter = .all
             return
         }
@@ -811,9 +825,9 @@ final class ClipboardModel {
 
     var isPaused: Bool { !reader.automaticCollection && !reader.historyNeedsRepair && reader.historySettingsReady }
 
-    /// A pause for some minutes ends by itself when the clock shows the time that the bar names.
+    /// A pause for some minutes lasts at least that long. It ends by itself when the clock shows the time that the bar names.
     func setPaused(_ paused: Bool, for minutes: Double? = nil) {
-        let end = minutes.flatMap { Calendar.current.dateInterval(of: .minute, for: .now + $0 * 60)?.start }
+        let end = minutes.flatMap { Calendar.current.dateInterval(of: .minute, for: .now + $0 * 60)?.end }
         Task { await reader.setAutomaticCollection(!paused, pausedUntil: end) }
     }
 

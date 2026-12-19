@@ -12,6 +12,7 @@ enum ListChecks {
         try await checkPointing(directory.appending(path: "pointing"))
         try await checkTyping(directory.appending(path: "typing"))
         try await checkSearch(directory.appending(path: "search"))
+        try await checkLongText(directory.appending(path: "long-text"))
         try await checkDragging(directory.appending(path: "dragging"))
         try await checkMovingPins(directory.appending(path: "pins"))
         try await checkStates(directory.appending(path: "states"))
@@ -326,6 +327,39 @@ enum ListChecks {
                   "Without any match the tabs go too")
     }
 
+    private static func checkLongText(_ directory: URL) async throws {
+        let stage = try await Stage(directory)
+        defer { stage.close() }
+        let model = stage.model
+        // From one step to the next, one thing changes or nothing does.
+        let id = UUID(), near = "Finished pieces stay along the long wall. The kiln key"
+        let far = String(repeating: "Finished pieces stay along the long wall. ", count: 50) + "The kiln"
+        let asked = [("kiln", near, 24), ("kiln", near, 24), ("kiln", near, 14), ("kiln", "No key", 14), ("kiln", far, 14),
+                     ("key", far, 14), ("key", near, 14)]
+        try check(asked.allSatisfy { model.rowMatch(id, query: $0.0, in: $0.1, room: $0.2) == SearchMatch($0.0, in: $0.1, room: $0.2) },
+                  "A row keeps its match only while the query, its text and its room stay the same")
+        let transcript = String(repeating: "Finished pieces stay along the long wall. ", count: 10_000) + "The kiln", start = mainThreadTime()
+        let match = model.rowMatch(id, query: "kiln", in: transcript, room: 14), first = mainThreadTime() - start
+        let isSame = (1...20).allSatisfy { _ in model.rowMatch(id, query: "kiln", in: transcript, room: 14) == match }
+        let next = mainThreadTime() - start - first
+        try check(match != nil && isSame && next < first, "A picture's long text is searched once for a row that is drawn 21 times (\(first), then \(next))")
+
+        stage.clips.add(.text(far), at: Date(), limit: 200)
+        model.query = "kiln"
+        try await waitUntil("the long text as a result") { model.results.count == 1 }
+        try await stage.settle()
+        let row = try stage.row("Finished pieces")
+        // The title fills the row. The few words around the match leave the right half of it empty.
+        func hasInk(from left: CGFloat) -> Bool {
+            stage.host.hasInk(in: CGRect(x: left, y: 6, width: 80, height: row.bounds.height - 12), of: row)
+        }
+        try await waitUntil("the words around the match") {
+            stage.host.layoutSubtreeIfNeeded()
+            return hasInk(from: 40) && !hasInk(from: 180)
+        }
+        try check(true, "A long text's row shows the words around a match that is further on than its title goes")
+    }
+
     // MARK: Dragging
 
     private static func checkDragging(_ directory: URL) async throws {
@@ -570,7 +604,7 @@ enum ListChecks {
                   lengths.items.allSatisfy { $0.state == .off },
                   "Its menu has two ends and the pause without one, set apart, and nothing is ticked")
         lengths.performActionForItem(at: 0)
-        try await waitUntil("an end in 15 minutes") { usual.model.reader.pausedUntil.map { (13.9...15).contains($0.timeIntervalSinceNow / 60) } == true }
+        try await waitUntil("an end in 15 minutes") { usual.model.reader.pausedUntil.map { (14.9...16).contains($0.timeIntervalSinceNow / 60) } == true }
         try await usual.settle()
         try check(usual.model.isPaused && find(.menuButton, pauseMenu, in: usual.host) == nil &&
                   find(.menuButton, more, in: usual.host) != nil && find(.button, "Resume", in: usual.host) != nil,
@@ -580,12 +614,64 @@ enum ListChecks {
         lengths.update()
         try check(lengths.items.allSatisfy { $0.state == .off }, "The next pause asks the same, without a tick at the last choice")
         lengths.performActionForItem(at: 1)
-        try await waitUntil("an end in an hour") { usual.model.reader.pausedUntil.map { (58...60).contains($0.timeIntervalSinceNow / 60) } == true }
+        try await waitUntil("an end in an hour") { usual.model.reader.pausedUntil.map { (59.9...61).contains($0.timeIntervalSinceNow / 60) } == true }
         usual.model.setPaused(false)
         try await waitUntil("saving again") { !usual.model.isPaused }
         lengths.performActionForItem(at: 3)
         try await waitUntil("a pause without an end") { usual.model.isPaused }
         try check(usual.model.reader.pausedUntil == nil, "Until I Resume pauses without an end")
+
+        func canBeUsed(_ element: AnyObject?) -> Bool? { element?.isAccessibilityEnabled?() }
+        /// Whether a control can be used while a change of the history's settings waits for another running copy to let go of the lock.
+        func canBeUsedDuringChange(_ control: () -> AnyObject?) async throws -> Bool? {
+            let held = EventList(), done = DispatchSemaphore(value: 0), file = directory.appending(path: "usual/history/.lock")
+            Thread.detachNewThread {
+                guard let lock = try? HeldLock(file) else { return }
+                held.add("held")
+                done.wait()
+                lock.release()
+            }
+            try await waitUntil("the lock") { held.all == ["held"] }
+            let change = Task.immediate { await usual.model.reader.requestImageLimit(30) }
+            try await usual.settle()
+            let answer = canBeUsed(control())
+            done.signal()
+            await change.value
+            try await usual.settle()
+            return answer
+        }
+        let resumeDuring = try await canBeUsedDuringChange { find(.button, "Resume", in: usual.host) }
+        let resumeAfter = canBeUsed(find(.button, "Resume", in: usual.host))
+        usual.model.setPaused(false)
+        try await waitUntil("saving again") { !usual.model.isPaused }
+        let pauseDuring = try await canBeUsedDuringChange { find(.menuButton, pauseMenu, in: usual.host) }
+        let pauseAfter = canBeUsed(find(.menuButton, pauseMenu, in: usual.host))
+        try check(resumeDuring == false && resumeAfter == true && pauseDuring == false && pauseAfter == true,
+                  "Neither Resume nor Pause can be used while the history's settings are being changed")
+
+        func saysWhy() -> Bool { usual.spoken.contains { $0.hasPrefix("Couldn’t pause saving copies.") } }
+        /// As on a full disk.
+        func failToPause() async throws -> Bool {
+            let index = directory.appending(path: "usual/history/index.json")
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: index.path)
+            lengths.performActionForItem(at: 0)
+            try await waitUntil("the failure") { usual.model.reader.settingsError != nil }
+            try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: index.path)
+            try await usual.settle()
+            return !usual.model.isPaused && saysWhy()
+        }
+        try check(try await failToPause(), "A pause that can't be saved says so above the bottom bar, as copies are still saved")
+        lengths.performActionForItem(at: 0)
+        try await waitUntil("the pause after all") { usual.model.isPaused }
+        try await usual.settle()
+        try check(!saysWhy(), "The line goes once a pause has worked")
+        usual.model.setPaused(false)
+        try await waitUntil("saving again") { !usual.model.isPaused }
+        let again = try await failToPause()
+        usual.model.closed()
+        usual.model.opened()
+        try await usual.settle()
+        try check(again && !saysWhy(), "Otherwise it goes when the window closes")
 
         // Opening the menu itself would show it on the screen.
         let commands = NSHostingMenu(rootView: MoreMenu(model: offered.model, actions: WindowActions(updates: StandInUpdates())).commands)

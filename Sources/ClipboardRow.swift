@@ -122,8 +122,8 @@ struct ClipboardRow: View {
     private var match: SearchMatch? {
         guard !query.isEmpty else { return nil }
         switch item {
-        case .image(let entry): return model.transcript(of: entry.id).flatMap { SearchMatch(query, in: $0, room: 14) }
-        case .clip(let clip): return SearchMatch(query, in: clip.rowTitle, room: room) ?? distantMatch
+        case .image(let entry): return model.transcript(of: entry.id).flatMap { model.rowMatch(entry.id, query: query, in: $0, room: 14) }
+        case .clip(let clip): return model.rowMatch(clip.id, query: query, in: clip.rowTitle, room: room) ?? distantMatch
         }
     }
 
@@ -135,7 +135,8 @@ struct ClipboardRow: View {
             await model.loadTranscript(of: entry.id)
         case .clip(let clip):
             // The next letter may have been typed already.
-            guard !Task.isCancelled, SearchMatch(query, in: clip.rowTitle, room: room) == nil, let text = model.clips.text(of: clip.id) else { return }
+            guard !Task.isCancelled, model.rowMatch(clip.id, query: query, in: clip.rowTitle, room: room) == nil,
+                  let text = await model.clips.loadText(of: clip.id), !Task.isCancelled else { return }
             let found = await SearchMatch.find(query, in: text, room: room)
             if !Task.isCancelled { distantMatch = found }
         }

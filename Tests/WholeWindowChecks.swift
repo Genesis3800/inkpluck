@@ -24,6 +24,7 @@ enum WholeWindowChecks {
     }
 
     private static func checkAll(_ directory: URL) async throws {
+        try await checkPreparing(directory.appending(path: "preparing"))
         for side in [PanelLayout.Side.left, .right] {
             try await checkCorrecting(directory.appending(path: "correcting-\(side)"), side)
             try await checkSelectedWords(directory.appending(path: "words-\(side)"), side)
@@ -73,6 +74,70 @@ enum WholeWindowChecks {
         NotificationCenter.default.removeObserver(activator)
         guard stage.searchHasKeyboard else { throw CheckFailure("The search isn't ready to type in.") }
         return stage
+    }
+
+    // MARK: Before the first opening
+
+    /// A few seconds after its launch the app makes the window and draws it once, unseen.
+    private static func checkPreparing(_ directory: URL) async throws {
+        let stage = try await open(directory, [try ReaderPictures.ferries()])
+        let model = stage.model, layout = WindowChecks.layout(.left)
+        for text in ["Kiln room", "Studio lease"] { _ = try await stage.copy(.text(text)) }
+        // The stage makes what is in its own window. This is the app's window before anybody has opened it.
+        stage.panel.close()
+        let panel = ClipboardPanel(model: model)
+        defer { panel.close() }
+        // Each time the window comes or goes, whether it is clear, closed to recordings, and not open for the model.
+        var unseen: [Bool] = []
+        let watch = panel.observe(\.isVisible) { panel, _ in
+            MainActor.assumeIsolated { unseen.append(panel.alphaValue == 0 && !server(says: kCGWindowSharingState, of: panel) && !model.isOpen) }
+        }
+        defer { watch.invalidate() }
+
+        let questions = KeyboardGuard.questions
+        panel.prepare(layout)
+        let made = rows(in: panel.contentView)
+        try check(unseen == [true, true] && !server(says: kCGWindowIsOnscreen, of: panel) && made.map(\.id) == model.rows.map(\.id),
+                  "Before its first opening the window is drawn once, clear and out of other apps' recordings, and doesn't count as open")
+        try check(!panel.isVisible && !model.isOpen && KeyboardGuard.questions == questions && panel.alphaValue == 1
+                      && server(says: kCGWindowSharingState, of: panel),
+                  "It doesn't ask for the keyboard, and afterwards it is closed and can be seen and recorded as before")
+
+        let new = try await stage.copy(.text("Booking reference QK7F 2291"))
+        panel.open(layout)
+        let shown = rows(in: panel.contentView)
+        try check(shown.map(\.id) == model.rows.map(\.id) && shown.first?.id == new && panel.frame == layout.window && model.isOpen,
+                  "The first opening shows the rows as they are now, also one copied since")
+        try check(Set(made.map(ObjectIdentifier.init)).isSubset(of: shown.map(ObjectIdentifier.init))
+                      && panel.searchField?.currentEditor().map { $0 === panel.firstResponder } == true,
+                  "It finds the others made already, and the search has the keyboard")
+
+        panel.prepare(layout)
+        let staysOpen = panel.isVisible && model.isOpen
+        panel.close()
+        unseen = []
+        panel.prepare(layout)
+        try check(staysOpen && unseen.isEmpty, "A window that is open, or was before, isn't drawn ahead again")
+
+        // Right after a login macOS can have the icon somewhere else, such as at the bottom of the screen.
+        let early = ClipboardPanel(model: model), visible = CGRect(x: -16000, y: -16000, width: 1352, height: 849)
+        early.prepare(PanelLayout(icon: CGRect(x: -16000, y: -15984, width: 42, height: 29), visible: visible))
+        try check(early.searchField == nil, "Nor is one without any room below the icon")
+    }
+
+    /// Whether the window server says yes to something about a window. Once a window's `sharingType` was changed, AppKit only says
+    /// what this app itself may record, which is nothing.
+    private static func server(says key: CFString, of window: NSWindow) -> Bool {
+        var numbers: [UnsafeRawPointer?] = [UnsafeRawPointer(bitPattern: window.windowNumber)]
+        let windows = CFArrayCreate(nil, &numbers, 1, nil).flatMap { CGWindowListCreateDescriptionFromArray($0) as? [[CFString: Any]] }
+        return (windows?.first?[key] as? NSNumber)?.intValue ?? 0 != 0
+    }
+
+    /// The rows on view, from top to bottom.
+    private static func rows(in view: NSView?) -> [RowMouseView] {
+        func all(_ view: NSView) -> [RowMouseView] { (view as? RowMouseView).map { [$0] } ?? view.subviews.flatMap(all) }
+        return view.map(all)?.filter { !$0.isHiddenOrHasHiddenAncestor }
+            .sorted { $0.convert($0.bounds, to: nil).minY > $1.convert($1.bounds, to: nil).minY } ?? []
     }
 
     // MARK: The keyboard between the list and the pane
