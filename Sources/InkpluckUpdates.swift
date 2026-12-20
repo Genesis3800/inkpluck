@@ -251,8 +251,9 @@ private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUU
                 reply(true)
             case .failure(let error):
                 reply(false)
-                // Let AppKit leave its termination modal loop before opening the error alert.
-                DispatchQueue.main.async { self.showSaveError(error) }
+                // AppKit waits for the answer to Quit in a run loop of its own. Were the alert open in there, quitting again would
+                // end the app at once, without saving anything.
+                RunLoop.main.perform(inModes: [.default]) { MainActor.assumeIsolated { self.showSaveError(error) } }
             }
         }
     }
