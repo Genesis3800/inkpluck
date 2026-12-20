@@ -49,8 +49,18 @@ final class ClipboardPanel: NSPanel {
     }
 
     private func layout(below icon: CGRect?) -> PanelLayout? {
-        let screen = NSScreen.screens.first { icon.map($0.frame.intersects) == true } ?? .main
-        return screen.map { PanelLayout(icon: icon, visible: $0.visibleFrame) }
+        Self.layout(below: icon, screens: NSScreen.screens.map { ($0.frame, $0.visibleFrame) }, main: NSScreen.main?.visibleFrame)
+    }
+
+    /// The list goes on the screen right below the icon. A hidden menu bar puts the icon just above its own screen, where another
+    /// screen can stand, and an icon without a place in the menu bar can be anywhere, also low on a screen. Without room for
+    /// the list below the icon, it hangs from the right end of the menu bar. AppKit would refuse a window without a height.
+    static func layout(below icon: CGRect?, screens: [(frame: CGRect, visible: CGRect)], main: CGRect?) -> PanelLayout? {
+        if let icon, let screen = screens.first(where: { $0.frame.contains(CGPoint(x: icon.midX, y: icon.minY - 1)) }) {
+            let under = PanelLayout(icon: icon, visible: screen.visible)
+            if under.list.height >= PanelMetrics.height / 2 { return under }
+        }
+        return main.map { PanelLayout(icon: nil, visible: $0) }
     }
 
     func open(_ layout: PanelLayout) {

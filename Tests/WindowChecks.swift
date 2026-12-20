@@ -8,6 +8,7 @@ import SwiftUI
 enum WindowChecks {
     static func run(directory: URL) async throws {
         try checkPlaces()
+        try checkScreens()
         try checkSmallScreens()
         try checkEveryIconPlace()
         try checkShortcut()
@@ -64,6 +65,40 @@ enum WindowChecks {
                   && usual.paneWidth(.text, keepsReaderWidth: false) == 400
                   && usual.paneWidth(.reader, keepsReaderWidth: true) == 831, "A text gets 400 points and a picture 831")
         try check(usual.paneWidth(.text, keepsReaderWidth: true) == 831, "A text after a picture keeps the picture's width")
+    }
+
+    /// Which screen gets the list, with the icon where macOS puts it.
+    private static func checkScreens() throws {
+        typealias Screen = (frame: CGRect, visible: CGRect)
+        let laptop: Screen = (CGRect(x: 0, y: 0, width: 1352, height: 882), macBook)
+        let end = PanelLayout(icon: nil, visible: macBook)
+        func place(_ icon: CGRect?, _ screens: [Screen]) -> PanelLayout? {
+            ClipboardPanel.layout(below: icon, screens: screens, main: macBook)
+        }
+        let shown = icon(at: 1167, over: macBook)
+        let monitor: Screen = (CGRect(x: -284, y: 882, width: 1920, height: 1080), CGRect(x: -284, y: 882, width: 1920, height: 1047))
+        try check(place(shown, [laptop]) == PanelLayout(icon: shown, visible: macBook) && place(shown, [monitor, laptop]) == place(shown, [laptop]),
+                  "The list hangs below the icon, also with a monitor above the laptop")
+
+        // A menu bar that hides itself, as it does beside an app in full screen, puts the icon just above its own screen.
+        let hiding: Screen = (laptop.frame, laptop.frame)
+        let hidden = CGRect(x: 1146, y: 882, width: 42, height: 33)
+        let below = PanelLayout(icon: hidden, visible: hiding.visible)
+        try check(below.list.height == 660 && place(hidden, [hiding, monitor]) == below && place(hidden, [monitor, hiding]) == below,
+                  "With the menu bar hidden, the list hangs below the icon on the laptop, not in the monitor above it")
+        let lower: Screen = (CGRect(x: 0, y: -1080, width: 1920, height: 1080), CGRect(x: 0, y: -1080, width: 1920, height: 1080))
+        let onLower = CGRect(x: 1500, y: 0, width: 42, height: 33)
+        try check(place(onLower, [laptop, lower]) == PanelLayout(icon: onLower, visible: lower.visible),
+                  "So it does on a monitor below the laptop, whose icon is then inside the laptop's screen")
+
+        // Where public reports from macOS 26 and 27 saw icons that the user had switched off or macOS hadn't placed yet.
+        for parked in [CGRect(x: 0, y: 0, width: 24, height: 22), CGRect(x: 0, y: 16, width: 42, height: 29),
+                       CGRect(x: -1, y: -18, width: 37, height: 24)] {
+            try check(place(parked, [laptop]) == end,
+                      "An icon without a place in the menu bar, at \(parked.origin), leaves the list at the right end of the menu bar")
+        }
+        try check(place(nil, [laptop]) == end && ClipboardPanel.layout(below: nil, screens: [], main: nil) == nil,
+                  "So does no icon at all, and without any screen there is no window")
     }
 
     private static func checkSmallScreens() throws {
