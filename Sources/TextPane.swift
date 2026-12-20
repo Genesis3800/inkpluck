@@ -17,9 +17,10 @@ struct TextPane: View {
             header
             if clip.kind == .files { CopiedFiles(model: model, clip: clip) } else { words }
             Spacer(minLength: 0)
-            Text(clip.copiedLine(from: clip.source?.phrase))
+            let copied = clip.copiedLine(from: clip.source?.phrase)
+            Text(copied)
                 // A long name of an app gives way, not the time.
-                .font(.system(size: 12)).foregroundStyle(Glass.quietInk).lineLimit(1).truncationMode(.middle)
+                .font(.system(size: 12)).foregroundStyle(Glass.quietInk).lineLimit(1).truncationMode(.middle(unlessIn: copied))
                 .padding(.horizontal, 22)
                 .frame(maxWidth: .infinity, minHeight: PanelMetrics.barHeight, maxHeight: PanelMetrics.barHeight, alignment: .leading)
                 .overlay(alignment: .top) { GlassLine() }
@@ -163,7 +164,7 @@ struct CopiedFiles: View {
         let file = clip.files[index]
         return HStack(spacing: 8) {
             Image(systemName: file.isFolder ? "folder" : "doc").frame(width: 18).foregroundStyle(Glass.quietInk).accessibilityHidden(true)
-            Text(file.name).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
+            Text(file.name).font(.system(size: 13)).lineLimit(1).truncationMode(.middle(unlessIn: file.name))
             Spacer(minLength: 8)
             Text(isMissing(index) ? "File missing" : file.byteCount.map(Self.size) ?? "").font(.system(size: 12)).foregroundStyle(Glass.quietInk)
         }

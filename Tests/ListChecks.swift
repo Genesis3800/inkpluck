@@ -496,6 +496,10 @@ enum ListChecks {
     // MARK: What the list says
 
     private static func checkStates(_ directory: URL) async throws {
+        func shortened(_ name: String) -> Text.TruncationMode { .middle(unlessIn: name) }
+        try check(shortened("Studio lease, signed.pdf") == .middle && shortened("報告\u{FFFC}\u{FFFC}.pdf") == .tail
+                      && shortened("\u{200C}報告\u{200C}\u{200C}.pdf") == .tail,
+                  "Names are shortened in the middle, except those that macOS 26 can't shorten there")
         let empty = try await Stage(directory.appending(path: "empty"), filled: false)
         defer { empty.close() }
         let wait = "Getting your pictures ready…"

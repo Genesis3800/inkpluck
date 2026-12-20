@@ -62,8 +62,8 @@ struct ReaderHeader: View {
 
     private func name(with detail: String) -> some View {
         HStack(spacing: 6) {
-            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Glass.ink).lineLimit(1).truncationMode(.middle)
-                .accessibilityAddTraits(.isHeader)
+            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Glass.ink).lineLimit(1)
+                .truncationMode(.middle(unlessIn: title)).accessibilityAddTraits(.isHeader)
             Text(detail).font(.system(size: 12)).foregroundStyle(Glass.quietInk).fixedSize()
         }
     }

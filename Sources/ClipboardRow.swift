@@ -188,7 +188,7 @@ struct RowLabel: View {
                     if let match { text(match) } else { Text(verbatim: clip.rowTitle) }
                 }
                 // The end of a file's name tells versions and types apart.
-                .lineLimit(1).truncationMode(clip.kind == .files && match == nil ? .middle : .tail)
+                .lineLimit(1).truncationMode(clip.kind == .files && match == nil ? .middle(unlessIn: clip.rowTitle) : .tail)
                 .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(isMissing ? Glass.quietInk : Glass.ink))
             }
         }
@@ -367,5 +367,13 @@ struct RowAction {
         }
         return [own, [RowAction(name: item.pin == nil ? "Pin" : "Unpin", key: "p", modifiers: .option) { model.togglePin(id) },
                       RowAction(name: "Delete", key: "\u{8}", modifiers: .option) { model.delete(id) }]]
+    }
+}
+
+extension Text.TruncationMode {
+    /// In the middle, except in a text with characters that can make macOS 26 and 27.0 shorten it in the middle for ever, which
+    /// would stop Inkpluck at every launch (reported to Maccy as #1382, #1520 and #1658).
+    static func middle(unlessIn text: String) -> Self {
+        text.unicodeScalars.contains { $0 == "\u{FFFC}" || $0 == "\u{200C}" } ? .tail : .middle
     }
 }
