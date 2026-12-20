@@ -96,6 +96,7 @@ class ReleaseChecks(unittest.TestCase):
             trimmed = steps.index((source / "Scripts/trim-sparkle", app))
             checked = steps.index((source / "Scripts/check-release", app, "--non-notarized"))
             self.assertLess(trimmed, checked)
+            self.assertIn(("ditto", work / "Inkpluck.xcarchive/dSYMs", work / "dSYMs"), steps)
             self.assertEqual(dmg.read_bytes(), b"disk image")
 
     def test_non_notarized_candidate_survives_local_trial_and_stages_the_same_files(self):

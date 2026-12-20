@@ -232,6 +232,8 @@ def archive_and_package(source, work, dmg, version, build, packages, public, ide
     bundled = app / "Contents/Resources/CHANGELOG.md"
     require(bundled.is_file() and bundled.read_bytes() == (source / "CHANGELOG.md").read_bytes(),
             "The app's Changelogs don't match CHANGELOG.md.")
+    # The archive is deleted afterwards, and a crash report of this release can only be read with its symbols.
+    run("ditto", archive / "dSYMs", dmg.parent / "dSYMs")
     if identity:
         run(source / "Scripts/package-dmg", app, dmg, team, fingerprint)
     else:

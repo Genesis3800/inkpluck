@@ -5,6 +5,7 @@ import base64
 import fcntl
 import functools
 import http.server
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -84,6 +85,17 @@ def stage_project(stage):
     (stage / "Sources/TrialFixture.swift").write_text(f'let trialFixture = "{fixture}"\n')
 
 
+def stage_release(stage, tag):
+    """The project as it was released under a tag, prepared by that release's own copy of this file."""
+    source = stage.with_name("source")
+    source.mkdir()
+    run("tar", "-xf", "-", "-C", source, input=run("git", "-C", ROOT, "archive", tag, capture_output=True).stdout)
+    spec = importlib.util.spec_from_file_location("released", source / "Tests/Updates/run-local.py")
+    released = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(released)
+    released.stage_project(stage)
+
+
 def tools_at(packages):
     found = list(packages.glob("artifacts/*/*/bin/sign_update"))
     if len(found) != 1:
@@ -91,14 +103,19 @@ def tools_at(packages):
     return found[0]
 
 
-def make_builds(scratch, feed, base):
-    project = scratch / "project"
-    stage_project(project)
-    entitlements = project / "Configuration/Inkpluck.entitlements"
-    permissions = plistlib.loads(entitlements.read_bytes())
-    permissions["com.apple.security.cs.disable-library-validation"] = True
-    entitlements.write_bytes(plistlib.dumps(permissions))
-    derived = scratch / "derived"
+def make_builds(scratch, feed, base, released=None):
+    """Two builds of this code, or an earlier release and this code."""
+    current = scratch / "project"
+    stage_project(current)
+    earlier = current
+    if released:
+        earlier = scratch / "released"
+        stage_release(earlier, released)
+    for project in {earlier, current}:
+        entitlements = project / "Configuration/Inkpluck.entitlements"
+        permissions = plistlib.loads(entitlements.read_bytes())
+        permissions["com.apple.security.cs.disable-library-validation"] = True
+        entitlements.write_bytes(plistlib.dumps(permissions))
     packages = Path(os.environ.get("INKPLUCK_TRIAL_PACKAGES", scratch / "packages"))
     # An ephemeral Sparkle key signs only the loopback feed's update archives.
     seed = scratch / "trial-key"
@@ -111,12 +128,12 @@ print(key.publicKey.rawRepresentation.base64EncodedString())
     public = run("xcrun", "swift", "-", seed, input=keygen, capture_output=True, text=True).stdout.strip()
     seed.chmod(0o600)
     try:
-        for build in [17, 18]:
+        for build, project in [(17, earlier), (18, current)]:
             log_path = scratch / f"build-{build}.log"
             archive = scratch / f"trial-{build}.xcarchive"
             command = ["xcodebuild", "-project", project / "Inkpluck.xcodeproj", "-scheme", "Inkpluck",
                     "-configuration", "Release", "-destination", "generic/platform=macOS",
-                    "-derivedDataPath", derived, "-clonedSourcePackagesDirPath", packages,
+                    "-derivedDataPath", scratch / f"derived-{project.name}", "-clonedSourcePackagesDirPath", packages,
                     "-onlyUsePackageVersionsFromResolvedFile", "-archivePath", archive,
                     "INKPLUCK_DISTRIBUTION=INKPLUCK_DIRECT_DOWNLOAD",
                     "PRODUCT_NAME=" + APP[:-4], "PRODUCT_BUNDLE_IDENTIFIER=" + BUNDLE_ID,
@@ -301,7 +318,10 @@ def check_reminder_log(since, *, expect_errors):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scenarios", nargs="*", metavar="SCENARIO", help="run individual scenarios (default: all)")
-    scenarios = parser.parse_args().scenarios or list(EXPECTED)
+    parser.add_argument("--from", dest="released", metavar="TAG", help="update from the code of an earlier release, "
+                        "for example v1.0.0, instead of from this code")
+    args = parser.parse_args()
+    scenarios = args.scenarios or list(EXPECTED)
     if set(scenarios) - EXPECTED.keys():
         parser.error("Unknown scenario. Choose from " + ", ".join(EXPECTED))
     # macOS owns each registered container. Reuse a dedicated identity and remove its test data.
@@ -311,7 +331,7 @@ def main():
         library = Path.home() / "Library/Containers" / BUNDLE_ID / "Data/Library"
         try:
             with tempfile.TemporaryDirectory(prefix="inkpluck-update-") as temporary:
-                run_trials(Path(temporary), scenarios)
+                run_trials(Path(temporary), scenarios, args.released)
         finally:
             history = library / "Application Support/SparkleTrial"
             if history.exists():
@@ -319,7 +339,7 @@ def main():
             (library / "Preferences" / (BUNDLE_ID + ".plist")).unlink(missing_ok=True)
 
 
-def run_trials(scratch, scenarios):
+def run_trials(scratch, scenarios, released=None):
     feed = scratch / "feed"
     feed.mkdir()
     print("Trial files:", scratch, flush=True)
@@ -328,7 +348,7 @@ def run_trials(scratch, scenarios):
         base = f"http://127.0.0.1:{server.server_port}"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            make_builds(scratch, feed, base)
+            make_builds(scratch, feed, base, released)
             apps = Path.home() / "Applications"
             apps.mkdir(exist_ok=True)
             since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 1))
