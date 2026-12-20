@@ -96,9 +96,12 @@ enum PreferenceChecks {
                 return value == text
             }
         }
+        func hint() -> Bool { texts(in: window.host).contains("Press Delete for no shortcut.") }
         func record() async throws {
+            guard !hint() else { throw CheckFailure("The hint stays after typing.") }
             try await pressButton("recordShortcut", in: window.host)
             try await shows("Type a shortcut")
+            try await waitUntil("how to remove the shortcut", timeout: .seconds(4)) { hint() }
             try await waitUntil("the keyboard going to the button") { window.panel.firstResponder !== window.panel }
         }
 
@@ -111,7 +114,7 @@ enum PreferenceChecks {
         try await waitUntil("the reason", timeout: .seconds(4)) {
             texts(in: window.host).contains("Other apps need ⌘C. Try another one.")
         }
-        try check(preferences.shortcut == .standard, "⌘C is refused with a reason, and the button waits for another key")
+        try check(preferences.shortcut == .standard && !hint(), "⌘C is refused with a reason, and the button waits for another key")
         try press(kVK_ANSI_K, [.control, .option])
         try await shows("Control Option K")
         try check(preferences.shortcut?.displayName == "⌃⌥K" && !texts(in: window.host).contains { $0.hasPrefix("Other apps") },

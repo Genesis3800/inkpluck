@@ -498,11 +498,13 @@ enum ListChecks {
     private static func checkStates(_ directory: URL) async throws {
         let empty = try await Stage(directory.appending(path: "empty"), filled: false)
         defer { empty.close() }
-        try check(empty.spoken.contains("Nothing copied yet"), "An empty list says what to do")
+        func saysToResume() -> Bool { empty.spoken.contains("Choose Resume below to save what you copy.") }
+        try check(empty.spoken.contains("Nothing copied yet") && !saysToResume(), "An empty list says what to do")
         empty.model.setPaused(true)
         try await waitUntil("pausing") { empty.model.isPaused }
         try await empty.settle()
-        try check(empty.spoken.contains("Paused, not saving copies"), "While Inkpluck is paused the bottom bar says so")
+        try check(empty.spoken.contains("Paused, not saving copies") && saysToResume(),
+                  "While Inkpluck is paused the bottom bar says so, and the empty list says how to go on")
         await empty.model.reader.setAutomaticCollection(false, pausedUntil: .now + 900)
         try await empty.settle()
         let text = empty.model.reader.pauseText
@@ -548,12 +550,12 @@ enum ListChecks {
         // Without a history Inkpluck can't see the clipboard either.
         let blocked = try await Stage(directory.appending(path: "blocked"), hasPictures: false)
         defer { blocked.close() }
-        try check(blocked.spoken.contains("Inkpluck can’t see what you copy") && blocked.spoken.contains("Open Settings")
+        try check(blocked.spoken.contains("Inkpluck can’t see what you copy") && blocked.spoken.contains("Open Clipboard Settings")
                       && !blocked.rows.isEmpty,
                   "When macOS blocks Inkpluck the saved items stay in view, with a line below them")
         let alone = try await Stage(directory.appending(path: "alone"), filled: false, hasPictures: false)
         defer { alone.close() }
-        try check(alone.spoken.contains("Open Settings, find Paste from Other Apps, and choose Allow for Inkpluck."),
+        try check(alone.spoken.contains("Find Paste from Other Apps, and choose Allow for Inkpluck."),
                   "With an empty list it explains what to allow")
     }
 

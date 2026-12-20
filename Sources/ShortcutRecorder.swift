@@ -9,7 +9,7 @@ struct ShortcutRecorder: View {
 
     var body: some View {
         HStack(spacing: 16) {
-            SettingsLabel("Open Inkpluck", note: problem.map { Text(verbatim: $0) }, isProblem: true)
+            SettingsLabel("Open Inkpluck", note: note, isProblem: problem != nil)
             Button { setRecording(!preferences.isTypingShortcut) } label: {
                 Text(verbatim: preferences.isTypingShortcut ? "Type a shortcut" : preferences.shortcut?.displayName ?? "None")
             }
@@ -21,6 +21,12 @@ struct ShortcutRecorder: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in setRecording(false) }
         .onDisappear { setRecording(false) }
+    }
+
+    private var note: Text? {
+        if let problem { Text(verbatim: problem) }
+        else if preferences.isTypingShortcut { Text("Press Delete for no shortcut.") }
+        else { nil }
     }
 
     private func setRecording(_ starts: Bool) {

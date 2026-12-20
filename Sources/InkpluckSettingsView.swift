@@ -338,7 +338,7 @@ struct StorageSettingsView: View {
             .disabled(!canChangePictures || !clips.isReady)
             UsageBar(title: "Pictures", bytes: model.storageBytes, total: usedBytes)
             UsageBar(title: "Text, links and files", bytes: clips.isReady ? clips.usedBytes : nil, total: usedBytes)
-            Text("Pinned items are always kept. Files stay where they are. Inkpluck only remembers where to find them.")
+            Text("Pinned items are always kept. Except for pictures, Inkpluck only remembers where copied files are.")
                 .font(.system(size: 12)).foregroundStyle(Glass.quietInk)
             Button(action: storage.clearEverything) { Text("Clear Everything…").foregroundStyle(Glass.danger) }
                 .buttonStyle(PanelButtonStyle(small: true))
@@ -522,7 +522,8 @@ struct PrivacySettingsView: View {
     var body: some View {
         SettingsCard {
             SettingsLabel("Don’t save copies from these apps",
-                          note: preferences.excludedApps.isEmpty ? Text("No apps. Inkpluck saves copies from all of them.") : nil)
+                          note: preferences.excludedApps.isEmpty ? Text("No apps. Inkpluck saves copies from all of them.")
+                              : Text("Goes by the app in front when you copy. Copies that apps mark as private aren’t saved either."))
             ForEach(preferences.excludedApps.map(AppIdentity.of)) { app in
                 HStack(spacing: 10) {
                     app.icon.resizable().scaledToFit().frame(width: 20, height: 20).accessibilityHidden(true)

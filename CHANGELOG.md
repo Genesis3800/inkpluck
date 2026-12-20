@@ -11,13 +11,15 @@ Every Inkpluck release, newest first.
 
 ## 2.0.0 · One window for everything you copy
 
-- Text, links, colours and files now sit beside your pictures in one list. Click one to copy it again.
-- Press ⇧⌘C from any app to open Inkpluck, then type to search everything, including the words in your pictures.
-- See which app each item came from, and press ⌘1 to ⌘9 to copy one of the first nine.
-- Point at a row, or press Space, to see all of it in a side pane. Pictures open in the reader, and so do copied PDFs, page by page.
-- Pin what you use often, drag items into other apps, and save pictures as files.
-- Pause saving for 15 minutes, an hour or until you resume, and choose apps whose copies are never saved.
-- Keep items for a day, a week, a month or forever.
+- Inkpluck now saves everything you copy, not only pictures: text, links, colours and files too. It all stays on your Mac.
+- Choose Pause at the bottom of the window to stop saving for 15 minutes, an hour or until you resume.
+- To leave out what you copy in an app, add the app in Settings under Privacy. Passwords, Keychain Access and 1Password are already there.
+- Press ⇧⌘C from any app to open Inkpluck. If you need those keys for something else, change them in Settings under General.
+- The window now opens with just the list. To have a picture you’ve just copied open with it, as before, turn that on in Settings under General.
+- Click a picture to open it, or anything else to copy it again. Except for pictures, Inkpluck only remembers where copied files are.
+- Type to search your text, file names and the words in your pictures. Point at a row to see all of it in a side pane, and a copied PDF page by page.
+- Pin what you want to keep, drag items into other apps, and save pictures as files. Press ⌘1 to ⌘9 to copy one of the nine newest items.
+- Inkpluck keeps your last 200 texts, links and files, and your picture limit stays as it was. Change both in Settings under Storage, or have items removed after a day, a week or a month.
 
 ---
 

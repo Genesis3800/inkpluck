@@ -113,7 +113,8 @@ struct ListNotices: View {
             }
             if let notice = model.clips.notice { line(notice) }
             if model.isBlocked, !model.isEmpty {
-                NoticeLine(text: "Inkpluck can’t see what you copy", open: model.reader.requestHistoryAccess)
+                NoticeLine(text: "Inkpluck can’t see what you copy", button: "Open Clipboard Settings",
+                           open: model.reader.requestHistoryAccess)
             }
             if let updates = actions.updates, updates.didJustUpdate {
                 UpdatedNotice(close: updates.acknowledgeUpdate, openChangelogs: actions.openChangelogs)
@@ -166,13 +167,14 @@ struct UpdatedNotice: View {
 
 private struct NoticeLine: View {
     let text: String
+    var button = "Open Settings"
     let open: (() -> Void)?
 
     var body: some View {
         HStack(spacing: 8) {
             Text(verbatim: text).font(.system(size: 12)).lineLimit(3).fixedSize(horizontal: false, vertical: true).help(text)
             Spacer(minLength: 0)
-            if let open { Button("Open Settings", action: open).buttonStyle(PanelButtonStyle(small: true)) }
+            if let open { Button(button, action: open).buttonStyle(PanelButtonStyle(small: true)) }
         }
         .padding(.leading, 18).padding(.trailing, 8).padding(.vertical, 8)
         .overlay(alignment: .top) { GlassLine() }
@@ -210,12 +212,13 @@ struct EmptyList: View {
             }
         } else if model.isBlocked {
             ListPage(title: "Inkpluck can’t see what you copy",
-                     text: "Open Settings, find Paste from Other Apps, and choose Allow for Inkpluck.", symbol: "lock") {
-                Button("Open Settings", action: model.reader.requestHistoryAccess).buttonStyle(PanelButtonStyle(kind: .main))
+                     text: "Find Paste from Other Apps, and choose Allow for Inkpluck.", symbol: "lock") {
+                Button("Open Clipboard Settings", action: model.reader.requestHistoryAccess)
+                    .buttonStyle(PanelButtonStyle(kind: .main))
             }
         } else if model.reader.historySettingsReady, model.clips.isReady {
             ListPage(title: "Nothing copied yet",
-                     text: "Copy anything and it shows up here. "
+                     text: model.isPaused ? "Choose Resume below to save what you copy." : "Copy anything and it shows up here. "
                          + "To copy part of your screen, hold Control, Shift and Command, then press 4.", showsBird: true)
         } else {
             // The saved copies are still being read.
