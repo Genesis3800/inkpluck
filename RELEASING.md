@@ -43,7 +43,7 @@ On GitHub, open the draft, tick **Set as the latest release** and press **Publis
 ## After
 
 - Download Inkpluck from the website and open it.
-- In a copy of the previous version, choose **Check for Updates…** and install the update.
+- In a copy of the previous version, turn on Open at login, choose **Check for Updates…** and install the update. Then log out and in once: Inkpluck should open by itself, with everything it had, and still be allowed to see what you copy.
 
 ## When something is wrong
 
