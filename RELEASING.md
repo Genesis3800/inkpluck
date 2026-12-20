@@ -1,0 +1,50 @@
+# Releasing Inkpluck
+
+`Scripts/release` builds what is on `main` on GitHub, runs every check, signs the update and leaves a draft release. Nobody else sees a draft. Publishing it is the last step, and always done by a person.
+
+## Before
+
+1. **Number.** In `Inkpluck.xcodeproj/project.pbxproj`, set `MARKETING_VERSION` and raise `CURRENT_PROJECT_VERSION`, each in two places. An update is only offered when its build number is higher than the installed one.
+2. **Notes.** Add the version at the top of `CHANGELOG.md`. People see its bullet points in the update window before they agree, so say what changes without asking them.
+3. **Checks.** Run them on an unlocked Mac with the display on:
+
+   ```sh
+   Tests/run-fragment-checks.sh
+   python3 -m unittest Tests/Release/test_release.py
+   ```
+
+4. **Updates.** These trials update test copies from a feed on this Mac, so a few windows open and close by themselves. The second line starts from the code of the last public version:
+
+   ```sh
+   python3 Tests/Updates/run-local.py
+   python3 Tests/Updates/run-local.py --from v1.0.0 manual automatic quit-before-ready quit-ready quit-ready-save-failure
+   ```
+
+5. **Main.** Merge into `main` on your Mac and push. A merge made with GitHub’s button carries the e-mail address of the account.
+
+## The draft
+
+Both commands need the update key in the Keychain of the Mac they run on. Leave out `--non-notarized` once there is a Developer ID certificate.
+
+```sh
+Scripts/release 2.0.0 --non-notarized --local-only   # builds and signs the files, and keeps them in build/releases
+Scripts/release 2.0.0 --non-notarized                # uploads the same files to a draft
+```
+
+- Between the two, install the app from that disk image over the previous version and try it.
+- If a command stops half way, run it again. It carries on where it stopped.
+- If the draft needs newer code, raise the build number, push, and add `--replace-draft`.
+- Write the release’s text in the draft on GitHub.
+
+## Publish
+
+On GitHub, open the draft, tick **Set as the latest release** and press **Publish release**. The website’s download link and the update check use the latest release, so both offer the new version at once. If the website has to say something new, put that live at the same moment.
+
+## After
+
+- Download Inkpluck from the website and open it.
+- In a copy of the previous version, choose **Check for Updates…** and install the update.
+
+## When something is wrong
+
+Open the previous release on GitHub, choose **Edit** and tick **Set as the latest release**. The website and the update check go back to it at once. Copies that already updated stay on the newer version until a higher one is released.
