@@ -112,6 +112,11 @@ struct ListNotices: View {
                 line(notice, opensStorage: model.reader.historyNeedsRepair || model.reader.needsHistoryTrim)
             }
             if let notice = model.clips.notice { line(notice) }
+            // The first launch after 1.0.0 makes the rows' small pictures. With hundreds of pictures that takes seconds, in
+            // which the list would look as if everything were gone.
+            if !model.reader.historySettingsReady, model.reader.historyNotice == nil, !model.isBlocked {
+                line("Getting your pictures ready…")
+            }
             if model.isBlocked, !model.isEmpty {
                 NoticeLine(text: "Inkpluck can’t see what you copy", button: "Open Clipboard Settings",
                            open: model.reader.requestHistoryAccess)

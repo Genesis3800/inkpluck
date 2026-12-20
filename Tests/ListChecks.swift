@@ -498,6 +498,9 @@ enum ListChecks {
     private static func checkStates(_ directory: URL) async throws {
         let empty = try await Stage(directory.appending(path: "empty"), filled: false)
         defer { empty.close() }
+        let wait = "Getting your pictures ready…"
+        try check(empty.spokenAtFirst.contains(wait) && !empty.spoken.contains(wait),
+                  "Until the saved pictures have been read, a line says that they are coming")
         func saysToResume() -> Bool { empty.spoken.contains("Choose Resume below to save what you copy.") }
         try check(empty.spoken.contains("Nothing copied yet") && !saysToResume(), "An empty list says what to do")
         empty.model.setPaused(true)
@@ -753,6 +756,8 @@ private final class Stage {
     let host: NSView
     let file: URL
     private(set) var closings = 0
+    /// What the list says before the saved pictures have been read.
+    private(set) var spokenAtFirst: [String] = []
     /// What the window was told about dragged items.
     private let preparation = PreparationStandIn(remembered: ReadingStage.build)
 
@@ -789,6 +794,8 @@ private final class Stage {
         panel.isReleasedWhenClosed = false
         panel.contentView = host
         panel.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        spokenAtFirst = Array(spoken)
         model.opened()
         if hasPictures { try await waitUntil("the history") { reader.historySettingsReady && reader.historyEntries.count == pictures } }
         try await settle()
