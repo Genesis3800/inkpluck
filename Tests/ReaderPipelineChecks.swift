@@ -356,7 +356,8 @@ enum ReaderPipelineChecks {
         let linkLine = NSMutableAttributedString(string: "Order seeds at ", attributes: [.font: font, .foregroundColor: NSColor.black])
         linkLine.append(NSAttributedString(string: address, attributes: [.font: font, .foregroundColor: blue]))
         let addressInk = sheet.ink(in: sheet.text(linkLine, x: 90, top: 310), blue: true)
-        let seeds = [["Seed", "Packets", "Price"], ["Basil", "4", "$3"], ["Carrot", "6", "$5"]]
+        // Two digits each, as macOS 27.3 can miss a digit that stands alone in the smaller copy.
+        let seeds = [["Seed", "Packets", "Price"], ["Basil", "14", "$3"], ["Carrot", "26", "$5"]]
         let columns: [CGFloat] = [90, 450, 790, 1130]
         for (row, values) in seeds.enumerated() {
             for (column, value) in values.enumerated() {

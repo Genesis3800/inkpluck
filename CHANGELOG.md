@@ -9,7 +9,7 @@ bullet points. Scripts/release refuses to release a version without its section.
 # What’s New
 Every Inkpluck release, newest first.
 
-## 1.1.0 · One window for everything you copy
+## 2.0.0 · One window for everything you copy
 
 - Text, links, colours and files now sit beside your pictures in one list. Click one to copy it again.
 - Press ⇧⌘C from any app to open Inkpluck, then type to search everything, including the words in your pictures.
