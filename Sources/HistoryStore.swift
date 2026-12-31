@@ -158,7 +158,7 @@ struct HistoryMoment: Codable, Sendable {
 }
 
 struct HistorySettings: Codable, Sendable {
-    static let imageLimits = 1...499
+    static let imageLimits = 1...1000
     /// The largest limit that 1.0.0 knows. While a picture is pinned it is written where 1.0.0 looks for the limit, as 1.0.0 counts
     /// pinned pictures too and would remove some.
     static let limitForOlderVersions = 499

@@ -780,9 +780,11 @@ final class ClipboardModel {
     /// is open, as its rows stay where they are then. Nor once the Mac's clock has gone ahead by much more than the time that
     /// really passed, as when the date is set wrong, which makes every item look old: then nothing goes for its age until the
     /// clock is right again, or until the next launch. The last look before this launch counts too, unless the Mac restarted.
+    /// Each look also sets the user's limit for pictures again where an older version has put it back to 499.
     func keepRemovingOldItems() async {
         var agreed = preferences.clocksAtLastLook ?? readClocks()
         while !Task.isCancelled {
+            await setChosenImageLimitAgain()
             let clocks = readClocks(), drift = clocks.drift(since: agreed) ?? 0
             if abs(drift) <= ClockReading.leeway { agreed = clocks }
             preferences.clocksAtLastLook = clocks
@@ -795,6 +797,23 @@ final class ClipboardModel {
             // Right after the launch the pictures are still being read.
             try? await clock.sleep(seconds: reader.historySettingsReady ? 60 : 1)
         }
+    }
+
+    /// 2.0.0 and 1.0.0 know at most 499 pictures, and write that back over a larger limit when they open the history, also while
+    /// this version runs. A larger one chosen in this version is then set again, as long as that removes nothing, so nothing is
+    /// asked either.
+    private func setChosenImageLimitAgain() async {
+        // The pictures are read again only when the limit saved beside them is 499 and the one here isn't. So a look while
+        // nothing has changed draws nothing again.
+        if let chosen = preferences.chosenImageLimit, chosen > HistorySettings.limitForOlderVersions, reader.historySettingsReady,
+           reader.imageLimit != HistorySettings.limitForOlderVersions,
+           await reader.savedImageLimit() == HistorySettings.limitForOlderVersions {
+            _ = await reader.refreshHistory()
+        }
+        guard reader.historySettingsReady, reader.storageConfirmation == nil, reader.imageLimit == HistorySettings.limitForOlderVersions,
+              let chosen = preferences.chosenImageLimit, chosen > reader.imageLimit,
+              reader.historyEntries.count(where: { $0.pin == nil }) <= chosen else { return }
+        await reader.requestImageLimit(chosen)
     }
 
     // MARK: Editing a text

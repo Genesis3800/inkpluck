@@ -253,7 +253,7 @@ enum SearchChecks {
     }
 
     private static func benchmark(_ pixels: CGImage, directory: URL) async throws {
-        let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 499, limit: 499)
+        let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 1000, limit: 1000)
         let store = HistoryStore(directory: directory)
         let filler = String(repeating: "sample screenshot text  ", count: 178)
         var expected: Set<UUID> = []
@@ -268,14 +268,14 @@ enum SearchChecks {
             let start = ProcessInfo.processInfo.systemUptime
             let result = try store.searchTranscriptIDs(TranscriptIndex.normalize("oVa"))
             times.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
-            guard result == expected else { throw CheckFailure("499-image search returned incorrect IDs.") }
+            guard result == expected else { throw CheckFailure("1000-image search returned incorrect IDs.") }
         }
         try check(try store.searchTranscriptIDs("%_") == expected && store.searchTranscriptIDs("_wrong").isEmpty,
-                  "Substring search treats wildcard characters literally at 499 images")
+                  "Substring search treats wildcard characters literally at 1000 images")
         let bytes = try directory.appending(path: "search-v1.sqlite").resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard bytes > 0 else { throw CheckFailure("Search database missing.") }
         times.sort()
-        print(String(format: "MEASURE 499 ~4 KiB transcripts; %d hits; warm lookup median %.2f ms, p95 %.2f ms; %d index bytes",
+        print(String(format: "MEASURE 1000 ~4 KiB transcripts; %d hits; warm lookup median %.2f ms, p95 %.2f ms; %d index bytes",
                      expected.count, times[10], times[19], bytes))
     }
 }

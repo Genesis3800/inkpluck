@@ -47,6 +47,12 @@ final class Preferences {
         get { (defaults.object(forKey: "chosenKeepTime") as? String).flatMap(KeepTime.init(rawValue:)) }
         set { defaults.set(newValue?.rawValue, forKey: "chosenKeepTime") }
     }
+    /// How many pictures the user last chose to keep, also in another running copy of Inkpluck. The limit beside the images
+    /// counts. 2.0.0 and 1.0.0 know at most 499 and write that back over a larger one, which is then set again.
+    var chosenImageLimit: Int? {
+        get { defaults.object(forKey: "chosenImageLimit") as? Int }
+        set { defaults.set(newValue, forKey: "chosenImageLimit") }
+    }
     /// The clocks at the last look for old items, so that the next launch can tell whether the date was put ahead since.
     var clocksAtLastLook: ClockReading? {
         get { defaults.data(forKey: "clocksAtLastLook").flatMap { try? JSONDecoder().decode(ClockReading.self, from: $0) } }

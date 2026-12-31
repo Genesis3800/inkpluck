@@ -513,6 +513,11 @@ final class ImageHistory {
 
     func refresh() async throws { try await send { .refresh(keeping: nil, $0) } }
 
+    /// The limit saved beside the pictures, which another running copy may have changed since they were read. While the index
+    /// is the same file this only looks at its date, and it needs no main thread.
+    @concurrent
+    func savedLimit() async -> Int? { try? store.settings().limit }
+
     /// Rebuilds a damaged list of images from the files that are still saved.
     func repair() async throws {
         try await send { .repair($0) }

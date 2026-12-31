@@ -276,6 +276,8 @@ final class PanelModel {
 
     /// Reads the list and the settings again, as another running copy may have changed them. Returns false if it can't.
     func refreshHistory() async -> Bool { (try? await history?.refresh()) != nil }
+    /// The limit for pictures saved beside them, as another running copy may have changed it. Nil if it can't be read.
+    func savedImageLimit() async -> Int? { await history?.savedLimit() }
 
     func requestImageLimit(_ limit: Int) async {
         guard HistorySettings.imageLimits.contains(limit), let history else { return }

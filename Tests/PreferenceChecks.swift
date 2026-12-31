@@ -190,6 +190,7 @@ enum PreferenceChecks {
         defer { window.close() }
         func field() -> NSTextField? { descendant(of: window.host) { $0.isEditable } }
         try await waitUntil("the number field") { field() != nil }
+        try check(texts(in: window.host).contains("A number from 1 to 1000"), "Up to 1000 pictures can be kept, as the hint says")
         func enter(_ text: String) throws {
             guard let field = field(), window.panel.makeFirstResponder(field),
                   let editor = window.panel.firstResponder as? NSTextView else {
@@ -198,14 +199,14 @@ enum PreferenceChecks {
             editor.insertText(text, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
             editor.insertNewline(nil)
         }
-        for invalid in ["0", "-1", "1.5", "1e2", "500", "ten", String(repeating: "9", count: 50)] {
+        for invalid in ["0", "-1", "1.5", "1e2", "1001", "ten", String(repeating: "9", count: 50)] {
             try enter(invalid)
             try await ReadingChecks.settle(0.05)
             guard chosen.isEmpty, field() != nil else { throw CheckFailure("The limit \(invalid) was taken.") }
         }
-        try enter(" 35 ")
+        try enter(" 1000 ")
         try await waitUntil("the menu coming back") { field() == nil }
-        try check(chosen == [35], "A typed limit must be a whole number in range, and is then used once")
+        try check(chosen == [1000], "A typed limit must be a whole number in range, and is then used once")
     }
 
     private static func checkStorage(directory: URL) async throws {

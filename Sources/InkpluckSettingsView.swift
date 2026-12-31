@@ -216,7 +216,15 @@ final class StorageSettings {
         return plan.change == .clear ? .everything(pictures: count, texts: clips.clips.count, unreadable: clips.hasUnreadable) : .pictures(count)
     }
 
-    func limitPictures(to limit: Int) async { await model.requestImageLimit(limit) }
+    func limitPictures(to limit: Int) async {
+        await model.requestImageLimit(limit)
+        rememberImageLimit(limit)
+    }
+
+    /// Remembers a limit for pictures once it has been saved beside them, where it counts, and nothing waits for an answer.
+    private func rememberImageLimit(_ limit: Int) {
+        if model.storageConfirmation == nil, model.imageLimit == limit { preferences.chosenImageLimit = limit }
+    }
 
     func limitTexts(to limit: Int) {
         let extra = clips.clips.count { $0.pin == nil } - limit
@@ -281,7 +289,10 @@ final class StorageSettings {
         historyWasBusy = false
         asked = nil
         switch removal {
-        case .pictures: await model.confirmStorageChange()
+        case .pictures:
+            let plan = model.storageConfirmation
+            await model.confirmStorageChange()
+            if case .limit(let limit)? = plan?.change { rememberImageLimit(limit) }
         case .texts(_, let limit):
             preferences.textLimit = limit
             clips.trim(to: limit)

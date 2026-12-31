@@ -686,7 +686,7 @@ extension HistoryChecks {
     }
 
     private static func checkMaximum(_ pixels: CGImage, directory: URL) async throws {
-        let ids = try await seedArchive(pixels, directory: directory, count: 501, limit: 1000)
+        let ids = try await seedArchive(pixels, directory: directory, count: 1002, limit: 2000)
         let seedID = ids[0]
         let index = directory.appending(path: "index.json")
         let seedFolder = directory.appending(path: "entry-\(seedID)")
@@ -696,50 +696,50 @@ extension HistoryChecks {
         let model = PanelModel(pasteboard: board, historyStore: store)
         model.startHistory()
         try await wait("oversized history migration") { model.historySettingsReady }
-        try expect(model.imageLimit == 499 && model.historyEntries.count == 501 && model.needsHistoryTrim,
-                   "An oversized legacy archive adopts the 499 limit and preserves its images for review")
+        try expect(model.imageLimit == 1000 && model.historyEntries.count == 1002 && model.needsHistoryTrim,
+                   "An oversized legacy archive adopts the 1000 limit and preserves its images for review")
         let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String: Any]
-        try expect((saved["preferences"] as? [String: Any])?["limit"] as? Int == 499,
+        try expect((saved["preferences"] as? [String: Any])?["limit"] as? Int == 1000,
                    "The upgraded image limit is persisted")
-        await model.requestImageLimit(500)
-        try expect(model.imageLimit == 499 && model.storageConfirmation == nil, "Settings rejects a custom limit of 500")
+        await model.requestImageLimit(1001)
+        try expect(model.imageLimit == 1000 && model.storageConfirmation == nil, "Settings rejects a custom limit of 1001")
         let stamp = HistoryClipboardVersion(board)
-        for bad in [0, 500, Int.max] {
+        for bad in [0, 1001, Int.max] {
             let proposal = HistoryChange.limit(bad).plan(for: model.historyEntries.map(\.id))
             do {
                 _ = try store.apply(proposal, clipboard: stamp, requestedAt: .now)
                 throw HistoryFailure("Archive accepted invalid limit")
             } catch is CocoaError { }
         }
-        try expect(try store.settings().limit == 499, "The on-disk store enforces both ends of the 1–499 range")
+        try expect(try store.settings().limit == 1000, "The on-disk store enforces both ends of the 1–1000 range")
         let different = try await ImageImport.decode(.bytes(variant(pixels, number: 75)))
         let blocked = try await store.insert(different)
         let beforeApproval = try await store.snapshot()
-        try expect(blocked == nil && beforeApproval.entries.count == 501,
+        try expect(blocked == nil && beforeApproval.entries.count == 1002,
                    "A new capture cannot silently trim an oversized library before confirmation")
         board.clearContents()
         let source = try Data(contentsOf: seedFolder.appending(path: "image.png"))
         guard board.setData(source, forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
         try await wait("legacy duplicate promotion") { model.historyEntries.first?.id == seedID }
-        try expect(model.historyEntries.count == 501, "Promoting a duplicate preserves all legacy rows in the list")
-        await model.requestImageLimit(499)
-        try expect(model.storageConfirmation?.affectedIDs.count == 2, "Trimming 501 images to 499 previews two removals")
+        try expect(model.historyEntries.count == 1002, "Promoting a duplicate preserves all legacy rows in the list")
+        await model.requestImageLimit(1000)
+        try expect(model.storageConfirmation?.affectedIDs.count == 2, "Trimming 1002 images to 1000 previews two removals")
         model.cancelStorageChange()
-        try expect(model.historyEntries.count == 501, "Cancel preserves the entire oversized archive")
-        let retained = Array(model.historyEntries.prefix(499).map(\.id))
-        await model.requestImageLimit(499)
+        try expect(model.historyEntries.count == 1002, "Cancel preserves the entire oversized archive")
+        let retained = Array(model.historyEntries.prefix(1000).map(\.id))
+        await model.requestImageLimit(1000)
         await model.confirmStorageChange()
         try expect(!model.needsHistoryTrim && model.historyEntries.map(\.id) == retained,
-                   "Confirm retains exactly the newest 499 images")
+                   "Confirm retains exactly the newest 1000 images")
         board.clearContents()
         guard board.setData(try variant(pixels, number: 75), forType: .png) else { throw HistoryFailure("Private clipboard unavailable") }
         try await wait("capture at the maximum") { model.historyEntries.first?.id != retained.first }
-        try expect(model.historyEntries.count == 499 && model.historyEntries.dropFirst().map(\.id) == Array(retained.dropLast()),
+        try expect(model.historyEntries.count == 1000 && model.historyEntries.dropFirst().map(\.id) == Array(retained.dropLast()),
                    "A capture at capacity replaces exactly the oldest image")
         await model.finishHistory()
         let restarted = try await HistoryStore(directory: directory).snapshot()
-        try expect(restarted.settings.limit == 499 && restarted.entries.map(\.id) == model.historyEntries.map(\.id),
-                   "Relaunch preserves all 499 retained rows in order")
+        try expect(restarted.settings.limit == 1000 && restarted.entries.map(\.id) == model.historyEntries.map(\.id),
+                   "Relaunch preserves all 1000 retained rows in order")
         try await checkConcurrentScan(directory: directory, before: restarted)
     }
 

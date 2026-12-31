@@ -9,6 +9,7 @@ enum PinChecks {
         try await checkLargestLimit(directory.appending(path: "largest"))
         try await checkOverLimit(directory.appending(path: "over-limit"))
         try await checkLimitWrittenBack(directory.appending(path: "written-back"))
+        try await checkLimitSetAgain(directory.appending(path: "set-again"))
         try await checkTwoStores(directory.appending(path: "two-stores"))
         try await checkRememberedList(directory.appending(path: "remembered"))
         try await checkOldFormat(directory.appending(path: "old-format"))
@@ -164,21 +165,21 @@ enum PinChecks {
         let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: 0)))
-        let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 501, limit: 499)
+        let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 1002, limit: 1000)
         let store = HistoryStore(directory: directory)
         try store.setPin(1, for: ids[0])
         try store.setPin(2, for: ids[1])
         let model = try await started(directory, board)
-        try check(!model.needsHistoryTrim, "Pinned pictures on top of the largest limit need no trim")
+        try check(!model.needsHistoryTrim && model.imageLimit == 1000, "Pinned pictures on top of the largest limit need no trim")
         _ = try await collect(1, in: model, from: board)
         let replaced = try await store.snapshot()
-        try check(model.historyEntries.count == 501 && !model.historyEntries.contains { $0.id == ids[2] } &&
+        try check(model.historyEntries.count == 1002 && !model.historyEntries.contains { $0.id == ids[2] } &&
                   replaced.entries.map(\.id) == model.historyEntries.map(\.id),
                   "At the largest limit a copy still replaces the oldest unpinned picture")
         await model.pinImage(ids[0], at: nil)
-        try check(!model.needsHistoryTrim && model.historyEntries.count == 500, "Unpinning at the largest limit leaves no picture too many")
+        try check(!model.needsHistoryTrim && model.historyEntries.count == 1001, "Unpinning at the largest limit leaves no picture too many")
         _ = try await collect(2, in: model, from: board)
-        try check(model.historyEntries.count == 500, "New copies are still collected after unpinning at the largest limit")
+        try check(model.historyEntries.count == 1001, "New copies are still collected after unpinning at the largest limit")
         await model.finishHistory()
     }
 
@@ -215,15 +216,183 @@ enum PinChecks {
         await model.finishHistory()
     }
 
-    /// What the review saw happen: an older version writes back 499, the largest limit it knows, beside more pictures than that.
+    /// What 2.0.0 and 1.0.0 do when they read a limit above 499, the largest they know: they use 499 and save it at once. 1.0.0
+    /// writes back only what it knows, as whenever it saves.
+    private static func visit(as version: String, _ index: URL) throws {
+        if version == "1.0.0" {
+            var old = try JSONDecoder().decode(OldIndex.self, from: Data(contentsOf: index))
+            if let settings = old.preferences, settings.limit > 499 {
+                old.preferences = OldIndex.Settings(limit: 499, isPaused: settings.isPaused, ignoredClipboard: settings.ignoredClipboard,
+                                                    clearedAt: settings.clearedAt)
+            }
+            try JSONEncoder().encode(old).write(to: index, options: .atomic)
+            return
+        }
+        var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any] ?? [:]
+        var preferences = saved["preferences"] as? [String: Any] ?? [:]
+        if let limit = saved["limit"] { preferences["limit"] = limit }
+        guard let limit = preferences["limit"] as? Int, limit > 499 else { return }
+        // While a picture is pinned, 2.0.0 keeps its own limit apart and writes its largest one where 1.0.0 looks.
+        let isPinned = (saved["entries"] as? [[String: Any]] ?? []).contains { $0["pin"] != nil }
+        saved["limit"] = isPinned ? 499 : nil
+        preferences["limit"] = 499
+        saved["preferences"] = preferences
+        try JSONSerialization.data(withJSONObject: saved).write(to: index, options: .atomic)
+    }
+
+    /// What the review saw happen with only the limit raised: an older version writes back 499 beside more pictures than that,
+    /// and the next copy removed every picture beyond it.
     private static func checkLimitWrittenBack(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
         let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: 0)))
-        let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 600, limit: 499)
-        let store = HistoryStore(directory: directory)
-        let saved = try await store.insert(ImageImport.decode(.bytes(ReadingStage.picture(number: 1))))
-        let kept = try await store.snapshot()
-        try check(saved == nil && Set(kept.entries.map(\.id)) == Set(ids) && kept.settings.limit == 499,
-                  "With 499 written back by an older version beside 600 pictures, the next copy keeps every picture")
+        for version in ["2.0.0", "1.0.0"] {
+            let folder = directory.appending(path: version)
+            let ids = try await HistoryChecks.seedArchive(pixels, directory: folder, count: 600, limit: 600)
+            try visit(as: version, folder.appending(path: "index.json"))
+            let store = HistoryStore(directory: folder)
+            let saved = try await store.insert(ImageImport.decode(.bytes(ReadingStage.picture(number: 1))))
+            let kept = try await store.snapshot()
+            try check(saved == nil && Set(kept.entries.map(\.id)) == Set(ids) && kept.settings.limit == 499,
+                      "After \(version) wrote back 499 beside 600 pictures, the next copy keeps every picture")
+            let model = try await started(folder, board)
+            try check(model.needsHistoryTrim && model.imageLimit == 499,
+                      "After \(version) the list asks to remove the oldest pictures, and Settings shows 499")
+            await model.requestImageLimit(600)
+            try check(model.storageConfirmation == nil && model.imageLimit == 600 && !model.needsHistoryTrim,
+                      "After \(version) the limit can be set back to 600, which removes nothing")
+            let new = try await collect(2, in: model, from: board)
+            let after = try await store.snapshot().entries.map(\.id)
+            try check(after.count == 600 && after.first == new && !after.contains(ids[0]) && model.historyEntries.map(\.id) == after,
+                      "After \(version) a new copy is saved again, and pushes out only the oldest picture")
+            await model.finishHistory()
+        }
+
+        let pinned = directory.appending(path: "pinned"), index = pinned.appending(path: "index.json")
+        let ids = try await HistoryChecks.seedArchive(pixels, directory: pinned, count: 600, limit: 600)
+        let store = HistoryStore(directory: pinned)
+        try store.setPin(1, for: ids[0])
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any]
+        try check((saved?["preferences"] as? [String: Any])?["limit"] as? Int == 499 && saved?["limit"] as? Int == 600 &&
+                  store.settings().limit == 600,
+                  "While a picture is pinned, 1.0.0 finds 499 where it looks for the limit, and this version keeps its own 600")
+    }
+
+    /// A limit above 499 that was chosen in this version is set again at the next launch after an older version wrote back 499.
+    private static func checkLimitSetAgain(_ directory: URL) async throws {
+        // Each history has a clipboard of its own, as a picture noticed on one is saved at the next launch.
+        let boards = (0..<3).map { _ in NSPasteboard.forChecks() }
+        defer { boards.forEach { $0.releaseGlobally() } }
+        let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: 0)))
+        let defaults = MemoryDefaults(), clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips")))
+        clips.start()
+        /// Chooses the limit in Settings.
+        func choose(_ limit: Int, in folder: URL, _ board: NSPasteboard) async throws {
+            let model = try await started(folder, board)
+            await StorageSettings(model: model, preferences: Preferences(defaults: defaults), clips: clips).limitPictures(to: limit)
+            await model.finishHistory()
+        }
+        /// Starts Inkpluck and waits until its first look for old items is over.
+        func launched(_ folder: URL, _ board: NSPasteboard) async throws -> PanelModel {
+            let model = try await started(folder, board), clock = ManualReadingClock()
+            let list = ClipboardModel(reader: model, clips: clips, preferences: Preferences(defaults: defaults), pasteboard: board, clock: clock)
+            let looking = Task { await list.keepRemovingOldItems() }
+            try await waitUntil("the first look") { clock.sleepers(until: 60) == 1 }
+            looking.cancel()
+            try await clock.pass(60)
+            return model
+        }
+
+        let fewer = directory.appending(path: "495")
+        let kept = Set(try await HistoryChecks.seedArchive(pixels, directory: fewer, count: 495, limit: 499))
+        try await choose(1000, in: fewer, boards[0])
+        try visit(as: "2.0.0", fewer.appending(path: "index.json"))
+        let model = try await launched(fewer, boards[0])
+        try check(model.imageLimit == 1000 && model.storageConfirmation == nil,
+                  "After 2.0.0 wrote back 499 beside 495 pictures, the next launch sets the chosen 1000 again without asking")
+        for number in 1...5 { _ = try await collect(number, in: model, from: boards[0]) }
+        try check(model.historyEntries.count == 500 && Set(model.historyEntries.map(\.id)).isSuperset(of: kept),
+                  "So new pictures push out none of them")
+        await model.finishHistory()
+
+        let more = directory.appending(path: "600")
+        let all = Set(try await HistoryChecks.seedArchive(pixels, directory: more, count: 600, limit: 600))
+        try await choose(1000, in: more, boards[1])
+        try visit(as: "1.0.0", more.appending(path: "index.json"))
+        let again = try await launched(more, boards[1])
+        try check(again.imageLimit == 1000 && !again.needsHistoryTrim && again.historyNotice == nil,
+                  "After 1.0.0 wrote back 499 beside 600 pictures, the next launch sets 1000 again, and the list asks nothing")
+        let new = try await collect(6, in: again, from: boards[1])
+        try check(again.historyEntries.count == 601 && again.historyEntries.first?.id == new && Set(again.historyEntries.map(\.id)).isSuperset(of: all),
+                  "So saving goes on without Settings, and every picture stays")
+        await again.finishHistory()
+
+        let few = directory.appending(path: "few")
+        _ = try await seed(3, in: few)
+        try await choose(1000, in: few, boards[2])
+        try await choose(499, in: few, boards[2])
+        try visit(as: "2.0.0", few.appending(path: "index.json"))
+        let same = try await launched(few, boards[2])
+        try check(same.imageLimit == 499, "A limit of 499 chosen in this version is never raised")
+        await same.finishHistory()
+        try await choose(1000, in: few, boards[2])
+        // As 2.0.0 saves a limit chosen there.
+        try saveLimit(300, in: few)
+        let other = try await launched(few, boards[2])
+        try check(other.imageLimit == 300, "A limit other than 499 that an older version saved stays")
+        await other.finishHistory()
+
+        /// Chooses 1000 and looks for old items each minute, as Inkpluck does. While it runs, `version` opens the history once,
+        /// and the next minute's look follows. Also gives what the list heard at a look before that, when nothing had changed.
+        func visited(by version: String, _ folder: URL, _ board: NSPasteboard) async throws
+            -> (model: PanelModel, heard: [String], stop: @MainActor () async throws -> Void) {
+            let model = try await started(folder, board), clock = ManualReadingClock(), preferences = Preferences(defaults: defaults)
+            await StorageSettings(model: model, preferences: preferences, clips: clips).limitPictures(to: 1000)
+            let list = ClipboardModel(reader: model, clips: clips, preferences: preferences, pasteboard: board, clock: clock)
+            let looking = Task { await list.keepRemovingOldItems() }
+            try await waitUntil("the first look") { clock.sleepers(until: 60) == 1 }
+            let heard = EventList()
+            withObservationTracking { _ = model.historyEntries } onChange: { heard.add("the pictures") }
+            try await clock.pass(60)
+            try await waitUntil("the next look") { clock.sleepers(until: 120) == 1 }
+            let before = heard.all
+            try visit(as: version, folder.appending(path: "index.json"))
+            try await clock.pass(60)
+            try await waitUntil("the look after the visit") { clock.sleepers(until: 180) == 1 }
+            return (model, before, {
+                looking.cancel()
+                try await clock.pass(60)
+                await model.finishHistory()
+            })
+        }
+        func limit(in folder: URL) throws -> Int { try HistoryStore(directory: folder).settings().limit }
+
+        let running = directory.appending(path: "running-495"), runningBoard = NSPasteboard.forChecks()
+        defer { runningBoard.releaseGlobally() }
+        let seeded = Set(try await HistoryChecks.seedArchive(pixels, directory: running, count: 495, limit: 499))
+        let visitedNow = try await visited(by: "2.0.0", running, runningBoard)
+        try check(visitedNow.model.imageLimit == 1000 && limit(in: running) == 1000 && visitedNow.model.storageConfirmation == nil,
+                  "While this version runs, 2.0.0 writes back 499 beside 495 pictures, and the next minute's look sets 1000 again without asking")
+        for number in 1...5 { _ = try await collect(number, in: visitedNow.model, from: runningBoard) }
+        try check(visitedNow.model.historyEntries.count == 500 && Set(visitedNow.model.historyEntries.map(\.id)).isSuperset(of: seeded),
+                  "So new pictures push out none of them meanwhile")
+        try await visitedNow.stop()
+
+        let runningMore = directory.appending(path: "running-600"), moreBoard = NSPasteboard.forChecks()
+        defer { moreBoard.releaseGlobally() }
+        let seededMore = Set(try await HistoryChecks.seedArchive(pixels, directory: runningMore, count: 600, limit: 600))
+        let visitedMore = try await visited(by: "1.0.0", runningMore, moreBoard)
+        try check(visitedMore.model.imageLimit == 1000 && limit(in: runningMore) == 1000 && !visitedMore.model.needsHistoryTrim
+                      && visitedMore.model.historyNotice == nil,
+                  "While this version runs, 1.0.0 writes back 499 beside 600 pictures, and the next minute's look sets 1000 again, and the list asks nothing")
+        let newest = try await collect(6, in: visitedMore.model, from: moreBoard)
+        try check(visitedMore.model.historyEntries.count == 601 && visitedMore.model.historyEntries.first?.id == newest
+                      && Set(visitedMore.model.historyEntries.map(\.id)).isSuperset(of: seededMore),
+                  "So saving goes on meanwhile, and every picture stays")
+        try await visitedMore.stop()
+        try check(visitedNow.heard.isEmpty && visitedMore.heard.isEmpty,
+                  "A minute's look while nothing has changed doesn't read the pictures again, so the list isn't drawn again")
+        await clips.finish()
     }
 
     private static func checkTwoStores(_ directory: URL) async throws {
