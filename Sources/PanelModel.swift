@@ -95,6 +95,8 @@ final class PanelModel {
     @ObservationIgnored private var displayedProgress: (image: UUID, progress: LoadProgress)?
     @ObservationIgnored private var savedImageRanges: [NSRange]?
     @ObservationIgnored private var confirmation: Task<Void, Never>?
+    /// What quitting waits for. Quit can be asked for again, and then waits for the same.
+    @ObservationIgnored private var quitWait: Task<Void, Never>?
 
     /// A selection that Delete or Remove took away, which ⌘Z puts back.
     private enum Removal {
@@ -198,7 +200,27 @@ final class PanelModel {
         history?.resumeCaptureAfterUpdate()
     }
 
-    func stopHistoryCapture() -> Task<Void, Never>? { history?.stopCapturing() }
+    /// For quitting: saves no more copies, and returns what waits until the pictures copied before are saved. A picture file on a
+    /// disk that has stopped answering must not keep Inkpluck from quitting, so the wait ends after ten seconds at the latest, well
+    /// beyond the three that five very large pictures take. It needs no main thread, which AppKit can keep busy then.
+    func stopHistoryCapture() -> Task<Void, Never>? {
+        guard let writer = history?.stopCapturing() else { return nil }
+        if let quitWait { return quitWait }
+        // Whichever comes first ends the wait: the last picture saved, or the time up.
+        let (ended, end) = AsyncStream<Void>.makeStream()
+        let limit = Task { @concurrent in
+            try? await Task.sleep(for: .seconds(10))
+            end.finish()
+        }
+        Task { @concurrent in
+            await writer.value
+            end.finish()
+            limit.cancel()
+        }
+        let wait = Task(name: "Wait for the pictures before quitting") { @concurrent in for await _ in ended {} }
+        quitWait = wait
+        return wait
+    }
     func requestHistoryAccess() { history?.requestAccess() }
 
     var imageLimit: Int { history?.limit ?? 20 }

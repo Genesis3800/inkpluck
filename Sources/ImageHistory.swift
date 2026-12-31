@@ -518,7 +518,12 @@ final class ImageHistory {
     func pauseCaptureForUpdate(_ drained: @escaping @MainActor () -> Void) {
         // Leave unread clipboard images for next launch. Drain already accepted captures before checking the edited row.
         monitor?.suspendedForUpdate = true
+        // A picture file on a disk that has stopped answering must not hold up the update, nor a quit while one waits to be
+        // installed. So this waits ten seconds at most, as quitting does. It answers once: when the pictures are saved, or when
+        // the time is up.
+        let answered = Mutex(false)
         let notify: @Sendable () -> Void = {
+            guard answered.withLock({ taken in defer { taken = true }; return !taken }) else { return }
             // Quit can start inside a main-queue action. AppKit runs a nested modal loop
             // there, so a main-queue task cannot deliver the checkpoint.
             let loop = CFRunLoopGetMain()
@@ -529,6 +534,11 @@ final class ImageHistory {
         guard let commands, case .enqueued = commands.yield(.drain(notify)) else {
             notify()
             return
+        }
+        // It needs no main thread, which AppKit can keep busy then.
+        Task { @concurrent in
+            try? await Task.sleep(for: .seconds(10))
+            notify()
         }
     }
 

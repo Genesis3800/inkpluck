@@ -28,6 +28,8 @@ enum PinChecks {
         try await checkOwnCopies(directory.appending(path: "own"))
         try await checkNewLogin(directory.appending(path: "login"))
         try await checkCrashes(directory.appending(path: "crashes"))
+        try await checkQuitWithAStuckPicture(directory.appending(path: "quit"))
+        try await checkUpdateWithAStuckPicture(directory.appending(path: "update"))
         try await checkTwoRunningCopies(directory.appending(path: "two-copies"))
         try await checkPausesWithAnEnd(directory.appending(path: "pause-ends"))
         try await checkPausesAcrossLaunches(directory.appending(path: "pause-launches"))
@@ -1067,6 +1069,63 @@ enum PinChecks {
                   "A text copied in an excluded app before a crash stays out at the next launch")
         await third.finishHistory()
         await model.finishHistory()
+    }
+
+    /// Quitting waits for the pictures copied before it, but not for ever. A picture file on a disk that has stopped answering
+    /// holds up its save for as long as the disk does. Here another running copy holds the history's lock, which does the same.
+    private static func checkQuitWithAStuckPicture(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let model = try await started(directory, board)
+        let held = EventList(), done = DispatchSemaphore(value: 0), file = directory.appending(path: ".lock")
+        Thread.detachNewThread {
+            guard let lock = try? HeldLock(file) else { return }
+            held.add("held")
+            // Well beyond the time that quitting waits, so that a quit which waits for the save shows.
+            _ = done.wait(timeout: .now() + 15)
+            lock.release()
+        }
+        try await waitUntil("the lock") { held.all == ["held"] }
+        try copyPicture(1, to: board)
+        model.checkClipboard()
+        let asked = ContinuousClock.now
+        await model.stopHistoryCapture()?.value
+        let waited = ContinuousClock.now - asked
+        done.signal()
+        await model.finishHistory()
+        try check(waited > .seconds(9) && waited < .seconds(12), "Quitting waits ten seconds for a picture that can't be saved, and then goes on")
+    }
+
+    /// With an update waiting to be installed, quitting first saves the edit for it, once the pictures copied before are saved,
+    /// and so does Install and Relaunch. Here the picture's save doesn't end before the check lets it.
+    private static func checkUpdateWithAStuckPicture(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let model = try await started(directory, board)
+        let held = EventList(), answers = EventList(), done = DispatchSemaphore(value: 0), file = directory.appending(path: ".lock")
+        Thread.detachNewThread {
+            guard let lock = try? HeldLock(file) else { return }
+            held.add("held")
+            _ = done.wait(timeout: .now() + 60)
+            lock.release()
+        }
+        try await waitUntil("the lock") { held.all == ["held"] }
+        try copyPicture(1, to: board)
+        model.checkClipboard()
+        let asked = ContinuousClock.now
+        model.finishEditingForUpdate { result in
+            if case .success = result { answers.add("saved") } else { answers.add("failed") }
+        }
+        while answers.all.isEmpty, ContinuousClock.now - asked < .seconds(15) { try await Task.sleep(for: .milliseconds(20)) }
+        let waited = ContinuousClock.now - asked
+        // The picture is saved after all. The update must not go on a second time then.
+        done.signal()
+        try await waitUntil("the picture") { model.historyEntries.count == 1 }
+        await model.finishHistory()
+        try await ReadingChecks.settle(0.5)
+        try check(waited > .seconds(9) && waited < .seconds(12) && answers.all.first == "saved",
+                  "An update waits ten seconds for a picture that can't be saved, and then goes on")
+        try check(answers.all == ["saved"], "When that picture is saved after all, the update doesn't go on a second time")
     }
 
     private static func checkTwoRunningCopies(_ directory: URL) async throws {
