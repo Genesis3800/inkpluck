@@ -97,11 +97,13 @@ enum ImageImport {
         return isPrivate(pasteboard) ? ([], 0) : (inputs, skipped)
     }
 
-    /// Office apps add a picture of copied cells or text. The text is what was copied.
+    /// Office apps add a picture of copied cells or text. The text is what was copied. BMP and ICO have names of Microsoft's
+    /// too, but they are pictures, not a mark of Office.
     @MainActor
     private static func picturesText(_ pasteboard: NSPasteboard) -> Bool {
-        (pasteboard.types ?? []).contains { $0.rawValue.hasPrefix("com.microsoft.") }
-            && pasteboard.string(forType: .string).map { !Clip.title(of: $0).isEmpty } == true
+        (pasteboard.types ?? []).contains {
+            $0.rawValue.hasPrefix("com.microsoft.") && !isImage($0.rawValue) && $0.rawValue != UTType.ico.identifier
+        } && pasteboard.string(forType: .string).map { !Clip.title(of: $0).isEmpty } == true
     }
 
     @MainActor

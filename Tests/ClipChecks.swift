@@ -264,6 +264,12 @@ enum ClipChecks {
             try check(pictures() == 0, "Cells copied in Excel don't also become a picture")
             try put([item([office: Data([1]), .png: png])], on: board)
             try check(pictures() == 1, "A picture copied in PowerPoint is a picture")
+            var counts: [Int] = []
+            for format in ["com.microsoft.bmp", "com.microsoft.ico"] {
+                try put([item([.png: png, .init(format): png, .string: Data("Figure 3: revenue".utf8)])], on: board)
+                counts.append(pictures())
+            }
+            try check(counts == [1, 1], "A picture copied with a caption is a picture, also when the copy offers it as BMP or ICO")
             try put([item([.png: png, .string: Data("\u{FFFC}".utf8)])], on: board)
             try check(pictures() == 1 && ClipImport.capture(from: board) == nil, "The character that stands for a picture isn't a text")
         }
