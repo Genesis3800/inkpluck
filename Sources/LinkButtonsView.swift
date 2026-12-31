@@ -253,16 +253,32 @@ final class LinkButtonsView: NSView {
         super.rightMouseDown(with: event)
     }
 
-    /// Right-clicking also works while a selection hides the link's button.
+    /// Right-clicking also works while a selection hides the link's button. The menu first names the address as the browser
+    /// will open it, as a QR code doesn't show it.
     func menuItems(for event: NSEvent) -> [NSMenuItem] {
         let point = convert(event.locationInWindow, from: nil)
         guard let link = button(at: point)?.link ?? linkText(at: point) else { return [] }
-        return [("Copy Link", #selector(copyTarget(_:))), ("Open Link", #selector(openTarget(_:)))].map { title, action in
+        // Only shown, never chosen.
+        let address = NSMenuItem(title: Self.shortened(link.url), action: nil, keyEquivalent: "")
+        address.isEnabled = false
+        return [address] + [("Copy Link", #selector(copyTarget(_:))), ("Open Link", #selector(openTarget(_:)))].map { title, action in
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
             item.representedObject = link
             return item
         }
+    }
+
+    /// The address as the browser will open it, in at most `limit` characters. What is left out comes from the middle, and
+    /// the site is always shown whole.
+    static func shortened(_ url: URL, limit: Int = 60) -> String {
+        let address = url.absoluteString
+        guard address.count > limit else { return address }
+        let start = address.range(of: "://")?.upperBound ?? address.startIndex
+        let end = address[start...].firstIndex { "/?#".contains($0) } ?? address.endIndex
+        let head = max(address.distance(from: address.startIndex, to: end), (limit - 1) / 2), tail = max(0, limit - 1 - head)
+        guard head + tail < address.count else { return address }
+        return "\(address.prefix(head))…\(address.suffix(tail))"
     }
 
     @objc private func copyTarget(_ sender: NSMenuItem) {

@@ -11,6 +11,7 @@ enum LinkChecks {
         try await checkReaderLinks()
         try await checkCrowdsAndTinyText()
         try await checkClicks()
+        try await checkCodeMenu()
         try await checkUnreadLink()
         try await checkPanel(directory: directory.appending(path: "panel"))
         try await checkTable(directory: directory.appending(path: "table"))
@@ -253,6 +254,37 @@ enum LinkChecks {
         try check(before && smaller && full.buttons.visibleLabel == nil, "The label stays in view when the window gets smaller, and goes when the pointer is outside")
     }
 
+    /// A QR code doesn't show its address, so right-clicking it names the address first, as the browser will open it.
+    private static func checkCodeMenu() async throws {
+        let address = "https://sign-in.example.net/session?next=https%3A%2F%2Fbank.example%2F"
+        let host = "account-security-check.sign-in.example.net.verify-session.example.org"
+        let codes = try [(address, CGFloat(60)), ("https://\(host)/login?step=2", 380)].map { link, x in
+            try unwrap(URL(string: link).flatMap { ImageLink(url: $0, letters: [CGRect(x: x, y: 120, width: 160, height: 160)]) })
+        }
+        var opened: [URL] = []
+        let image = NSImage(size: CGSize(width: 600, height: 400), flipped: false) { NSColor.white.setFill(); $0.fill(); return true }
+        let stage = Stage(SelectionCanvas(image: image, links: codes, openLink: { opened.append($0.url); return true }, zoom: CanvasZoom()),
+                          size: CGSize(width: 648, height: 448))
+        defer { stage.close() }
+        try await waitUntil("canvas") { stage.hasCanvas }
+        func menu(on code: ImageLink) throws -> NSMenu {
+            let middle = stage.canvas.region(for: code.bounds, image: stage.canvas.imageRect)
+            guard let menu = stage.canvas.menu(for: try stage.event(.rightMouseDown, at: CGPoint(x: middle.midX, y: middle.midY))) else {
+                throw CheckFailure("No menu on the QR code.")
+            }
+            menu.update()
+            return menu
+        }
+        let first = try menu(on: codes[0])
+        let titles = first.items.map(\.title)
+        try check(titles == ["https://sign-in.example.net/s…=https%3A%2F%2Fbank.example%2F", "Copy Link", "Open Link"] && !first.items[0].isEnabled,
+                  "Right-clicking a QR code first names its address, shortened in the middle with the site whole, in a line that can't be chosen" +
+                    (titles.count == 3 ? "" : ", not \(titles)"))
+        if let open = first.items.last, let action = open.action { NSApp.sendAction(action, to: open.target, from: open) }
+        try check(opened.map(\.absoluteString) == [address], "Open Link then opens that address")
+        try check(try menu(on: codes[1]).items.first?.title == "https://\(host)…", "A site too long for the menu is still shown whole")
+    }
+
     /// A link can have a button where its letters have no position to select.
     private static func checkUnreadLink() async throws {
         let pixels = try await ImageImport.decode(.bytes(page(["HARBOR LANTERN MEADOW"])))
@@ -375,14 +407,15 @@ enum LinkChecks {
         func menu(at point: CGPoint) throws -> NSMenu? { stage.canvas.menu(for: try stage.event(.rightMouseDown, at: point)) }
         let onLink = stage.canvas.region(for: page.letters[page.letters.count / 2], image: stage.canvas.imageRect)
         guard let items = try menu(at: CGPoint(x: onLink.midX, y: onLink.midY))?.items else { throw CheckFailure("No menu on the link.") }
-        try check(items.map(\.title) == ["Copy Link", "Open Link", "", "Copy Selection"], "Right-clicking a link offers Copy Link and Open Link")
-        for item in items.prefix(2) { if let action = item.action { NSApp.sendAction(action, to: item.target, from: item) } }
+        try check(items.map(\.title) == ["https://example.com/abcd", "Copy Link", "Open Link", "", "Copy Selection"],
+                  "Right-clicking a link names its address and offers Copy Link and Open Link")
+        for item in items.dropFirst().prefix(2) { if let action = item.action { NSApp.sendAction(action, to: item.target, from: item) } }
         try check(board.string(forType: .string) == "https://example.com/abcd" && opened.last == page.url && model.selectionText == "age is htt",
                   "Both work while a selection hides the button")
 
         model.clearAllFragments()
         try await waitUntil("button returns") { shows(page) }
-        try check(try menu(at: CGPoint(x: onLink.midX, y: onLink.midY))?.items.map(\.title) == ["Copy Link", "Open Link"]
+        try check(try menu(at: CGPoint(x: onLink.midX, y: onLink.midY))?.items.map(\.title) == ["https://example.com/abcd", "Copy Link", "Open Link"]
                     && menu(at: CGPoint(x: 2, y: 2)) == nil, "Without a selection, only links have a menu")
 
         // A drag hides the button on its way, not only when it ends.
