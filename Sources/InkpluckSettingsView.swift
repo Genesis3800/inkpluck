@@ -196,6 +196,8 @@ final class StorageSettings {
     @ObservationIgnored private var pinned: Set<UUID> = []
     /// Whether it is looking for old items. That waits until copied pictures have been saved, which can take seconds.
     private(set) var isLooking = false
+    /// Whether Clear Everything asks again because history was busy when the user answered. Nothing was removed then.
+    private(set) var historyWasBusy = false
 
     init(model: PanelModel, preferences: Preferences, clips: ClipHistory) {
         self.model = model
@@ -205,7 +207,11 @@ final class StorageSettings {
 
     /// What the user is asked about now. For pictures the model asks, also once more when they have changed on disk meanwhile.
     var removal: Removal? {
-        guard let plan = model.storageConfirmation else { return asked }
+        guard let plan = model.storageConfirmation else {
+            // While an update is being installed the pictures can't be cleared, and Inkpluck is about to quit.
+            if case .everything = asked, model.finishingUpdate { return nil }
+            return asked
+        }
         let count = plan.affectedIDs.count
         return plan.change == .clear ? .everything(pictures: count, texts: clips.clips.count, unreadable: clips.hasUnreadable) : .pictures(count)
     }
@@ -254,16 +260,25 @@ final class StorageSettings {
     }
 
     func clearEverything() {
+        historyWasBusy = false
         asked = .everything(pictures: model.historyEntries.count, texts: clips.clips.count, unreadable: clips.hasUnreadable)
     }
 
+    /// What the question says below it.
+    func details(of removal: Removal) -> String {
+        guard historyWasBusy, case .everything = removal else { return removal.details }
+        return "History is being updated, so nothing was removed. Try again in a moment. " + removal.details
+    }
+
     func cancel() {
+        historyWasBusy = false
         asked = nil
         model.cancelStorageChange()
     }
 
     func confirm() async {
         guard let removal else { return }
+        historyWasBusy = false
         asked = nil
         switch removal {
         case .pictures: await model.confirmStorageChange()
@@ -278,9 +293,20 @@ final class StorageSettings {
             await save(time)
             await model.keepTime.removeOldItems(from: model, clips, keeping: pinned)
         case .everything:
-            clips.removeAll()
+            // The pictures go first, as their change can be refused, fail or ask again. The texts go only once the pictures have,
+            // and only those there were when the user answered, also those another running copy had saved by then. A text
+            // copied meanwhile stays.
+            clips.refresh()
+            let newest = clips.clips.map(\.date).max()
             if model.storageConfirmation == nil { await model.requestClearHistory() }
-            await model.confirmStorageChange()
+            let waiting = model.storageConfirmation
+            if await model.confirmStorageChange() {
+                clips.removeAll(upTo: newest)
+            } else if waiting == nil || model.storageConfirmation == waiting {
+                // History was busy, so nothing went. The question stays, and says so.
+                if waiting == nil { asked = removal }
+                historyWasBusy = true
+            }
         }
     }
 }
@@ -347,10 +373,11 @@ struct StorageSettingsView: View {
         }
         .alert(storage.removal?.question ?? "", isPresented: Binding(get: { storage.removal != nil }, set: { _ in }),
                presenting: storage.removal) { removal in
-            Button(removal.button, role: .destructive) { Task { await storage.confirm() } }
+            // At once, so that when the alert closes the question is already gone, or says why it stays.
+            Button(removal.button, role: .destructive) { Task.immediate { await storage.confirm() } }
             Button("Cancel", role: .cancel, action: storage.cancel)
         } message: { removal in
-            Text(verbatim: removal.details)
+            Text(verbatim: storage.details(of: removal))
         }
     }
 

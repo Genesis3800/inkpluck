@@ -275,6 +275,12 @@ final class ClipStore: Sendable {
     /// can read.
     func removeAll() throws -> Snapshot { try remove(clearing: true) { _ in true } }
 
+    /// The same, but a clip last copied after `newest` stays, as one copied while Clear Everything removes the pictures first.
+    /// Without a date no clip goes, only what this version can't read.
+    func removeAll(upTo newest: Date?) throws -> Snapshot {
+        try remove(clearing: true) { clip in newest.map { clip.date <= $0 } ?? false }
+    }
+
     private func remove(clearing: Bool = false, _ isChosen: (Clip) -> Bool) throws -> Snapshot {
         try change(clearing: clearing) { index in
             for row in index.rows where isChosen(row.clip) {
@@ -312,7 +318,11 @@ final class ClipStore: Sendable {
             // The files go last. A crash leaves one that nothing needs, rather than a row without its text.
             removeFiles(of: before.ids.subtracting(index.ids))
             if clearing, let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) {
-                for name in names where name.hasPrefix("clip-") { try? FileManager.default.removeItem(at: directory.appending(path: name)) }
+                // A clip that stays keeps its file.
+                let kept = Set(index.ids.map { clipURL($0).lastPathComponent })
+                for name in names where name.hasPrefix("clip-") && !kept.contains(name) {
+                    try? FileManager.default.removeItem(at: directory.appending(path: name))
+                }
                 hasStrayFiles.store(false, ordering: .relaxed)
             }
             forgetTexts(of: before.rows, except: index.rows)

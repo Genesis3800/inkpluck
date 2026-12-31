@@ -138,6 +138,10 @@ class ClipHistory {
 
     func removeAll() { publish("delete the items") { try store.removeAll() } }
 
+    /// For Clear Everything, which removes the texts only once the pictures are gone: the clips last copied up to `newest`, the
+    /// newest one when the user answered, also pinned ones. A clip copied since stays.
+    func removeAll(upTo newest: Date?) { publish("delete the items") { try store.removeAll(upTo: newest) } }
+
     /// Applies a lower limit at once. Pinned clips stay.
     func trim(to limit: Int) { publish("remove the oldest items") { try store.trim(to: limit) } }
 

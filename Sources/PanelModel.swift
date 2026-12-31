@@ -71,7 +71,8 @@ final class PanelModel {
     private let pasteboard: NSPasteboard
     private let openAddress: (URL) -> Bool
     @ObservationIgnored private var panelVisible = false
-    @ObservationIgnored private var finishingUpdate = false
+    /// From an update's Install and Relaunch until Inkpluck quits, or the update fails. History doesn't change then.
+    private(set) var finishingUpdate = false
     @ObservationIgnored private var draftNeedsCheckpoint = false
     @ObservationIgnored private var settingsSession = UUID()
     @ObservationIgnored private var work: Task<Void, Never>?
@@ -297,30 +298,36 @@ final class PanelModel {
         settingsSession = UUID()
     }
 
-    func confirmStorageChange() async {
-        guard let plan = storageConfirmation, !isChangingHistory, !finishingUpdate else { return }
+    /// Returns whether the pictures are now as the plan said. They aren't when the change is refused, fails or asks again.
+    @discardableResult
+    func confirmStorageChange() async -> Bool {
+        guard let plan = storageConfirmation, !isChangingHistory, !finishingUpdate else { return false }
         storageConfirmation = nil
-        await applyStorageChange(plan)
+        return await applyStorageChange(plan)
     }
 
-    private func applyStorageChange(_ plan: HistoryChangePlan) async {
-        guard let history else { return }
+    @discardableResult
+    private func applyStorageChange(_ plan: HistoryChangePlan) async -> Bool {
+        guard let history else { return false }
         let session = settingsSession
         isChangingHistory = true
         defer { isChangingHistory = false }
         var proposal = plan
         do {
             while true {
-                guard case .stale(let updated) = try await history.apply(proposal), session == settingsSession else { return }
+                let outcome = try await history.apply(proposal)
+                guard case .stale(let updated) = outcome, session == settingsSession else { return outcome == .applied }
                 if !updated.affectedIDs.isEmpty {
                     storageConfirmation = updated
-                    return
+                    return false
                 }
-                guard case .limit = updated.change else { return }
+                // Nothing is left that it would remove.
+                guard case .limit = updated.change else { return true }
                 proposal = updated
             }
         } catch {
             settingsError = "Couldn’t update image history. \(error.localizedDescription)"
+            return false
         }
     }
 

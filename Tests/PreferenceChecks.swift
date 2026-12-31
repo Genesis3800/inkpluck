@@ -13,6 +13,8 @@ enum PreferenceChecks {
         try await checkTypedLimit()
         try await checkStorage(directory: directory.appending(path: "storage"))
         try await checkLargeSizes(directory: directory.appending(path: "sizes"))
+        try await checkPicturesFirst(directory: directory.appending(path: "pictures-first"))
+        try await checkCopiedWhileClearing(directory: directory.appending(path: "copied-while-clearing"))
         try await checkKeepTime(directory: directory.appending(path: "keep"))
         try await checkKeepTimeElsewhere(directory: directory.appending(path: "keep-elsewhere"))
         try await checkAskingAgain(directory: directory.appending(path: "keep-again"))
@@ -332,6 +334,119 @@ enum PreferenceChecks {
         defer { window.close() }
         try check(clips.usedBytes == .max && window.hasElement(labelled: "Text, links and files"),
                   "Storage shows pictures beside texts whose size is near the largest number, and doesn't stop Inkpluck")
+        await stage.finish()
+        await clips.finish()
+    }
+
+    /// Clear Everything removes the pictures first, and the texts only once the pictures are gone.
+    private static func checkPicturesFirst(directory: URL) async throws {
+        let stage = try await ReadingStage(directory.appending(path: "images"), images: 3)
+        let model: PanelModel = stage.model, files = FileManager.default
+        let clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips")))
+        clips.start()
+        for number in 1...2 { clips.add(.text("Harbour Ferries timetable \(number)"), at: .now - Double(number), limit: 200) }
+        try await waitUntil("three pictures and two texts", timeout: .seconds(5)) {
+            model.historySettingsReady && model.historyEntries.count == 3 && clips.clips.count == 2
+        }
+        let storage = StorageSettings(model: model, preferences: Preferences(defaults: MemoryDefaults()), clips: clips)
+        let window = PanelWindow(StorageSettingsView(storage: storage), width: 392)
+        defer { window.close() }
+        func ask() async throws {
+            try await pressButton("clearEverything", in: window.host)
+            try await waitUntil("the question", timeout: .seconds(4)) { window.panel.attachedSheet != nil }
+        }
+        func isKept(pictures: Int) -> Bool { clips.clips.count == 2 && model.historyEntries.count == pictures }
+
+        // Another running copy saves a picture while the question is open.
+        try await ask()
+        _ = try await stage.store.insert(try await ImageImport.decode(.bytes(ReadingStage.picture(number: 3))), at: .now)
+        try await answer("Clear Everything", on: window.panel)
+        try await waitUntil("the question about four pictures", timeout: .seconds(4)) {
+            window.panel.attachedSheet != nil && model.historyEntries.count == 4 && !model.isChangingHistory
+        }
+        try check(isKept(pictures: 4) && storage.removal == .everything(pictures: 4, texts: 2),
+                  "When a picture has come since Clear Everything asked, it asks again before anything goes")
+        try await answer("Cancel", on: window.panel)
+        try check(isKept(pictures: 4), "Cancel then keeps the texts too")
+
+        // One picture's file is locked, as Finder's Locked box does.
+        let locked = stage.directory.appending(path: "entry-\(model.historyEntries[0].id.uuidString)/image.png")
+        try files.setAttributes([.immutable: true], ofItemAtPath: locked.path)
+        defer { try? files.setAttributes([.immutable: false], ofItemAtPath: locked.path) }
+        try await ask()
+        try await answer("Clear Everything", on: window.panel)
+        try await waitUntil("the error") { !model.isChangingHistory && model.settingsError != nil }
+        try check(isKept(pictures: 4) && model.settingsError?.hasPrefix("Couldn’t update image history.") == true,
+                  "When a picture can't be removed, the texts stay as well, and Storage says why")
+        try files.setAttributes([.immutable: false], ofItemAtPath: locked.path)
+
+        // An update's Install and Relaunch starts, and then fails.
+        try await ask()
+        try await model.finishEditingForUpdate()
+        try await waitUntil("the question to go", timeout: .seconds(4)) { window.panel.attachedSheet == nil }
+        await storage.confirm()
+        try check(storage.removal == nil && isKept(pictures: 4), "While an update is being installed the question goes away, and nothing is removed")
+        model.resumeAfterFailedUpdate()
+        try await waitUntil("the question again", timeout: .seconds(4)) { window.panel.attachedSheet != nil }
+        try check(storage.removal == .everything(pictures: 4, texts: 2), "If the update fails, the question is back")
+
+        // Saving copies is being paused, which waits while another running copy holds the history.
+        let lock = try HeldLock(stage.directory.appending(path: ".lock"))
+        defer { lock.release() }
+        let pausing = Task.immediate { await model.setAutomaticCollection(false) }
+        try await waitUntil("the pause to wait") { model.isChangingHistory }
+        try await answer("Clear Everything", on: window.panel)
+        try await waitUntil("the question saying that history is busy", timeout: .seconds(4)) {
+            guard let question = window.panel.attachedSheet?.contentView else { return false }
+            let words: NSTextField? = descendant(of: question) {
+                $0.stringValue.hasPrefix("History is being updated, so nothing was removed. Try again in a moment. This removes 4 pictures")
+            }
+            return words != nil
+        }
+        try check(isKept(pictures: 4) && storage.removal == .everything(pictures: 4, texts: 2),
+                  "When history is busy nothing is removed, and the question stays and says so")
+        lock.release()
+        await pausing.value
+        try await answer("Clear Everything", on: window.panel)
+        try await waitUntil("an empty Inkpluck", timeout: .seconds(4)) {
+            !model.isChangingHistory && model.historyEntries.isEmpty && clips.clips.isEmpty
+        }
+        try check(storage.removal == nil && model.settingsError == nil, "Once history is free, the same question removes the pictures and then the texts")
+        await stage.finish()
+        await clips.finish()
+    }
+
+    /// A text copied while Clear Everything removes the pictures wasn't in the question, so it stays.
+    private static func checkCopiedWhileClearing(directory: URL) async throws {
+        let stage = try await ReadingStage(directory.appending(path: "images"), images: 2)
+        let model: PanelModel = stage.model, folder = directory.appending(path: "clips")
+        let clips = ClipHistory(store: ClipStore(directory: folder))
+        clips.start()
+        for number in 1...2 { clips.add(.text("Harbour Ferries timetable \(number)"), at: .now - Double(number), limit: 200) }
+        clips.setPin(0, for: clips.clips[1].id)
+        try await waitUntil("two pictures and two texts", timeout: .seconds(5)) {
+            model.historySettingsReady && model.historyEntries.count == 2 && clips.clips.count == 2
+        }
+        let storage = StorageSettings(model: model, preferences: Preferences(defaults: MemoryDefaults()), clips: clips)
+        let window = PanelWindow(StorageSettingsView(storage: storage), width: 392)
+        defer { window.close() }
+        try await pressButton("clearEverything", in: window.host)
+        try await waitUntil("the question", timeout: .seconds(4)) { window.panel.attachedSheet != nil }
+        // Another running copy holds the history, so the pictures wait.
+        let lock = try HeldLock(stage.directory.appending(path: ".lock"))
+        defer { lock.release() }
+        try await answer("Clear Everything", on: window.panel)
+        try await waitUntil("the pictures to wait") { model.isChangingHistory }
+        clips.add(.text("Skerry Island ferry at noon"), at: .now, limit: 200)
+        lock.release()
+        try await waitUntil("the pictures and the texts of the question to go", timeout: .seconds(4)) {
+            !model.isChangingHistory && model.historyEntries.isEmpty && clips.clips.count == 1
+        }
+        let later = ClipHistory(store: ClipStore(directory: folder))
+        later.start()
+        try check(clips.clips.map(\.title) == ["Skerry Island ferry at noon"] && later.clips == clips.clips
+                      && later.text(of: clips.clips[0].id) == "Skerry Island ferry at noon" && storage.removal == nil && model.settingsError == nil,
+                  "A text copied while Clear Everything removes the pictures stays, with its file, and the others go, also a pinned one")
         await stage.finish()
         await clips.finish()
     }
