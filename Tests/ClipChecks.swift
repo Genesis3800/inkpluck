@@ -18,6 +18,7 @@ enum ClipChecks {
         try checkUnpinning(directory: directory.appending(path: "unpinning"))
         try checkClockSetBack(directory: directory.appending(path: "clock"))
         try checkDamage(directory: directory.appending(path: "damage"))
+        try checkUnreadableFiles(directory: directory.appending(path: "unreadable"))
         try await checkDamagedRows(directory: directory.appending(path: "rows"))
         try checkLaterVersion(directory: directory.appending(path: "later"))
         try await checkSharedFolder(directory: directory.appending(path: "shared"))
@@ -555,6 +556,27 @@ enum ClipChecks {
         let failing = history(blocked)
         failing.add(.text("Crossing 6"), at: date(6), limit: 200)
         try check(failing.clips.isEmpty && failing.notice?.hasPrefix("Couldn’t save what you copied.") == true, "A copy that can't be saved says so")
+    }
+
+    /// A lost index, beside a clip's file that can't be read at all and a folder named like a clip's file.
+    private static func checkUnreadableFiles(directory: URL) throws {
+        let clips = history(directory), files = FileManager.default
+        for number in 1...3 { clips.add(.text("Crossing \(number)"), at: date(Double(number)), limit: 200) }
+        let before = clips.clips
+        let locked = directory.appending(path: "clip-\(before[1].id.uuidString).json"), folder = directory.appending(path: "clip-folder.json")
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        try files.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: locked.path) }
+        try files.removeItem(at: directory.appending(path: "index.json"))
+        let rebuilt = history(directory)
+        try check(rebuilt.clips == before.filter { $0.id != before[1].id } && rebuilt.notice == nil && rebuilt.hasUnreadable,
+                  "When the index is lost, a clip whose file can't be read loses only that clip, also beside a folder named like a clip")
+        rebuilt.add(.text("Crossing 4"), at: date(4), limit: 200)
+        try check(rebuilt.notice == nil && rebuilt.clips.map(\.title) == ["Crossing 4", "Crossing 3", "Crossing 1"], "New copies are saved all the same")
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: locked.path)
+        let readable = history(directory)
+        try check(readable.clips == [rebuilt.clips[0]] + before && readable.text(of: before[1].id) == "Crossing 2" &&
+                  files.fileExists(atPath: folder.path), "Once its file can be read again, the clip is back in its place, and the folder stays")
     }
 
     private static func json(_ url: URL) throws -> [String: Any] {

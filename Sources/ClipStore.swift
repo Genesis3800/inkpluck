@@ -342,13 +342,13 @@ final class ClipStore: Sendable {
                 if index.rows.count == count { return index }
             } catch is DecodingError {}
         }
-        // Without a row, a clip's own file tells everything. One that can't be decoded loses only that clip. It still gets a
-        // row, in case a later version can read it.
+        // Without a row, a clip's own file tells everything. One that can't be read or decoded loses only that clip. It still
+        // gets a row, in case a later version can read it, or it can be read again later.
         let known = Set(index.ids.map { clipURL($0).lastPathComponent })
         for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) where name.hasPrefix("clip-") && !known.contains(name) {
-            let data = try Data(contentsOf: directory.appending(path: name))
-            let contents = try? JSONDecoder().decode(Contents.self, from: data)
-            if let contents, clipURL(contents.clip.id).lastPathComponent == name {
+            let data = try? Data(contentsOf: directory.appending(path: name))
+            let contents = data.flatMap { try? JSONDecoder().decode(Contents.self, from: $0) }
+            if let data, let contents, clipURL(contents.clip.id).lastPathComponent == name {
                 index.rows.append(Self.row(for: contents, storedBytes: data.count))
             } else if contents == nil, let id = UUID(uuidString: String(name.dropFirst("clip-".count).dropLast(".json".count))) {
                 index.later.append(Index.LaterRow(id: id))
