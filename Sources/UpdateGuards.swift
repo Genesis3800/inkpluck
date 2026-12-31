@@ -99,3 +99,9 @@ final class UpdateEditorCheckpoint {
         return wasActive
     }
 }
+
+/// Every alert that waits for its answer opens through here.
+@MainActor
+func openAlert(_ alert: @escaping @MainActor () -> Void) {
+    alert()
+}

@@ -145,7 +145,7 @@ enum PictureFile {
             guard response == .OK, let url = panel.url else { return }
             Task {
                 do { try await model.reader.savePicture(entry.id, to: url) }
-                catch { NSAlert(error: error).runModal() }
+                catch { openAlert { NSAlert(error: error).runModal() } }
             }
         }
     }

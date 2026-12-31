@@ -91,7 +91,7 @@ final class InkpluckUpdates: UpdateChecking {
     /// Checks now. With an update already found, Sparkle brings its update window to the front instead of checking again.
     func check() {
         if let error = startupError {
-            NSAlert(error: error).runModal()
+            openAlert { NSAlert(error: error).runModal() }
         } else if updater.canCheckForUpdates {
             updater.checkForUpdates()
         } else {
@@ -283,13 +283,18 @@ private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUU
         alert.runModal()
     }
 
+    /// Sparkle's “You’re up to date!”.
+    override func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        openAlert { super.showUpdateNotFoundWithError(error, acknowledgement: acknowledgement) }
+    }
+
     override func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
         resumeEditor()
         let details = error as NSError
         let locationErrors: [SUError] = [.runningFromDiskImageError, .runningTranslocated]
         if details.domain == SUSparkleErrorDomain, locationErrors.contains(where: { Int($0.rawValue) == details.code }) {
             // Retrying from the same read-only location cannot work. Sparkle explains how to move the app.
-            super.showUpdaterError(error, acknowledgement: acknowledgement)
+            openAlert { super.showUpdaterError(error, acknowledgement: acknowledgement) }
             return
         }
         super.dismissUpdateInstallation()
@@ -299,9 +304,11 @@ private final class InkpluckUpdateDriver: SPUStandardUserDriver, @MainActor SPUU
             .compactMap { $0 }.joined(separator: "\n\n")
         alert.addButton(withTitle: "Try Again")
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        NSApp.activate()
-        retryAfterError = alert.runModal() == .alertFirstButtonReturn
-        acknowledgement()
+        openAlert { [self] in
+            NSApp.activate()
+            retryAfterError = alert.runModal() == .alertFirstButtonReturn
+            acknowledgement()
+        }
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
