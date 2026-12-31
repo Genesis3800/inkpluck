@@ -1038,9 +1038,9 @@ enum ClipChecks {
     private final class SleepingDisk: ClipHistory {
         private(set) var asked: CheckedContinuation<Void, Never>?
 
-        override func fileStates(of id: UUID) async -> [FileState]? {
+        override func fileStates(of id: UUID, first count: Int = .max) async -> [FileState]? {
             await withCheckedContinuation { asked = $0 }
-            return await super.fileStates(of: id)
+            return await super.fileStates(of: id, first: count)
         }
 
         func wake() {

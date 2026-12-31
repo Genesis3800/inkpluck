@@ -16,6 +16,7 @@ enum TextPaneChecks {
         try await checkMatches()
         try await checkSize(directory.appending(path: "size"))
         try await checkFileNames(directory.appending(path: "names"))
+        try await checkPaneLooks(directory.appending(path: "pane-looks"))
         try await checkCopying(directory.appending(path: "copying"))
         try await checkEditor()
         try await checkVeryLargeTexts()
@@ -489,6 +490,45 @@ enum TextPaneChecks {
         try check((0..<14).allSatisfy { showsText(String(format: "Quarterly report draft %04d.txt, ", $0) + size, in: fourteen) },
                   "VoiceOver reads 14 names one by one too, as they fit without scrolling, as before")
         fourteen.close()
+    }
+
+    /// The pane looks only at the files whose names it shows, so that opening it on thousands of files again and again doesn't
+    /// hold up a click on another file.
+    private static func checkPaneLooks(_ directory: URL) async throws {
+        try await withModel(directory.appending(path: "clips")) { model, board in
+            let clips = model.clips
+            clips.start()
+            let folder = directory.appending(path: "Scans")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let scans = (0..<2000).map { folder.appending(path: String(format: "Scan %04d.pdf", $0)) }
+            for scan in scans { try Data().write(to: scan) }
+            let lease = folder.appending(path: "Studio lease.pdf")
+            try Data(count: 100).write(to: lease)
+            clips.add(.files([lease]), at: .now - 10, limit: 200)
+            clips.add(.files(scans), at: .now, limit: 200)
+            guard let many = clips.clips.first(where: { $0.files.count == scans.count }),
+                  let one = clips.clips.first(where: { $0.files.count == 1 })?.id else { throw CheckFailure("The copied files aren't there.") }
+            // The first look also waits for their bookmarks.
+            _ = await clips.fileStates(of: many.id)
+            let start = ContinuousClock.now
+            _ = await clips.fileStates(of: many.id)
+            let whole = ContinuousClock.now - start
+            // As when the pointer comes back to the row again and again.
+            var panes: [PanelWindow] = []
+            defer { panes.forEach { $0.close() } }
+            for _ in 0..<5 {
+                let pane = PanelWindow(TextPane(model: model, clip: many), width: PanelMetrics.textPaneWidth)
+                panes.append(pane)
+                try await waitUntil("the pane's buttons") { pane.hasElement(labelled: "Show in Finder") }
+            }
+            // Their looks are on their way.
+            try await Task.sleep(for: .milliseconds(200))
+            let clicked = ContinuousClock.now
+            let copied = await clips.copy(one, plain: false, to: board)
+            let waited = ContinuousClock.now - clicked
+            try check(copied && waited < whole,
+                      "Opening the pane on 2,000 files five times doesn't hold up a click on another file (\(waited); a look at all of them \(whole))")
+        }
     }
 
     private static func showsText(_ text: String, in window: PanelWindow) -> Bool {

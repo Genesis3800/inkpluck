@@ -161,14 +161,15 @@ class ClipHistory {
         }
     }
 
-    /// The clip's files as they are now, in order. Finding them can touch the disk, so it happens off the main thread. Nil when
-    /// the files stop answering, as then nothing is known about them: they aren't missing for that.
-    func fileStates(of id: UUID) async -> [FileState]? {
+    /// The clip's files as they are now, in order, or only the first `count` of them. Finding them can touch the disk, so it
+    /// happens off the main thread. Nil when the files stop answering, as then nothing is known about them: they aren't missing
+    /// for that.
+    func fileStates(of id: UUID, first count: Int = .max) async -> [FileState]? {
         let bookmarks = filesInProgress.withLock { $0[id] }
         let found = await store.whileFilesAnswer { [store] in
             // A path alone doesn't give access, so a clip that was just copied has to wait for its bookmarks.
             await bookmarks?.value
-            return await store.fileStates(of: id)
+            return await store.fileStates(of: id, first: count)
         }
         guard let found else {
             unanswered.insert(id)

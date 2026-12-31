@@ -167,7 +167,8 @@ struct CopiedFiles: View {
         .padding(EdgeInsets(top: 2, leading: 22, bottom: 14, trailing: 24))
         .task(id: clip.id) {
             states = []
-            states = await model.clips.fileStates(of: clip.id) ?? []
+            // Only the files whose names it shows. A look at thousands of them would hold up a click on any other file.
+            states = await model.clips.fileStates(of: clip.id, first: Self.mostNames) ?? []
         }
     }
 

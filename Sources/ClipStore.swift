@@ -505,12 +505,12 @@ extension ClipStore {
         }
     }
 
-    /// The clip's files as they are now. Names, places and sizes that have changed are saved.
-    func fileStates(of id: UUID) async -> (states: [FileState], haveChanged: Bool) {
+    /// The clip's files as they are now, or the first `count` of them. Names, places and sizes that have changed are saved.
+    func fileStates(of id: UUID, first count: Int = .max) async -> (states: [FileState], haveChanged: Bool) {
         await onFileQueue { [self] in
             guard let files = try? contents(of: id).clip.files else { return ([], false) }
             var current = files
-            let states = current.indices.map { index in
+            let states = current.indices.prefix(count).map { index in
                 defer { answered() }
                 beforeLooking(current[index].path)
                 return current[index].find()
