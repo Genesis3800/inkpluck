@@ -13,10 +13,11 @@
    python3 -m unittest Tests/Release/test_release.py
    ```
 
-4. **Updates.** These trials update test copies from a feed on this Mac, so a few windows open and close by themselves. The second line starts from the code of the last public version:
+4. **Updates.** These trials update test copies from a feed on this Mac, so a few windows open and close by themselves. The other lines start from the code of each public version, as people can update from any of them:
 
    ```sh
    python3 Tests/Updates/run-local.py
+   python3 Tests/Updates/run-local.py --from v2.0.0 manual automatic quit-before-ready quit-ready quit-ready-save-failure
    python3 Tests/Updates/run-local.py --from v1.0.0 manual automatic quit-before-ready quit-ready quit-ready-save-failure
    ```
 
@@ -24,11 +25,11 @@
 
 ## The draft
 
-Both commands need the update key in the Keychain of the Mac they run on. Leave out `--non-notarized` once there is a Developer ID certificate. `<commit>` is the full commit you pushed to `main` in step 5, as `git rev-parse main` shows it.
+Both commands need the update key in the Keychain of the Mac they run on. Run them in the same checkout, as the second uploads the files that the first kept in that checkout’s build/releases. Leave out `--non-notarized` once there is a Developer ID certificate. `<version>` is the new version, as in `2.1.0`, and `<commit>` is the full commit you pushed to `main` in step 5, as `git rev-parse main` shows it.
 
 ```sh
-Scripts/release 2.0.0 --non-notarized --local-only --expected-commit <commit>   # builds and signs the files, and keeps them in build/releases
-Scripts/release 2.0.0 --non-notarized --expected-commit <commit>                # uploads the same files to a draft
+Scripts/release <version> --non-notarized --local-only --expected-commit <commit>   # builds and signs the files, and keeps them in build/releases
+Scripts/release <version> --non-notarized --expected-commit <commit>                # uploads the same files to a draft
 ```
 
 - Between the two, install the app from that disk image over the previous version and try it. The first command ends by showing the second one with the commit filled in.
