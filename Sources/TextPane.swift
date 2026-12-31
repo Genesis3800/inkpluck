@@ -442,10 +442,14 @@ final class ClipTextView: NSTextView {
         let source = NSMutableString(string: text)
         var cuts: [Int] = [], start = 0
         while start < source.length {
-            var end = 0
-            source.getParagraphStart(nil, end: &end, contentsEnd: nil, for: NSRange(location: start, length: 0))
+            var end = 0, contentsEnd = 0
+            source.getParagraphStart(nil, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: start, length: 0))
             while end - start > 2 * longestPiece {
-                start = source.rangeOfComposedCharacterSequence(at: start + longestPiece).location
+                let character = source.rangeOfComposedCharacterSequence(at: start + longestPiece)
+                // One character can be longer than a piece, such as a letter with thousands of accents. The cut then goes after
+                // it, and none goes at the end of the line, which would show an empty line.
+                start = character.location > start ? character.location : NSMaxRange(character)
+                guard start < contentsEnd else { break }
                 cuts.append(start)
             }
             start = end

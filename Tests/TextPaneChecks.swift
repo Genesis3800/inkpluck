@@ -19,6 +19,7 @@ enum TextPaneChecks {
         try await checkCopying(directory.appending(path: "copying"))
         try await checkEditor()
         try await checkVeryLargeTexts()
+        try checkLongCharacters()
         try await checkHistory(directory)
     }
 
@@ -258,6 +259,38 @@ enum TextPaneChecks {
             try check(copied.count > 29_000 && text.contains(copied) && !copied.contains("\u{2029}"), "Copying a part of it copies exactly what was copied")
             window.close()
         }
+    }
+
+    /// One character can be longer than a piece of a long line: a letter with thousands of accents, or an emoji with thousands
+    /// of hidden characters after it.
+    private static func checkLongCharacters() throws {
+        let letters = String(repeating: "abcdefghij", count: 1_000)
+        func marks(_ count: Int, _ mark: String = "\u{301}") -> String { String(repeating: mark, count: count) }
+        let texts = ["A copied message. a" + marks(20_001) + " The end.", "a" + marks(10_001) + letters,
+                     letters + letters + " x" + marks(10_001) + letters, "a" + marks(10_001, "\u{200D}") + letters,
+                     "\u{1F600}" + marks(5_001, "\u{E0100}") + letters, "\u{1F3F4}" + marks(5_001, "\u{E0061}") + letters,
+                     marks(8_000, "\u{1F469}\u{200D}") + "\u{1F469}", "\u{E01}" + marks(10_001, "\u{E49}") + letters,
+                     "An ordinary first line.\n" + "a" + marks(20_001)]
+        let alone = "a" + marks(20_001) + "\nThe next line."
+        // Showing such a text could go on for ever. The checks then end here instead of waiting.
+        let shown = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            guard shown.wait(timeout: .now() + 20) == .timedOut else { return }
+            print("FAIL A text with a character longer than a piece was still being shown after 20 seconds.")
+            fflush(stdout)
+            _exit(1)
+        }
+        let view = ClipTextView(usingTextLayoutManager: true)
+        let ink = Color.Resolved(red: 0, green: 0, blue: 0, opacity: 1)
+        func show(_ text: String) -> ClipTextView {
+            view.show(text, look: .init(isAddress: false, isCode: false, ink: ink, match: ink), query: "")
+            return view
+        }
+        let whole = texts.allSatisfy { show($0).text == $0 }
+        let inOnePiece = show(alone).string == alone
+        shown.signal()
+        try check(whole, "A text with a character longer than a piece is shown whole, without the pane hanging")
+        try check(inOnePiece, "A line that is one such character is shown in one piece, without an empty line after it")
     }
 
     // MARK: With the history
