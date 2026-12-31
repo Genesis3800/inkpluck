@@ -6,6 +6,7 @@ import SwiftUI
 enum PreferenceChecks {
     static func run(directory: URL) async throws {
         try checkSavedChoices()
+        try checkTwoCopies()
         try checkShortcutRules()
         try await checkRecorder()
         try await checkExcludedApps(directory: directory)
@@ -36,6 +37,16 @@ enum PreferenceChecks {
         let again = Preferences(defaults: defaults)
         try check(again.shortcut?.displayName == "F5" && again.textLimit == 1000,
                   "A new shortcut is saved, and a saved limit stays in range")
+    }
+
+    /// Two running copies of Inkpluck share one preferences file.
+    private static func checkTwoCopies() throws {
+        let file = MemoryDefaults()
+        let first = Preferences(defaults: file), second = Preferences(defaults: file)
+        first.textLimit = 500
+        first.excludedApps.append("app.ledger.desk")
+        try check(second.textLimit == 500 && second.excludedApps == Preferences.usualExcludedApps + ["app.ledger.desk"],
+                  "A limit and an app left out that are chosen in one running copy count in the other at once")
     }
 
     private static func checkShortcutRules() throws {
@@ -210,9 +221,19 @@ enum PreferenceChecks {
         let storage = StorageSettings(model: stage.model, preferences: preferences, clips: clips)
         let window = PanelWindow(StorageSettingsView(storage: storage), width: 392)
         defer { window.close() }
+        func shownLimit() -> String? {
+            window.host.layoutSubtreeIfNeeded()
+            // Menu buttons don't tell their names here. The one for texts comes first.
+            let menu = elements(in: window.host).first { $0.accessibilityRole?() == .menuButton }
+            let value: String? = menu?.accessibilityValue?()
+            return value
+        }
+        try await waitUntil("the limit in Settings", timeout: .seconds(4)) { shownLimit() == "200" }
         storage.limitTexts(to: 5)
         try check(preferences.textLimit == 5 && storage.removal == nil && clips.clips.count == 6,
                   "A limit that removes nothing applies at once, and a pinned text doesn't count")
+        try await waitUntil("the new limit in Settings", timeout: .seconds(4)) { shownLimit() == "5" }
+        try check(true, "Settings shows the new limit")
         storage.limitTexts(to: 2)
         try check(storage.removal == .texts(3, newLimit: 2), "A limit that removes texts asks first, with their number")
         try await answer("Cancel", on: window.panel)

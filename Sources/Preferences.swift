@@ -31,8 +31,16 @@ final class Preferences {
     /// The window opens with the newest copy in the side pane when that copy is a picture. Off at first, so that the window
     /// opens the same way whatever was copied last.
     var startsWithNewestPicture: Bool { didSet { defaults.set(startsWithNewestPicture, forKey: "startsWithNewestPicture") } }
-    /// How many texts, links, colours and files to keep. Pinned ones are kept on top of these.
-    var textLimit: Int { didSet { defaults.set(textLimit, forKey: "textLimit") } }
+    /// How many texts, links, colours and files to keep. Pinned ones are kept on top of these. Read at each use, so that every
+    /// running copy of Inkpluck goes by the last choice.
+    var textLimit: Int {
+        get {
+            access(keyPath: \.textLimit)
+            let limit = defaults.object(forKey: "textLimit") as? Int ?? Self.usualTextLimit
+            return min(max(limit, Self.textLimits.lowerBound), Self.textLimits.upperBound)
+        }
+        set { withMutation(keyPath: \.textLimit) { defaults.set(newValue, forKey: "textLimit") } }
+    }
     /// How long the user last chose to keep items, also in another running copy of Inkpluck. The choice beside the images
     /// counts. When 1.0.0 or a repair has dropped it there, Settings says so.
     var chosenKeepTime: KeepTime? {
@@ -44,8 +52,14 @@ final class Preferences {
         get { defaults.data(forKey: "clocksAtLastLook").flatMap { try? JSONDecoder().decode(ClockReading.self, from: $0) } }
         set { defaults.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: "clocksAtLastLook") }
     }
-    /// Bundle identifiers.
-    var excludedApps: [String] { didSet { defaults.set(excludedApps, forKey: "excludedApps") } }
+    /// Bundle identifiers. Read at each use, as the limit is.
+    var excludedApps: [String] {
+        get {
+            access(keyPath: \.excludedApps)
+            return defaults.stringArray(forKey: "excludedApps") ?? Self.usualExcludedApps
+        }
+        set { withMutation(keyPath: \.excludedApps) { defaults.set(newValue, forKey: "excludedApps") } }
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -56,8 +70,5 @@ final class Preferences {
         }
         opensPaneOnHover = defaults.object(forKey: "opensPaneOnHover") as? Bool ?? true
         startsWithNewestPicture = defaults.object(forKey: "startsWithNewestPicture") as? Bool ?? false
-        let limit = defaults.object(forKey: "textLimit") as? Int ?? Self.usualTextLimit
-        textLimit = min(max(limit, Self.textLimits.lowerBound), Self.textLimits.upperBound)
-        excludedApps = defaults.stringArray(forKey: "excludedApps") ?? Self.usualExcludedApps
     }
 }

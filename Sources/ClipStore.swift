@@ -194,6 +194,9 @@ final class ClipStore: Sendable {
         var contents = Contents(capture, at: date)
         contents.clip.source = source
         let snapshot = try change { index in
+            // A list beyond the limit, as after a lower limit came from elsewhere, loses no more than this copy adds. Only Settings
+            // takes more, and asks first.
+            let room = max(limit, index.rows.count { $0.clip.pin == nil })
             // At the top, also when the saved texts carry later dates, as after the clock was set back.
             let top = HistoryStore.date(date, onTopOf: index.rows.map(\.clip.date).max())
             contents.clip.date = top
@@ -209,13 +212,28 @@ final class ClipStore: Sendable {
             }
             index.rows.append(try save(&contents))
             index.sort()
-            index.trim(to: limit, keeping: contents.clip.id)
+            index.trim(to: room, keeping: contents.clip.id)
         }
         return (contents.clip.id, snapshot)
     }
 
     /// Changes one clip. Nothing happens if it has been removed in the meantime.
-    func update(_ id: UUID, _ body: (inout Contents) -> Void) throws -> Snapshot {
+    func update(_ id: UUID, _ body: (inout Contents) -> Void) throws -> Snapshot { try update(id, body, then: { _ in }) }
+
+    /// Pins a clip at a place among the pinned ones, or unpins it. No copy removes more texts than it adds, so an unpin that
+    /// leaves one more than `limit` takes the oldest one that isn't pinned at once, but not `spared`, a text that is being edited.
+    /// A list that is over by more waits for Settings.
+    func setPin(_ pin: Double?, for id: UUID, limit: Int? = nil, sparing spared: UUID? = nil) throws -> Snapshot {
+        try update(id, { $0.clip.pin = pin }, then: { index in
+            let unpinned = index.rows.filter { $0.clip.pin == nil }
+            guard pin == nil, let limit, unpinned.count == limit + 1,
+                  let oldest = unpinned.last(where: { $0.clip.id != spared })?.clip.id else { return }
+            index.rows.removeAll { $0.clip.id == oldest }
+        })
+    }
+
+    /// `finish` changes the list too, in the same save, once the clip has changed.
+    private func update(_ id: UUID, _ body: (inout Contents) -> Void, then finish: (inout Index) -> Void) throws -> Snapshot {
         var replaced: Contents?
         return try change { index in
             guard let position = index.rows.firstIndex(where: { $0.clip.id == id }) else { return }
@@ -227,6 +245,7 @@ final class ClipStore: Sendable {
             let row = try save(&contents)
             index.rows[position] = row
             if row.digest != nil { index.rows.removeAll { $0.clip.id != id && $0.digest == row.digest && $0.clip.pin == nil } }
+            finish(&index)
         } undo: {
             // The list still shows the old text, so that has to be what is copied and opened.
             if var replaced { _ = try? save(&replaced) }

@@ -685,11 +685,12 @@ final class ClipboardModel {
         }
     }
 
-    /// Pictures' changes start at once, so they happen in order, and also when Inkpluck quits right after.
+    /// Pictures' changes start at once, so they happen in order, and also when Inkpluck quits right after. An unpin in a full list
+    /// of texts takes the oldest one that isn't pinned with it, but not the one being edited.
     private func setPin(_ pin: Double?, for item: ClipboardItem) {
         switch item {
         case .image(let entry): Task.immediate { await reader.pinImage(entry.id, at: pin) }
-        case .clip(let clip): clips.setPin(pin, for: clip.id)
+        case .clip(let clip): clips.setPin(pin, for: clip.id, limit: preferences.textLimit, sparing: editing)
         }
     }
 

@@ -45,7 +45,7 @@ private final class StandInClips: ClipHistory {
     override func text(of id: UUID) -> String? { texts[id] }
     /// Only the text changes, as when the edit is beyond the part that the list shows.
     override func edit(_ id: UUID, text: String) { texts[id] = text }
-    override func setPin(_ pin: Double?, for id: UUID) { change(id) { $0.pin = pin } }
+    override func setPin(_ pin: Double?, for id: UUID, limit: Int? = nil, sparing spared: UUID? = nil) { change(id) { $0.pin = pin } }
     override func remove(_ ids: Set<UUID>) { list.removeAll { ids.contains($0.id) } }
     override func removeOld(before cutoff: Date) { list.removeAll { $0.pin == nil && $0.date < cutoff } }
     override func matches(_ normalizedQuery: String) async -> Set<UUID> {

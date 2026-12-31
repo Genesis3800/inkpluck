@@ -15,6 +15,7 @@ enum ClipChecks {
         try await checkRoundTrip(directory: directory.appending(path: "round-trip"))
         try checkRepeatedCopies(directory: directory.appending(path: "repeated"))
         try checkLimits(directory: directory.appending(path: "limits"))
+        try checkUnpinning(directory: directory.appending(path: "unpinning"))
         try checkClockSetBack(directory: directory.appending(path: "clock"))
         try checkDamage(directory: directory.appending(path: "damage"))
         try await checkDamagedRows(directory: directory.appending(path: "rows"))
@@ -419,6 +420,48 @@ enum ClipChecks {
         clips.trim(to: 2)
         try check(titles() == ["7", "6", "1"] && history(directory).clips == clips.clips && names(in: directory, prefix: "clip-").count == 3,
                   "A lower limit applies at once, also on disk, and pinned clips stay")
+
+        // A lower limit can also come from elsewhere: from another running copy, or from lost preferences, which start at 200.
+        let lower = directory.appending(path: "lower"), piers = history(lower)
+        for number in 1...4 { piers.add(.text("Pier \(number)"), at: date(Double(number)), limit: 4) }
+        piers.add(.text("Pier 5"), at: date(5), limit: 2)
+        piers.add(.text("Pier 3"), at: date(6), limit: 2)
+        try check(piers.clips.map(\.title) == ["Pier 3", "Pier 5", "Pier 4", "Pier 2"] && names(in: lower, prefix: "clip-").count == 4,
+                  "A copy takes no more texts than it adds, also under a lower limit from elsewhere. Only Settings takes more, after asking")
+    }
+
+    /// A copy removes no more texts than it adds, so a text unpinned in a full list would leave one too many for good.
+    private static func checkUnpinning(directory: URL) throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let clips = history(directory), preferences = Preferences(defaults: MemoryDefaults())
+        let model = ClipboardModel(reader: PanelModel(pasteboard: board), clips: clips, preferences: preferences, pasteboard: board)
+        func add(_ number: Int) { clips.add(.text("Ferry \(number)"), at: date(Double(number)), limit: preferences.textLimit) }
+        func toggle(_ number: Int) { if let id = clips.clips.first(where: { $0.title == "Ferry \(number)" })?.id { model.togglePin(id) } }
+        func numbers() -> [String] { clips.clips.map { String($0.title.dropFirst("Ferry ".count)) } }
+        preferences.textLimit = 3
+        for number in 1...3 { add(number) }
+        toggle(3)
+        add(4)
+        toggle(3)
+        try check(numbers() == ["4", "3", "2"] && names(in: directory, prefix: "clip-").count == 3,
+                  "Unpinning a text in a full list removes the oldest one that isn't pinned at once")
+        for number in 5...14 { add(number) }
+        try check(numbers() == ["14", "13", "12"], "After that the list keeps to its limit")
+
+        // A lower limit from elsewhere, such as another running copy, is applied only once Settings has asked.
+        preferences.textLimit = 1
+        toggle(14)
+        toggle(14)
+        try check(numbers() == ["14", "13", "12"], "An unpin in a list over its limit by more than one removes nothing")
+
+        preferences.textLimit = 3
+        if let oldest = clips.clips.last?.id { model.edit(oldest) }
+        toggle(14)
+        add(15)
+        toggle(14)
+        model.cancelEditing()
+        try check(numbers() == ["15", "14", "12"], "The text that is being edited stays, and the next oldest goes instead")
     }
 
     /// Texts saved before the clock was set back carry later dates than the clock shows now.

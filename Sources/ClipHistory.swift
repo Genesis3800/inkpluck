@@ -39,7 +39,7 @@ class ClipHistory {
     }
 
     /// Saves what was copied. The same thing copied again moves to the top instead of appearing twice. Beyond `limit` the
-    /// oldest clips that aren't pinned go.
+    /// oldest clip that isn't pinned goes, but no more than the copy adds. A longer list waits for Settings.
     func add(_ capture: ClipCapture, from source: CopySource? = nil, at date: Date, limit: Int) {
         publish("save what you copied") {
             let (id, snapshot) = try store.add(capture, from: source, at: date, limit: limit)
@@ -123,8 +123,10 @@ class ClipHistory {
         }
     }
 
-    func setPin(_ pin: Double?, for id: UUID) {
-        publish(pin == nil ? "unpin the item" : "pin the item") { try store.update(id) { $0.clip.pin = pin } }
+    /// An unpin that leaves one clip more than `limit` takes the oldest one that isn't pinned with it, but not `spared`. A longer
+    /// list waits for Settings.
+    func setPin(_ pin: Double?, for id: UUID, limit: Int? = nil, sparing spared: UUID? = nil) {
+        publish(pin == nil ? "unpin the item" : "pin the item") { try store.setPin(pin, for: id, limit: limit, sparing: spared) }
     }
 
     func remove(_ ids: Set<UUID>) { publish("delete the item") { try store.remove(ids) } }
