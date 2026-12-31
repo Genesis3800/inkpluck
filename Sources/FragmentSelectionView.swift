@@ -16,6 +16,8 @@ struct CanvasCellSelection {
     let isActive: Bool
     let commit: (String, ClosedRange<Int>, ClosedRange<Int>, Bool) -> Void
     let resize: (String, ClosedRange<Int>, ClosedRange<Int>, ClosedRange<Int>) -> Void
+    /// The cells of each table that show something the reader found no text in.
+    var unread: [String: Set<TableCell>] = [:]
 }
 
 /// The keyboard in the picture or its transcript, which the clipboard window moves there with Tab.
@@ -67,6 +69,8 @@ final class FragmentSelectionView: NSView {
     var announce: (String) -> Void = { FragmentSelectionView.postAnnouncement($0) }
     var cellSelection: CanvasCellSelection? {
         didSet {
+            // The cells that weren't read are found after the reading arrives.
+            if oldValue?.unread != cellSelection?.unread { needsDisplay = true }
             // Cancel a drag if its starting selection was replaced.
             guard oldValue?.tableID != cellSelection?.tableID || oldValue?.rows != cellSelection?.rows
                     || oldValue?.columns != cellSelection?.columns || oldValue?.isActive != cellSelection?.isActive else { return }
@@ -563,6 +567,7 @@ final class FragmentSelectionView: NSView {
             drawMarks(rows.rangeView.map { region(for: table.bounds(rows: ClosedRange($0), columns: columns), image: image) },
                       line: Glass.mark, fill: Glass.markFill, width: 2)
         }
+        drawUnread(selection, image: image)
         if cellDrag == nil {
             for handle in selectionHandles() {
                 let dot = NSBezierPath(ovalIn: square(at: handle.center, width: 7 * unit))
@@ -571,6 +576,28 @@ final class FragmentSelectionView: NSView {
                 NSColor.white.setStroke()
                 dot.lineWidth = unit
                 dot.stroke()
+            }
+        }
+    }
+
+    /// A dashed line inside each cell that shows something the reader found no text in, so that its text can be typed.
+    private func drawUnread(_ selection: CanvasCellSelection, image: CGRect) {
+        let unit = self.unit
+        for table in selection.tables {
+            for cell in selection.unread[table.id] ?? [] {
+                let box = table.bounds(rows: cell.row...cell.row, columns: cell.column...cell.column)
+                guard !box.isNull else { continue }
+                let place = region(for: box, image: image).insetBy(dx: 3 * unit, dy: 3 * unit)
+                guard place.width > 0, place.height > 0 else { continue }
+                let mark = NSBezierPath(roundedRect: place, xRadius: 3 * unit, yRadius: 3 * unit)
+                mark.setLineDash([4 * unit, 3 * unit], count: 2, phase: 0)
+                // A thin white edge, so the line shows on any picture.
+                mark.lineWidth = 2.5 * unit
+                NSColor.white.withAlphaComponent(0.9).setStroke()
+                mark.stroke()
+                mark.lineWidth = 1.5 * unit
+                NSColor(Glass.mark).setStroke()
+                mark.stroke()
             }
         }
     }

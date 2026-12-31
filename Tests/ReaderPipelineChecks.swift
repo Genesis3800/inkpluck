@@ -7,7 +7,7 @@ import Synchronization
 /// drawing, never from Vision.
 @MainActor
 enum ReaderPipelineChecks {
-    static func run() async throws {
+    static func run(directory: URL) async throws {
         var failures: [String] = []
         // A failed check is reported, and the groups after it still run, so that one problem in the reader can't hide another.
         func checking(_ checks: () async throws -> Void) async throws {
@@ -23,6 +23,7 @@ enum ReaderPipelineChecks {
         try await checking { try await checkFailingStrip(checkCuts()) }
         try await checking(checkStripCodes)
         try await checking(checkSecondTry)
+        try await checking { try await checkLoneDigits(directory.appending(path: "digits")) }
         try await checking(checkSeeThrough)
         try await checking(checkLetterWidths)
         try await checking { try await checkMissingFonts(checkScripts()) }
@@ -394,8 +395,8 @@ enum ReaderPipelineChecks {
         let linkLine = NSMutableAttributedString(string: "Order seeds at ", attributes: [.font: font, .foregroundColor: NSColor.black])
         linkLine.append(NSAttributedString(string: address, attributes: [.font: font, .foregroundColor: blue]))
         let addressInk = sheet.ink(in: sheet.text(linkLine, x: 90, top: 310), blue: true)
-        // Two digits each, as macOS 27.3 can miss a digit that stands alone in the smaller copy.
-        let seeds = [["Seed", "Packets", "Price"], ["Basil", "14", "$3"], ["Carrot", "26", "$5"]]
+        // macOS 27.3 can miss a digit that stands alone, also in the smaller copy. A missed one is shown, not failed.
+        let seeds = [["Seed", "Packets", "Price"], ["Basil", "4", "$3"], ["Carrot", "6", "$5"]]
         let columns: [CGFloat] = [90, 450, 790, 1130]
         for (row, values) in seeds.enumerated() {
             for (column, value) in values.enumerated() {
@@ -418,9 +419,11 @@ enum ReaderPipelineChecks {
         try check(log.sizes == [full, smaller],
                   "An empty reading is read again from a copy at 88%, \(Int(smaller.width)) × \(Int(smaller.height))" +
                   (log.sizes == [full, smaller] ? "" : ", not \(log.sizes)"))
+        let cells = retried.tables.first?.rows ?? []
         try check(retried.size == full && lines.allSatisfy({ retried.text.contains($0) }) && retried.text.contains(address) &&
-                  retried.tables.count == 1 && retried.tables.first?.rows == seeds,
+                  retried.tables.count == 1 && cells.count == seeds.count && cells.allSatisfy({ $0.count == 3 }),
                   "The second try's text and table are kept, with the size of the original picture")
+        try loneDigits(drawn: seeds, read: cells, "The second try reads every digit that stands alone in a cell of its table")
         // Where the text was drawn. Vision's boxes on the smaller copy may be looser than the ink, so compare middles, widths and
         // the outer edges of letters, which come from the picture itself. Positions left at 88% would be off by tens of pixels.
         var placed = true
@@ -456,6 +459,69 @@ enum ReaderPipelineChecks {
         try check(compared >= lines.count + 1 && across <= 4 && down <= 10 && tableShift <= 12,
                   String(format: "Its letters are within 4 pixels across (%.1f) and 10 down (%.1f) of a full-size reading's, its table within 12 (%.1f)",
                          across, down, tableShift))
+    }
+
+    // MARK: Digits that stand alone
+
+    /// On macOS 27.3 a cell that holds one digit can come back empty, or read as another letter. That is shown, not failed, so
+    /// that the loss stays in sight. Any other difference fails.
+    private static func loneDigits(drawn: [[String]], read: [[String]], _ description: String) throws {
+        let differ = drawn.indices.flatMap { row in
+            drawn[row].indices.filter { read.indices.contains(row) && read[row].indices.contains($0) && read[row][$0] != drawn[row][$0] }
+                .map { (row, $0) }
+        }
+        guard !differ.isEmpty, read.count == drawn.count,
+              differ.allSatisfy({ drawn[$0.0][$0.1].count == 1 && drawn[$0.0][$0.1].allSatisfy(\.isNumber) }) else {
+            try check(read == drawn, description + (read == drawn ? "" : ", not \(read)"))
+            return
+        }
+        let left = differ.filter { read[$0.0][$0.1].isEmpty }.map { "\(drawn[$0.0][0])'s \(drawn[$0.0][$0.1])" }
+        let misread = differ.filter { !read[$0.0][$0.1].isEmpty }.map { "\(drawn[$0.0][0])'s \(drawn[$0.0][$0.1]) as \(read[$0.0][$0.1])" }
+        let said = [left.isEmpty ? nil : "left out " + left.joined(separator: ", "), misread.isEmpty ? nil : "read " + misread.joined(separator: ", ")]
+        print("KNOWN \(description), but macOS's reader " + said.compactMap { $0 }.joined(separator: " and "))
+    }
+
+    /// macOS 27.3's reader returns nothing for a 0 that stands alone in a table's cell, and usually nothing for a 3. Each cell that
+    /// comes back empty though it shows a digit says Not read in Copy Table's grid, so the digit can be typed. An empty cell doesn't.
+    private static func checkLoneDigits(_ directory: URL) async throws {
+        let counts = [["Seed", "Packets", "Price"], ["Basil", "4", "$3"], ["Carrot", "0", "$5"], ["Dill", "9", "$2"], ["Fennel", "3", "$7"],
+                      ["Leek", "", "$4"], ["Mint", "0", "$6"]]
+        let columns: [CGFloat] = [90, 450, 790, 1130]
+        let sheet = try Sheet(width: 1220, height: 160 + Int(rowHeight) * counts.count)
+        for (row, values) in counts.enumerated() {
+            for (column, value) in values.enumerated() {
+                let cell = CGRect(x: columns[column], y: 80 + CGFloat(row) * rowHeight, width: columns[column + 1] - columns[column], height: rowHeight)
+                if row == 0 { sheet.fill(cell, NSColor(white: 0.92, alpha: 1)) }
+                sheet.stroke(cell, NSColor(white: 0.3, alpha: 1))
+                sheet.text(value, x: cell.minX + 18, top: cell.minY + 16, font: .systemFont(ofSize: 32, weight: row == 0 ? .semibold : .regular))
+            }
+        }
+        let image = try await sheet.decoded()
+        let reading = try await DocumentReader.read(image)
+        guard reading.tables.count == 1, let read = reading.tables.first?.rows, read.count == counts.count, read.allSatisfy({ $0.count == 3 })
+        else { throw CheckFailure("The reader didn't find the table of counts as drawn, but \(reading.tables.map(\.rows))") }
+        try loneDigits(drawn: counts, read: read, "A table of counts is read with every digit that stands alone in a cell")
+        let lost = counts.indices.flatMap { row in counts[row].indices.filter { !counts[row][$0].isEmpty && read[row][$0].isEmpty }.map { [row, $0] } }
+
+        // Copy Table's grid, as the panel shows this reading.
+        let stage = try await ReaderStage(directory, [DrawnPicture(pixels: image, reading: reading)])
+        try await stage.open(0)
+        guard let table = stage.reader.tables.first else { throw CheckFailure("The panel shows no table.") }
+        if let first = lost.first {
+            // The marks are worked out once the reading is shown.
+            stage.reader.selectCells(tableID: table.id, rows: first[0]...first[0], columns: 0...2, additive: false)
+            let deadline = ContinuousClock.now + .seconds(10)
+            while ReaderPaneChecks.unreadColumns(in: stage.host).isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        }
+        var marked: [[Int]] = []
+        for row in table.rows.indices {
+            stage.reader.selectCells(tableID: table.id, rows: row...row, columns: 0...2, additive: false)
+            try await stage.settle()
+            marked += ReaderPaneChecks.unreadColumns(in: stage.host).map { [row, $0] }
+        }
+        await stage.finish()
+        try check(marked == lost, "Each cell that the reader left empty though it shows a digit says Not read in Copy Table's grid, " +
+                  "and the empty cell doesn't" + (marked == lost ? "" : ", not \(marked) for \(lost)"))
     }
 
     // MARK: A see-through background

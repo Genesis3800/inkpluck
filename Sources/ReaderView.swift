@@ -71,7 +71,8 @@ struct ReaderView: View {
             tables: reader.tables, tableID: reader.tableSelection?.tableID, rows: reader.tableSelection?.rows ?? [],
             columns: reader.selectedColumnRange, isActive: reader.isSelectingCells,
             commit: { if isShown() { reader.selectCells(tableID: $0, rows: $1, columns: $2, additive: $3) } },
-            resize: { if isShown() { reader.resizeCells(tableID: $0, replacingRows: $1, rows: $2, columns: $3) } })
+            resize: { if isShown() { reader.resizeCells(tableID: $0, replacingRows: $1, rows: $2, columns: $3) } },
+            unread: reader.unreadCells)
         return SelectionCanvas(
             image: result.image, fragmentMap: result.fragmentMap, fragments: reader.fragments,
             beginTextInteraction: { if isShown() { reader.beginTextInteraction() } },

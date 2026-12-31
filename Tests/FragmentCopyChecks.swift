@@ -265,7 +265,7 @@ struct FragmentCopyChecks {
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "preferences" {
                     try await PreferenceChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "reader" {
-                    try await ReaderPipelineChecks.run()
+                    try await ReaderPipelineChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "ring" {
                     try await RingChecks.run(directory: URL(fileURLWithPath: CommandLine.arguments[2]))
                 } else if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "readings" {

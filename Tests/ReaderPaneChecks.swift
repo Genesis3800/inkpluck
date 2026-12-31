@@ -75,6 +75,15 @@ final class PictureDrawing {
         text += string
     }
 
+    /// Text in the picture that the reader is to miss, as it can miss a 0 that stands alone.
+    func unread(_ text: String, x: CGFloat, y: CGFloat, size fontSize: CGFloat = 15, color: UInt32 = 0x12303a) {
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        (text as NSString).draw(at: CGPoint(x: x, y: y), withAttributes: [.font: NSFont.systemFont(ofSize: fontSize),
+                                                                         .foregroundColor: NSColor(Color.hex(color))])
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
     func finish(tables: [DocumentTable] = [], links: [ImageLink] = []) throws -> DrawnPicture {
         guard let pixels = context.makeImage() else { throw CheckFailure("No picture.") }
         let size = CGSize(width: pixels.width, height: pixels.height)
@@ -116,6 +125,44 @@ enum ReaderPictures {
               let link = ImageLink(url: url, letters: [try picture.place(of: "harbourferries.example/status")]) else { throw CheckFailure("No link.") }
         picture.reading.links = [link]
         return picture
+    }
+
+    static let seedColumns: [CGFloat] = [36, 216, 356, 520]
+    static let seedTops: [CGFloat] = [48, 80, 112, 144, 176, 208, 240]
+
+    /// A table of counts whose reading lacks the 0 of carrots and the 3 of fennel, as macOS's reader can leave out a digit that
+    /// stands alone. Dill has no count, a long note runs over two empty cells, and fennel's price is only a dash. The reader
+    /// places the cells a little to the right of and below the lines drawn between them.
+    static func seeds() throws -> DrawnPicture {
+        let drawing = try PictureDrawing(560, 270)
+        drawing.line([("Seeds in stock", 36)], y: 12, size: 18, bold: true)
+        let columns = seedColumns, tops = seedTops
+        for top in tops { drawing.fill(CGRect(x: columns[0], y: top, width: columns[3] - columns[0], height: 1), 0x9aa9ad) }
+        for x in columns {
+            drawing.fill(CGRect(x: x, y: tops[0], width: 1, height: tops[4] - tops[0]), 0x9aa9ad)
+            drawing.fill(CGRect(x: x, y: tops[5], width: 1, height: tops[6] - tops[5]), 0x9aa9ad)
+        }
+        drawing.fill(CGRect(x: columns[0], y: tops[4], width: 1, height: tops[5] - tops[4]), 0x9aa9ad)
+        drawing.fill(CGRect(x: columns[3], y: tops[4], width: 1, height: tops[5] - tops[4]), 0x9aa9ad)
+        func at(_ column: Int) -> CGFloat { columns[column] + 12 }
+        drawing.line([("Seed", at(0)), ("Packets", at(1)), ("Price", at(2))], y: tops[0] + 8, size: 14, bold: true)
+        drawing.line([("Basil", at(0)), ("4", at(1)), ("$3", at(2))], y: tops[1] + 7)
+        drawing.line([("Carrot", at(0)), ("$5", at(2))], y: tops[2] + 7)
+        drawing.unread("0", x: at(1), y: tops[2] + 7)
+        drawing.line([("Dill", at(0)), ("$2", at(2))], y: tops[3] + 7)
+        drawing.line([("Sown along the north bed of the garden in early spring", at(0))], y: tops[4] + 7)
+        drawing.line([("Fennel", at(0))], y: tops[5] + 7)
+        drawing.unread("3", x: at(1), y: tops[5] + 7)
+        drawing.unread("–", x: at(2), y: tops[5] + 7)
+        let rows = [["Seed", "Packets", "Price"], ["Basil", "4", "$3"], ["Carrot", "", "$5"], ["Dill", "", "$2"],
+                    ["Sown along the north bed of the garden in early spring", "", ""], ["Fennel", "", ""]]
+        func placed(_ rect: CGRect) -> CGRect { rect.offsetBy(dx: 5, dy: 3).applying(CGAffineTransform(scaleX: 2, y: 2)) }
+        let bounds = CGRect(x: columns[0], y: tops[0], width: columns[3] - columns[0], height: tops[6] - tops[0])
+        guard let table = DocumentTable(rows: rows, bounds: placed(bounds),
+                                        rowBounds: zip(tops, tops.dropFirst()).map { placed(CGRect(x: bounds.minX, y: $0, width: bounds.width, height: $1 - $0)) },
+                                        columnBounds: zip(columns, columns.dropFirst()).map { placed(CGRect(x: $0, y: bounds.minY, width: $1 - $0, height: bounds.height)) })
+        else { throw CheckFailure("No table.") }
+        return try drawing.finish(tables: [table])
     }
 
     /// A long page with one paragraph after another, far too tall for the pane.
@@ -324,6 +371,7 @@ enum ReaderPaneChecks {
         try await checkTools(directory.appending(path: "tools"))
         try await checkKeyboard(directory.appending(path: "keyboard"))
         try await checkCellKeys(directory.appending(path: "cells"))
+        try await checkUnreadCells(directory.appending(path: "unread"))
         try await checkTextBox(directory.appending(path: "box"))
         try await checkSizes(directory.appending(path: "sizes"))
         try await checkStates(directory.appending(path: "states"))
@@ -602,6 +650,93 @@ enum ReaderPaneChecks {
         try await stage.key(kVK_Return)
         try check(stage.board.string(forType: .string)?.hasPrefix("07:45\tMon to Fri\n") == true, "Return copies the cells")
         await stage.finish()
+    }
+
+    // MARK: Cells that weren't read
+
+    /// Which of the shown fields of Copy Table's grid say Not read, counted from the left. SwiftUI keeps hidden copies of rows
+    /// that were shown before.
+    static func unreadColumns(in host: NSView) -> [Int] {
+        host.layoutSubtreeIfNeeded()
+        func fields(_ view: NSView) -> [NSTextField] { (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(fields) }
+        let shown = fields(host).filter { $0.isEditable && !$0.isHiddenOrHasHiddenAncestor }
+            .sorted { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX }
+        return shown.indices.filter { shown[$0].placeholderString == "Not read" }
+    }
+
+    /// The reader can leave a cell empty although the picture shows a digit there. Such a cell is marked in the picture and in
+    /// Copy Table's grid, so the digit can be typed. Nothing is copied for it until then.
+    private static func checkUnreadCells(_ directory: URL) async throws {
+        let picture = try ReaderPictures.seeds()
+        let stage = try await ReaderStage(directory, [picture])
+        let reader = stage.reader, board = stage.board
+        try await stage.open(0)
+        guard let table = reader.tables.first else { throw CheckFailure("No table.") }
+        // The marks are worked out once the reading is shown.
+        reader.selectCells(tableID: table.id, rows: 2...2, columns: 0...2, additive: false)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while unreadColumns(in: stage.host).isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        var unread: [[Int]] = [], voiced: [[Int]] = []
+        for row in table.rows.indices {
+            reader.selectCells(tableID: table.id, rows: row...row, columns: 0...2, additive: false)
+            try await stage.settle()
+            unread += unreadColumns(in: stage.host).map { [row, $0] }
+            voiced += (0...2).filter { stage.says("Row \(row + 1), column \($0 + 1), not read") }.map { [row, $0] }
+        }
+        let lost = [[2, 1], [5, 1]]
+        try check(unread == lost && voiced == lost,
+                  "Copy Table's grid says Not read in the two cells whose digit the reader left out, to VoiceOver too, but not in an empty cell, " +
+                  "in cells a long note runs over, or where there is only a dash" + (unread == lost && voiced == lost ? "" : ", not \(unread) and \(voiced)"))
+        reader.selectCells(tableID: table.id, rows: 2...2, columns: 0...2, additive: false)
+        try await stage.press("copyTable")
+        try check(board.string(forType: .tabularText) == "Carrot\t\t$5", "Copy Table leaves a cell that wasn't read empty")
+        reader.selectCells(tableID: table.id, rows: 2...2, columns: 1...1, additive: false)
+        try await stage.settle()
+        guard let field: NSTextField = descendant(of: stage.host, matching: { $0.isEditable && $0.placeholderString == "Not read" }),
+              stage.panel.makeFirstResponder(field), let editor = field.currentEditor() as? NSTextView else { throw CheckFailure("No cell to type in.") }
+        try await stage.settle()
+        editor.insertText("0", replacementRange: NSRange(location: 0, length: 0))
+        editor.setSelectedRange(NSRange(location: 1, length: 0))
+        let copied = try await stage.command("c", kVK_ANSI_C)
+        try await stage.settle()
+        try check(copied && board.string(forType: .string) == "0" && unreadColumns(in: stage.host).isEmpty && !stage.says("Row 3, column 2, not read"),
+                  "What is typed into it is copied, and then it no longer says Not read")
+        stage.panel.makeFirstResponder(nil)
+
+        // In the picture, a dashed line inside each cell that wasn't read, while cells are chosen.
+        _ = reader.removeNewestSelection()
+        try await stage.settle()
+        guard let canvas = stage.canvas, let bitmap = canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds) else { throw CheckFailure("No picture.") }
+        canvas.cacheDisplay(in: canvas.bounds, to: bitmap)
+        let scale = CGFloat(bitmap.pixelsWide) / max(1, canvas.bounds.width)
+        func marked(_ row: Int, _ column: Int) -> Bool {
+            let place = canvas.region(for: table.bounds(rows: row...row, columns: column...column), image: canvas.imageRect).insetBy(dx: 1, dy: 1)
+            var blue = 0
+            for y in stride(from: Int(place.minY * scale), to: Int(place.maxY * scale), by: 2) {
+                for x in stride(from: Int(place.minX * scale), to: Int(place.maxX * scale), by: 2) {
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.alphaComponent > 0.8 else { continue }
+                    if color.blueComponent > 0.8, color.redComponent < 0.45, color.greenComponent < 0.6 { blue += 1 }
+                }
+            }
+            return blue > 20
+        }
+        let lines = table.rows.indices.flatMap { row in (0...2).filter { marked(row, $0) }.map { [row, $0] } }
+        try check(lines == lost, "In the picture, a dashed line marks the cells that weren't read, and no other cell" + (lines == lost ? "" : ", not \(lines)"))
+
+        let said = Announced()
+        canvas.announce = { said.messages.append($0) }
+        reader.selectTable()
+        _ = stage.model.press(.tab)
+        try await stage.settle()
+        for key in [kVK_RightArrow, kVK_RightArrow, kVK_DownArrow, kVK_DownArrow, kVK_DownArrow] { try await stage.key(key) }
+        try check(said.messages.suffix(2) == ["Not read, row 3, column 2", "Empty, row 4, column 2"],
+                  "The arrow keys say that a cell wasn't read, and that an empty one is empty" +
+                  (said.messages.suffix(2) == ["Not read, row 3, column 2", "Empty, row 4, column 2"] ? "" : ", not \(said.messages)"))
+        await stage.finish()
+    }
+
+    private final class Announced {
+        var messages: [String] = []
     }
 
     // MARK: The text box

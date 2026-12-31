@@ -12,10 +12,45 @@ struct DocumentLine: Sendable {
 struct DocumentLayout: Sendable {
     let formatting: ParagraphFormatting
     let tables: [DocumentTable]
+    /// The cells of each table, by its identity, that show something in the picture but came back empty from the reader, so
+    /// that it can be typed. Worked out each time a reading is shown, and never saved.
+    var unreadCells: [String: Set<TableCell>] = [:]
 
     init(_ reading: TextReading) {
         formatting = ParagraphFormatting(paragraphs: reading.paragraphs)
         tables = reading.tables
+    }
+
+    /// The reader can return nothing for a digit that stands alone, a 0 above all, and for ticks and other small signs. Finds
+    /// the empty cells of a reading's tables that show something as tall as a letter besides the letters that were read and
+    /// the table's own lines.
+    @concurrent
+    static func unreadCells(of reading: TextReading, in pixels: CGImage) async -> [String: Set<TableCell>] {
+        // Only the letters' own places count as read, as a line can run across several cells.
+        let letters = reading.lines.flatMap { line in
+            let placed = line.boxes.filter { !$0.isNull && !$0.isEmpty }
+            return placed.isEmpty && !line.bounds.isNull ? [line.bounds] : placed
+        }
+        var found: [String: Set<TableCell>] = [:]
+        for table in reading.tables where !Task.isCancelled {
+            let empty = table.rows.indices.flatMap { row in
+                table.rows[row].indices.filter { table.rows[row][$0].allSatisfy(\.isWhitespace) }.map { TableCell(row: row, column: $0) }
+            }
+            let area = table.bounds.integral.intersection(CGRect(x: 0, y: 0, width: pixels.width, height: pixels.height))
+            // Black text on a see-through background is read from a copy drawn onto white, so look at that copy.
+            guard !empty.isEmpty, !area.isNull, let crop = pixels.cropping(to: area), let ink = InkMap(crop.drawnOnWhite() ?? crop)
+            else { continue }
+            let near = letters.filter { $0.intersects(area) }.map { $0.offsetBy(dx: -area.minX, dy: -area.minY) }
+            let heights = near.map(\.height).sorted()
+            let rowHeights = table.rowBounds.map(\.height).sorted()
+            let letterHeight = heights.isEmpty ? rowHeights[rowHeights.count / 2] * 0.5 : heights[heights.count / 2]
+            let unread = empty.filter { cell in
+                let box = table.bounds(rows: cell.row...cell.row, columns: cell.column...cell.column).offsetBy(dx: -area.minX, dy: -area.minY)
+                return ink.showsUnread(in: box, besides: near.filter { $0.intersects(box) }, letterHeight: letterHeight)
+            }
+            if !unread.isEmpty { found[table.id] = Set(unread) }
+        }
+        return found
     }
 
     /// Tables read exactly as build 28 read them. Saved cells refer to a table by an identity made from its text and place,
@@ -167,6 +202,12 @@ private extension CGRect {
     var isFiniteRectangle: Bool {
         !isEmpty && minX.isFinite && maxX.isFinite && minY.isFinite && maxY.isFinite
     }
+}
+
+/// One cell of a table: its row and its column.
+struct TableCell: Hashable, Sendable {
+    let row: Int
+    let column: Int
 }
 
 struct TableSelection: Codable, Sendable {

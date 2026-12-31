@@ -88,6 +88,7 @@ final class PanelModel {
     @ObservationIgnored private var failedHistoryID: UUID?
     @ObservationIgnored private var tableRecovery: Task<Void, Never>?
     @ObservationIgnored private var tableRecoveryTried: Set<UUID> = []
+    @ObservationIgnored private var unreadCellSearch: Task<Void, Never>?
     /// The ring beside the zoom buttons: one load, from choosing an image until dragging, links and tables are ready.
     private(set) var loadProgress: LoadProgress?
     @ObservationIgnored private var loadProgressImage: UUID?
@@ -1118,6 +1119,7 @@ final class PanelModel {
         if restoreImageRangesIfPossible() { saveDraft() }
         stopFollowingReading(keepingTableRecovery: true)
         recoverTables(of: reading, for: id)
+        findUnreadCells(of: reading, for: id)
     }
 
     /// Checks the saved transcript selection against the text that arrived, as loading does.
@@ -1244,6 +1246,23 @@ final class PanelModel {
             guard !Task.isCancelled, activeHistoryID == id else { return }
             result?.document = DocumentLayout(updated)
             tableRecovery = nil
+            findUnreadCells(of: updated, for: id)
+        }
+    }
+
+    /// The reader can leave a cell empty although the picture shows something there, such as a 0 that stands alone. Such a
+    /// cell is marked as not read, so that its text can be typed. Worked out each time a reading is shown, and never saved.
+    private func findUnreadCells(of reading: TextReading, for id: UUID) {
+        unreadCellSearch?.cancel()
+        unreadCellSearch = nil
+        guard !reading.tables.isEmpty, let pixels = result?.pixels else { return }
+        unreadCellSearch = Task(name: "Find unread cells") { [weak self] in
+            let found = await DocumentLayout.unreadCells(of: reading, in: pixels)
+            // The marks belong to the tables they were found in.
+            guard !Task.isCancelled, let self, activeHistoryID == id, result?.pixels === pixels,
+                  result?.document?.tables == reading.tables else { return }
+            unreadCellSearch = nil
+            if !found.isEmpty { result?.document?.unreadCells = found }
         }
     }
 
@@ -1551,6 +1570,14 @@ extension PanelModel {
     func tableCellText(row: Int, column: Int) -> String {
         guard let selectedTable, let tableSelection else { return "" }
         return tableSelection.text(in: selectedTable, row: row, column: column)
+    }
+
+    /// The cells of each table that show something in the picture, though the reader found no text there.
+    var unreadCells: [String: Set<TableCell>] { result?.document?.unreadCells ?? [:] }
+
+    func isTableCellUnread(row: Int, column: Int) -> Bool {
+        guard let selectedTable else { return false }
+        return unreadCells[selectedTable.id]?.contains(TableCell(row: row, column: column)) == true
     }
 
     func editTableCell(row: Int, column: Int, text: String) {

@@ -102,7 +102,9 @@ extension FragmentSelectionView {
         cellPlace = Place(spot: next, anchor: selecting ? anchor ?? next : nil)
         if selecting { selectCells(in: table, from: anchor ?? next, through: next) }
         let text = table.rows[next.row][next.column]
-        reveal([cellBounds(next, in: table)], saying: "\(text.isEmpty ? "Empty" : text), row \(next.row + 1), column \(next.column + 1)")
+        let unread = selection.unread[table.id]?.contains(TableCell(row: next.row, column: next.column)) == true
+        let said = !text.isEmpty ? text : unread ? "Not read" : "Empty"
+        reveal([cellBounds(next, in: table)], saying: "\(said), row \(next.row + 1), column \(next.column + 1)")
     }
 
     private var placeTable: DocumentTable? {

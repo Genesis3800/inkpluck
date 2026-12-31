@@ -44,13 +44,15 @@ struct TableCopyPreview: View {
 
     private func field(row: Int, column: Int, in table: DocumentTable, width: CGFloat) -> some View {
         let position = Cell(row: row, column: column)
-        return TextField("", text: Binding(
+        // The picture shows something here that the reader found no text in. It says so until something is typed.
+        let unread = model.isTableCellUnread(row: row, column: column) && model.tableCellText(row: row, column: column).isEmpty
+        return TextField(unread ? "Not read" : "", text: Binding(
             get: { model.tableCellText(row: row, column: column) },
             set: { [image = model.result?.image] value in
                 guard model.result?.image === image, model.selectedTable?.id == table.id else { return }
                 model.editTableCell(row: row, column: column, text: value)
             }))
-        .accessibilityLabel("Row \(row + 1), column \(column + 1)")
+        .accessibilityLabel(unread ? Text("Row \(row + 1), column \(column + 1), not read") : Text("Row \(row + 1), column \(column + 1)"))
         .accessibilityIdentifier("tableCell-\(row)-\(column)")
         .textFieldStyle(.plain)
         .writingToolsBehavior(.disabled)

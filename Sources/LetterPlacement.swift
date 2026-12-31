@@ -280,6 +280,54 @@ final class InkMap: Sendable {
         }
     }
 
+    /// Whether a cell shows something as tall as a letter besides the letters that were read and the table's lines: a digit
+    /// that the reader left out, for one. Dashes, full stops and underlines are too low to count. A busy background tells nothing.
+    func showsUnread(in cell: CGRect, besides letters: [CGRect], letterHeight: CGFloat) -> Bool {
+        // A saved reading can be damaged, so every place is kept inside the picture before it is counted in pixels.
+        func pixel(_ value: CGFloat, _ low: Int, _ high: Int) -> Int { value.isFinite ? Int(min(max(value, CGFloat(low)), CGFloat(high))) : low }
+        let x0 = pixel(cell.minX.rounded(.up), 1, width - 1), x1 = pixel(cell.maxX, 1, width - 1)
+        let y0 = pixel(cell.minY.rounded(.up), 1, height - 1), y1 = pixel(cell.maxY, 1, height - 1)
+        let tall = max(4, pixel((letterHeight * 0.4).rounded(.up), 0, height))
+        guard cell.minX.isFinite, cell.maxX.isFinite, cell.minY.isFinite, cell.maxY.isFinite, x1 - x0 > 3, y1 - y0 >= tall else { return false }
+        let span = x1 - x0, rows = y1 - y0
+        return pixels.withUnsafeBufferPointer { p in
+            // The paper is the most common shade, as in `columns`.
+            var counts = [Int](repeating: 0, count: 32)
+            for y in y0..<y1 { for x in x0..<x1 { counts[Int(p[y * width + x]) >> 3] += 1 } }
+            let top = counts.indices.max { counts[$0] < counts[$1] } ?? 0
+            let near = (max(0, top - 1)...min(31, top + 1)).reduce(0) { $0 + counts[$1] }
+            guard near * 100 > span * rows * 52 else { return false }
+            let paper = top * 8 + 4
+            var ink = [Bool](repeating: false, count: span * rows)
+            var across = [Int](repeating: 0, count: rows), down = [Int](repeating: 0, count: span)
+            for y in 0..<rows {
+                let row = (y0 + y) * width + x0
+                for x in 0..<span where abs(Int(p[row + x]) - paper) > 14 {
+                    ink[y * span + x] = true
+                    across[y] += 1
+                    down[x] += 1
+                }
+            }
+            // The letters that were read, with a little room for their edges.
+            for letter in letters where letter.minX.isFinite && letter.maxX.isFinite && letter.minY.isFinite && letter.maxY.isFinite {
+                let pad = max(1, letter.height * 0.15)
+                let a = pixel((letter.minX - pad).rounded(.down), x0, x1), b = pixel((letter.maxX + pad).rounded(.up), x0, x1)
+                let c = pixel((letter.minY - pad).rounded(.down), y0, y1), d = pixel((letter.maxY + pad).rounded(.up), y0, y1)
+                for y in c..<d { for x in a..<b { ink[(y - y0) * span + x - x0] = false } }
+            }
+            // The table's own lines cross most of the cell, also where the cell reaches past the table. Letters never do. What
+            // is left must be as tall as a letter: rows with ink, one after another.
+            let post = down.map { $0 * 3 >= rows * 2 }
+            var run = 0
+            for y in 0..<rows {
+                let crossed = across[y] * 3 >= span * 2
+                run = !crossed && (0..<span).contains { ink[y * span + $0] && !post[$0] } ? run + 1 : 0
+                if run >= tall { return true }
+            }
+            return false
+        }
+    }
+
     /// The reader's word boxes usually start inside the space before the word, sometimes inside the word before. Between
     /// neighbouring words, the widest blank stretch is the real space. Returns nil for a word on a busy background.
     func trimmed(_ words: [LetterPlacement.Word]) -> [CGRect?] {
