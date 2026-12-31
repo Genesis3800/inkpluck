@@ -140,13 +140,12 @@ enum DocumentReader {
             let links = await textLinks(in: lines) + piece.codes
             return TextReading(size: size, text: piece.transcript, lines: lines, tables: piece.tables, links: links)
         }
-        // A QR code can be taller than the overlap between strips, so look for codes in the whole picture.
-        async let codes = codes(in: image)
-        // Read every strip at once. If one fails, the whole reading fails, so no image is ever saved in part.
+        // Read every strip at once. If one fails, the whole reading fails, so no image is ever saved in part. The strips don't
+        // look for QR codes, which would only take memory at the busiest moment: their codes aren't used.
         let pieces = try await withThrowingTaskGroup(of: (Int, Piece).self) { group in
             for (index, part) in parts.enumerated() {
                 guard let crop = image.cropping(to: part.rect) else { throw DocumentReadingError.unreadableImage }
-                group.addTask { (index, try await read(crop, fonts)) }
+                group.addTask { (index, try await $piecesFindCodes.withValue(false) { try await read(crop, fonts) }) }
             }
             var found = [Piece?](repeating: nil, count: parts.count)
             for try await (index, piece) in group { found[index] = piece }
@@ -174,7 +173,8 @@ enum DocumentReader {
         var lines = woven(kept)
         let text = joined(&lines)
         trace(&lines, in: text)
-        let links = await textLinks(in: lines) + (try await codes)
+        // A QR code can be taller than the overlap between strips, so look for codes in the whole picture, once the strips are read.
+        let links = await textLinks(in: lines) + (try await codes(in: image))
         return TextReading(size: size, text: text, lines: lines, tables: tables, links: links)
     }
 
@@ -343,6 +343,9 @@ enum DocumentReader {
         var codes: [ImageLink]
     }
 
+    /// Whether reading a piece also looks for QR codes. Strips don't, as their picture is searched for codes as a whole.
+    @TaskLocal static var piecesFindCodes = true
+
     @concurrent
     static func readWhole(_ image: CGImage, fonts: LetterFonts) async throws -> Piece {
         try Task.checkCancellation()
@@ -351,7 +354,7 @@ enum DocumentReader {
         request.textRecognitionOptions.minimumTextHeightFraction = smallestText
         request.textRecognitionOptions.useLanguageCorrection = true
         request.textRecognitionOptions.automaticallyDetectLanguage = true
-        request.barcodeDetectionOptions.enabled = true
+        request.barcodeDetectionOptions.enabled = piecesFindCodes
         request.barcodeDetectionOptions.symbologies = [.qr, .microQR]
         async let pixels = InkMap(image)
         let documents = try await request.perform(on: image, orientation: .up)

@@ -21,6 +21,7 @@ enum ReaderPipelineChecks {
         try await checking(checkFiveKScreen)
         try await checking(checkLongPage)
         try await checking { try await checkFailingStrip(checkCuts()) }
+        try await checking(checkStripCodes)
         try await checking(checkSecondTry)
         try await checking(checkSeeThrough)
         try await checking(checkLetterWidths)
@@ -340,6 +341,41 @@ enum ReaderPipelineChecks {
         try check(second is StripFailure && late.finished == others,
                   "When one strip fails after the other \(others) were read, the whole reading still fails, so no part of it is kept" +
                   (second is StripFailure ? "" : ", not with \(String(describing: second))"))
+    }
+
+    /// How many QR codes each strip found.
+    private final class CodeLog: Sendable {
+        private let counts = Mutex<[Int]>([])
+
+        func record(_ count: Int) { counts.withLock { $0.append(count) } }
+        var all: [Int] { counts.withLock { $0 } }
+    }
+
+    /// The strips of a large picture don't look for QR codes themselves: their codes aren't used, and looking takes memory at
+    /// the busiest moment. The whole picture is searched once, so a code inside one strip still gets its link.
+    private static func checkStripCodes() async throws {
+        let width = 1400, height = 5100
+        let strips = DocumentReader.strips(width: width, height: height)
+        let sheet = try Sheet(width: width, height: height)
+        let body = NSFont.systemFont(ofSize: 36)
+        sheet.text("Ferry timetable for the islands", x: 80, top: 120, font: body)
+        let address = "https://example.com/harbor-map"
+        let codeRect = CGRect(x: 820, y: strips[1].core.lowerBound + 300, width: 420, height: 420)
+        sheet.picture(try qrCode(address), in: codeRect)
+        sheet.text("Scan the code for the map", x: 80, top: codeRect.minY + 180, font: body)
+        sheet.text("Please keep your ticket until you land", x: 80, top: 4700, font: body)
+        let image = try await sheet.decoded()
+        let found = CodeLog()
+        let reading = try await DocumentReader.read(image, fonts: .installed) { picture, fonts in
+            let piece = try await DocumentReader.readWhole(picture, fonts: fonts)
+            found.record(piece.codes.count)
+            return piece
+        }
+        let inside = strips.filter { $0.rect.contains(codeRect) }.count
+        try check(strips.count == 3 && inside == 1 && found.all == [0, 0, 0] && reading.links.map(\.url.absoluteString) == [address] &&
+                    codeRect.insetBy(dx: -4, dy: -4).contains(reading.links[0].bounds),
+                  "The strips of a large picture don't look for QR codes themselves, and a code inside one still gets one link, over the code" +
+                    (found.all == [0, 0, 0] ? "" : ", but the strips found \(found.all)"))
     }
 
     // MARK: The second try at 88%
