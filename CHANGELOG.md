@@ -22,15 +22,12 @@ Every Inkpluck release, newest first.
 
 ## 2.0.0 · One window for everything you copy
 
-- Inkpluck now saves everything you copy, not only pictures: text, links, colours and files too, also from an iPhone or iPad that shares its clipboard with your Mac. It all stays on your Mac.
-- Choose Pause at the bottom of the window to stop saving for 15 minutes, an hour or until you resume.
-- To leave out what you copy in an app, add the app in Settings under Privacy. Passwords, Keychain Access and 1Password are already there.
-- Press ⇧⌘C from any app to open Inkpluck. If you need those keys for something else, change them in Settings under General.
-- The window now opens with just the list. To have a picture you’ve just copied open with it, as before, turn that on in Settings under General.
-- Click a picture to open it, or anything else to copy it again. Except for pictures, Inkpluck only remembers where copied files are.
-- Type to search your text, file names and the words in your pictures. Point at a row to see all of it in a side pane, and a copied PDF page by page.
-- Pin what you want to keep, drag items into other apps, and save pictures as files. Press ⌘1 to ⌘9 to copy one of the nine newest items.
-- Inkpluck keeps your last 200 texts, links and files, and your picture limit stays as it was. Change both in Settings under Storage, or have items removed after a day, a week or a month.
+- Saves text, links, colours and files too, also from your iPhone or iPad.
+- ⇧⌘C opens Inkpluck from any app, and ⌘1–⌘9 copy one of the nine newest items.
+- Search your texts, file names and the words in your pictures.
+- Pin items, drag them into other apps, or save pictures as files.
+- Pause saving for 15 minutes, an hour or until you resume.
+- Leaves out what you copy in Passwords, Keychain Access, 1Password and apps you add.
 
 ---
 
