@@ -1,5 +1,35 @@
 import SwiftUI
 
+/// What a row shows of its item's place in the window: copied, chosen, in the side pane, under the pointer.
+struct RowState: Equatable {
+    var isCopied = false, isChosen = false, isOpen = false, isHovered = false, isMissing = false
+    /// A dragged pin would go above or below this row.
+    var gap: VerticalEdge?
+    /// Only for a row of files, which looks at them again at every opening.
+    var windowIsOpen = false
+}
+
+/// What the rows need to know about the window, read once for all of them. A row that read it itself would be drawn again
+/// at every change, and SwiftUI holds on to every row that was scrolled past.
+@MainActor
+struct RowLook {
+    private let copied: ClipboardModel.Copied?, chosen: UUID?, shown: UUID?, hovered: UUID?, gap: PinGap?
+    private let missing: Set<UUID>, readerHasKeyboard: Bool, isOpen: Bool
+
+    init(_ model: ClipboardModel, _ mouse: ListMouse) {
+        (copied, chosen, shown, readerHasKeyboard) = (model.copied, model.chosen, model.shown, model.readerHasKeyboard)
+        (missing, isOpen, hovered, gap) = (model.missing, model.isOpen, mouse.hovered, mouse.pinGap)
+    }
+
+    func state(of item: ClipboardItem) -> RowState {
+        let id = item.id
+        return RowState(isCopied: copied == .row(id), isChosen: chosen == id && !readerHasKeyboard, isOpen: shown == id || chosen == id,
+                        isHovered: hovered == id, isMissing: missing.contains(id),
+                        gap: gap?.row == id ? (gap?.isBelow == true ? .bottom : .top) : nil,
+                        windowIsOpen: isOpen && item.clip?.kind == .files)
+    }
+}
+
 /// One row of the list. A click copies a text, link, colour or file, and opens a picture.
 struct ClipboardRow: View {
     let item: ClipboardItem
@@ -9,19 +39,21 @@ struct ClipboardRow: View {
     let query: String
     /// 1 to 9 on the rows that ⌘1 to ⌘9 copy.
     let number: Int?
+    /// The list works it out, so that the row is drawn again only when it changes.
+    let state: RowState
     /// The files as they are now, once that is known.
     @State private var files: [FileState] = []
     /// The match in a long text, when it is further on than the row's title goes.
     @State private var distantMatch: SearchMatch?
 
-    private var isCopied: Bool { model.copied == .row(item.id) }
-    private var isChosen: Bool { model.chosen == item.id && !model.readerHasKeyboard }
+    private var isCopied: Bool { state.isCopied }
+    private var isChosen: Bool { state.isChosen }
     /// In the side pane. A chosen row also looks like this while the keyboard is in the picture.
-    private var isOpen: Bool { model.shown == item.id || model.chosen == item.id }
-    private var isHovered: Bool { mouse.hovered == item.id }
+    private var isOpen: Bool { state.isOpen }
+    private var isHovered: Bool { state.isHovered }
     /// Solid accent, with white text.
     private var isSolid: Bool { isCopied || isChosen }
-    private var isMissing: Bool { model.missing.contains(item.id) || (!files.isEmpty && files.allSatisfy { $0 == .missing }) }
+    private var isMissing: Bool { state.isMissing || (!files.isEmpty && files.allSatisfy { $0 == .missing }) }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -41,12 +73,12 @@ struct ClipboardRow: View {
         .frame(height: item.isImage ? PanelMetrics.pictureRowHeight : PanelMetrics.rowHeight)
         .background { RowMouse(id: item.id, mouse: mouse, buttonsWidth: CGFloat(buttons.count) * Self.buttonSize + 6) }
         .background(back, in: RoundedRectangle(cornerRadius: PanelMetrics.rowRadius))
-        .overlay(alignment: mouse.pinGap?.isBelow == true ? .bottom : .top) {
-            if mouse.pinGap?.row == item.id {
+        .overlay(alignment: state.gap == .bottom ? .bottom : .top) {
+            if state.gap != nil {
                 Capsule().fill(.tint).frame(height: 2).padding(.horizontal, 8).allowsHitTesting(false)
             }
         }
-        .task(id: model.isOpen) { await checkFiles() }
+        .task(id: state.windowIsOpen) { await checkFiles() }
         .task(id: query) { await findDistantMatch() }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(item.spokenLabel)

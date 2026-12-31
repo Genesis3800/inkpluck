@@ -13,6 +13,7 @@ enum ListChecks {
         try await checkTyping(directory.appending(path: "typing"))
         try await checkLongSearch(directory.appending(path: "long-search"))
         try await checkSearch(directory.appending(path: "search"))
+        try await checkRedrawing(directory.appending(path: "redrawing"))
         try await checkLongText(directory.appending(path: "long-text"))
         try await checkDragging(directory.appending(path: "dragging"))
         try await checkMovingPins(directory.appending(path: "pins"))
@@ -365,6 +366,63 @@ enum ListChecks {
         try await stage.settle()
         try check(stage.spoken.contains("No matches for “glaze”") && !stage.spoken.contains("Images"),
                   "Without any match the tabs go too")
+    }
+
+    /// SwiftUI holds on to every row that was scrolled past. When each row looked up for itself which row is under the pointer,
+    /// chosen or copied, every one of them was drawn again at each step of the pointer or the arrow keys.
+    private static func checkRedrawing(_ directory: URL) async throws {
+        let stage = try await Stage(directory)
+        defer { stage.close() }
+        let model = stage.model
+        model.query = "o"
+        try await waitUntil("five results") { !model.isLookingUp && model.results.count == 5 }
+        try await stage.settle()
+        let ids = model.results.map(\.id)
+        func row(_ index: Int) throws -> RowMouseView {
+            guard let row = stage.rows.first(where: { $0.id == ids[index] }) else { throw CheckFailure("No row \(index).") }
+            return row
+        }
+        func drawings() throws -> [Data?] { try ids.indices.map { stage.host.drawing(of: try row($0)) } }
+        // During a search a row looks up the words around its match each time it is drawn. The ones kept tell which rows were.
+        func drawn() -> Set<Int> {
+            let kept = Mirror(reflecting: model).children.first { $0.label == "rowMatches" }?.value
+            let rows = (kept as? [UUID: (text: String, room: Int, match: SearchMatch?)]).map { Set($0.keys) } ?? []
+            return Set(ids.indices.filter { rows.contains(ids[$0]) })
+        }
+        var looks: [String] = [], counts: [String] = []
+        func step(_ name: String, _ concerned: Set<Int>, _ change: () async throws -> Void) async throws {
+            let before = try drawings()
+            // Another search's words make the rows forget theirs.
+            _ = model.rowMatch(UUID(), query: "\u{1}", in: "", room: 0)
+            try await change()
+            stage.host.layoutSubtreeIfNeeded()
+            let after = try drawings(), again = drawn()
+            if Set(ids.indices.filter { before[$0] != after[$0] }) != concerned { looks.append(name) }
+            if !again.isSubset(of: concerned) { counts.append("\(name) \(again.count) of \(ids.count)") }
+        }
+        try await step("the pointer on a row", [1]) { try stage.move(to: try row(1), x: 100) }
+        try await step("the pointer on the next row", [1, 2]) { try stage.move(to: try row(2), x: 100) }
+        let left = try row(2)
+        try await step("the pointer gone", [2]) { left.mouseExited(with: try stage.event(.mouseMoved, left)) }
+        try await step("Down", [0, 1]) { try stage.key(125) }
+        try await step("a pin's line", [3]) { stage.mouse.pinGap = PinGap(row: ids[3], isBelow: false, above: ids[3]) }
+        try await step("no pin's line", [3]) { stage.mouse.pinGap = nil }
+        try await step("the side pane", [4]) { model.show(ids[4], hold: true) }
+        try await step("the side pane closed", [4]) { model.closePane() }
+        try FileManager.default.removeItem(at: stage.file)
+        try await step("a file that is gone", [2]) {
+            model.copyAndClose(ids[2])
+            try await waitUntil("the missing file") { model.missing.contains(ids[2]) }
+        }
+        try await step("a copy", [0]) {
+            model.copyAndClose(ids[0])
+            try await waitUntil("the copy") { model.copied != nil }
+        }
+        func not(_ list: [String]) -> String { list.isEmpty ? "" : " (not so for \(list.joined(separator: ", ")))" }
+        try check(looks.isEmpty && stage.values.contains("Copied") && stage.values.contains("File missing"),
+                  "The pointer, the arrow keys, a pin's line, the side pane, a missing file and a copy change only the rows they concern"
+                      + not(looks))
+        try check(counts.isEmpty, "Only those rows are drawn again" + not(counts))
     }
 
     private static func checkLongText(_ directory: URL) async throws {

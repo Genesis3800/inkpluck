@@ -94,13 +94,14 @@ struct ListPane: View {
         let numbers = model.numberedRows
         let entries = entries
         return ScrollViewReader { scroll in
+            let look = RowLook(model, mouse)
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(entries) { entry in
                         switch entry {
                         case .row(let item):
                             ClipboardRow(item: item, model: model, mouse: mouse, query: query,
-                                         number: numbers.firstIndex(of: item.id).map { $0 + 1 })
+                                         number: numbers.firstIndex(of: item.id).map { $0 + 1 }, state: look.state(of: item))
                         case .morePins(let count): PinsButton(model: model, count: count)
                         case .line: GlassLine().padding(.horizontal, 10).padding(.vertical, 6)
                         }
