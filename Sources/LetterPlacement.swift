@@ -171,6 +171,11 @@ struct LetterFace: Sendable {
         var widths: [Character: CGFloat] = [:]
         var bearings: [Character: Bearing] = [:]
         for character in Self.measured where widths[character] == nil {
+            // A letter that this font doesn't have would be measured in another font, which macOS then keeps loaded for as long
+            // as the app runs. Leave it out: the font doesn't know it, and a word with it is laid out by the system.
+            let units = Array(String(character).utf16)
+            var glyphs = [CGGlyph](repeating: 0, count: units.count)
+            guard CTFontGetGlyphsForCharacters(font, units, &glyphs, units.count) else { continue }
             let line = CTLineCreateWithAttributedString(NSAttributedString(string: String(character), attributes: attributes))
             let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) / size
             widths[character] = width

@@ -23,6 +23,7 @@ enum ReaderPipelineChecks {
         try await checking { try await checkFailingStrip(checkCuts()) }
         try await checking(checkSecondTry)
         try await checking(checkSeeThrough)
+        try await checking(checkLetterWidths)
         try await checking { try await checkMissingFonts(checkScripts()) }
         try await checking(checkSavedReading)
         try await checking(checkRowOnCut)
@@ -568,6 +569,30 @@ enum ReaderPipelineChecks {
                   abs(bounds.maxX - addressInk.maxX) <= 12,
                   "The address on an Arabic line still gets a link, over its letters")
         return Scripts(image: image, reading: reading, rows: rows, inks: inks)
+    }
+
+    // MARK: Letter widths
+
+    /// Widths are measured only for letters a font has. Measuring one that it lacks loads another font in its place, which
+    /// then stays loaded for as long as the app runs.
+    private static func checkLetterWidths() throws {
+        let letters = (Array(0x20...0x17F) + Array(0x370...0x4FF)).compactMap { UnicodeScalar($0).map(Character.init) }
+        var fonts: [(String, CTFont)] = [("System", NSFont.systemFont(ofSize: 100) as CTFont)]
+        for name in LetterFonts.names { if let font = NSFont(name: name, size: 100) { fonts.append((name, font as CTFont)) } }
+        var lacked = 0
+        var wrong: [String] = []
+        for (name, font) in fonts {
+            guard let face = LetterFonts.installed.faces.first(where: { $0.name == name }) else { continue }
+            for letter in letters {
+                let units = Array(String(letter).utf16)
+                var glyphs = [CGGlyph](repeating: 0, count: units.count)
+                let has = CTFontGetGlyphsForCharacters(font, units, &glyphs, units.count)
+                if !has { lacked += 1 }
+                if face.knows(letter) != has { wrong.append("\(name) \(letter.unicodeScalars.map { String($0.value, radix: 16) })") }
+            }
+        }
+        try check(lacked > 0 && wrong.isEmpty, "Each of \(fonts.count) fonts measures only the letters it has, and leaves out the \(lacked) it lacks" +
+                  (wrong.isEmpty ? "" : ", not \(wrong.count) of them, such as \(wrong.prefix(3))"))
     }
 
     // MARK: Missing fonts
