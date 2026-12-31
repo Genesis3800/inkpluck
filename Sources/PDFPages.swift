@@ -11,6 +11,8 @@ final class PDFPages {
         /// The file is still in iCloud.
         case downloading
         case ready, missing, locked, unreadable
+        /// Another PDF is still being opened or drawn, past the time limit, so this one can't be opened yet.
+        case busy
     }
     private(set) var state: State = .closed
     private(set) var clip: UUID?
@@ -27,6 +29,31 @@ final class PDFPages {
     @ObservationIgnored private var work: Task<Void, Never>?
     /// The page each PDF was last on, until Inkpluck quits.
     @ObservationIgnored private var lastPages: [UUID: Int] = [:]
+    /// Files are opened and pages drawn on this thread, one job at a time.
+    private let thread = PDFThread()
+    /// How long one job may take: opening a file, or drawing a page. Time while the Mac sleeps doesn't count, as the job
+    /// is paused too.
+    private let timeLimit: Duration
+    /// The job on the thread, until it ends.
+    @ObservationIgnored private var job: Job?
+    @ObservationIgnored private var jobs = 0
+    /// The jobs of each file that went past the time limit. Once another PDF has been opened, such a file's page is drawn again in
+    /// full, which can hold the thread as long again. So after two such jobs the file isn't tried again until Inkpluck quits.
+    @ObservationIgnored private var tooLong: [URL: Set<Int>] = [:]
+    /// The file of the clip last on view, which keeps the page it last drew, so that the next visit doesn't start again.
+    @ObservationIgnored private var kept: (clip: UUID, file: PDFFile)?
+
+    private struct Job {
+        let number: Int
+        let url: URL
+        let deadline: SuspendingClock.Instant
+        /// Ends when the job's work does.
+        let ended: Task<Void, Never>
+    }
+
+    init(timeLimit: Duration = .seconds(15)) {
+        self.timeLimit = timeLimit
+    }
 
     /// Opens the file that `locate` finds, on the page it was last on.
     func open(_ clip: UUID, locating locate: @escaping () async -> FileState) {
@@ -35,17 +62,22 @@ final class PDFPages {
         state = .opening
         work = Task(name: "Open PDF") {
             do {
-                let file: PDFFile
+                let url: URL
                 switch await locate() {
-                case .available(let url):
-                    file = try await PDFFile.open(url)
-                case .inCloud(let url):
+                case .available(let found):
+                    url = found
+                case .inCloud(let found):
                     try Task.checkCancellation()
                     state = .downloading
-                    file = try await PDFFile.download(url)
+                    try await PDFFile.download(found)
+                    url = found
                 case .missing:
                     throw PDFFile.Failure.missing
                 }
+                try Task.checkCancellation()
+                let earlier = kept.flatMap { $0.clip == clip ? $0.file : nil }
+                let file = try await onThread(for: url) { [thread] in try await PDFFile.open(url, keeping: earlier, on: thread) }
+                kept = (clip, file)
                 try Task.checkCancellation()
                 self.file = file
                 pageCount = file.pageCount
@@ -80,11 +112,62 @@ final class PDFPages {
         hide()
     }
 
+    /// Closes the PDF and lets go of the file kept for the next visit, as when the window closes.
+    func forget() {
+        close()
+        kept = nil
+    }
+
     private func draw(_ page: Int, of file: PDFFile, for clip: UUID) async throws {
-        let picture = try await file.picture(of: page)
+        let picture = try await onThread(for: file.url) { try await file.picture(of: page) }
         try Task.checkCancellation()
         state = .ready
         show(picture.pixels, picture.pixelsPerPoint, file.identifier(of: page, in: clip))
+    }
+
+    /// Gives `work` to the thread once the job before has ended, and waits for it up to the time limit. Nothing can stop a page
+    /// that is being drawn, so a job past the limit holds the thread until it ends, which may be never. Until then its file
+    /// can't be opened, and no other PDF either. Once it ends, both can be tried again. A file whose jobs went past the limit
+    /// twice can't be opened at all until Inkpluck quits.
+    private func onThread<Value: Sendable>(for url: URL, _ work: @escaping @Sendable () async throws -> Value) async throws -> Value {
+        guard tooLong[url, default: []].count < 2 else { throw PDFFile.Failure.unreadable }
+        // The job before can be one that was left, as when the pointer moved on.
+        while let before = job {
+            guard SuspendingClock.now < before.deadline else {
+                tooLong[before.url, default: []].insert(before.number)
+                throw before.url == url ? PDFFile.Failure.unreadable : PDFFile.Failure.busy
+            }
+            _ = try await outcome(of: before.ended, by: before.deadline)
+        }
+        jobs += 1
+        let number = jobs, deadline = SuspendingClock.now + timeLimit, task = Task { try await work() }
+        job = Job(number: number, url: url, deadline: deadline, ended: Task {
+            _ = await task.result
+            if job?.number == number { job = nil }
+        })
+        guard let result = try await outcome(of: task, by: deadline) else {
+            tooLong[url, default: []].insert(number)
+            throw PDFFile.Failure.unreadable
+        }
+        return try result.get()
+    }
+
+    /// The task's result, or nil if it hasn't ended by the deadline. The task goes on either way.
+    private func outcome<Value: Sendable, Failure: Error>(of task: Task<Value, Failure>,
+                                                        by deadline: SuspendingClock.Instant) async throws -> Result<Value, Failure>? {
+        let (outcomes, found) = AsyncStream.makeStream(of: Result<Value, Failure>?.self)
+        let waiting = Task { found.yield(await task.result) }
+        let timer = Task {
+            try await Task.sleep(until: deadline, clock: .suspending)
+            found.yield(nil)
+        }
+        defer {
+            waiting.cancel()
+            timer.cancel()
+        }
+        for await outcome in outcomes { return outcome }
+        // The outcomes end early only when this task is cancelled.
+        throw CancellationError()
     }
 
     private func report(_ error: any Error) {
@@ -93,38 +176,64 @@ final class PDFPages {
         state = switch error as? PDFFile.Failure {
         case .missing: .missing
         case .locked: .locked
+        case .busy: .busy
         case .unreadable, nil: .unreadable
         }
     }
 }
 
-/// An open PDF. PDFKit's documents belong to one thread at a time, so this actor does everything with them, off the main thread.
+/// The one thread for all work on PDFs, apart from the threads that Swift shares among all tasks. Its jobs run one at a time.
+private actor PDFThread {
+    private let queue = DispatchSerialQueue(label: "PDF pages", qos: .userInitiated)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+    func run<Value: Sendable>(_ job: @Sendable () throws -> Value) throws -> Value { try job() }
+}
+
+/// An open PDF. PDFKit's documents belong to one thread at a time, so everything with them happens on the PDF thread.
 private actor PDFFile {
-    enum Failure: Error { case missing, locked, unreadable }
+    typealias Picture = (pixels: CGImage, pixelsPerPoint: CGFloat)
+    enum Failure: Error { case missing, locked, unreadable, busy }
 
     nonisolated let pageCount: Int
     /// Tells a file from a later version of it, whose pages can differ.
     private nonisolated let modified: Date?
     private let document: PDFDocument
     private let access: FileAccess
+    private nonisolated let thread: PDFThread
+    /// The page last drawn, for the next visit.
+    private var drawn: (index: Int, picture: Picture)?
 
-    private init(_ access: FileAccess) throws {
-        try Task.checkCancellation()
+    nonisolated var url: URL { access.url }
+    nonisolated var unownedExecutor: UnownedSerialExecutor { thread.unownedExecutor }
+
+    private init(_ access: FileAccess, on thread: PDFThread) throws {
         guard let document = PDFDocument(url: access.url) else {
             throw (try? access.url.checkResourceIsReachable()) == true ? Failure.unreadable : .missing
         }
         guard !document.isLocked else { throw Failure.locked }
         guard document.pageCount > 0 else { throw Failure.unreadable }
         pageCount = document.pageCount
-        modified = try? FileManager.default.attributesOfItem(atPath: access.url.path)[.modificationDate] as? Date
+        modified = Self.modificationDate(of: access.url)
         self.document = document
         self.access = access
+        self.thread = thread
     }
 
-    @concurrent static func open(_ url: URL) async throws -> PDFFile { try PDFFile(FileAccess(url)) }
+    /// Opens the file on the PDF thread, or gives back `kept` if that is the same file and it hasn't changed since.
+    static func open(_ url: URL, keeping kept: PDFFile?, on thread: PDFThread) async throws -> PDFFile {
+        try await thread.run {
+            if let kept, kept.url == url, kept.modified == Self.modificationDate(of: url) { return kept }
+            return try PDFFile(FileAccess(url), on: thread)
+        }
+    }
 
-    /// Reading a file through a coordinator makes macOS download it first.
-    @concurrent static func download(_ url: URL) async throws -> PDFFile {
+    private static func modificationDate(of url: URL) -> Date? {
+        try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
+    }
+
+    /// Reading a file through a coordinator makes macOS download it first. Waiting for that doesn't need the PDF thread.
+    @concurrent static func download(_ url: URL) async throws {
         let access = FileAccess(url)
         // Any thread may cancel a coordinator.
         nonisolated(unsafe) let coordinator = NSFileCoordinator()
@@ -137,14 +246,14 @@ private actor PDFFile {
         } onCancel: {
             coordinator.cancel()
         }
-        return try PDFFile(access)
+        withExtendedLifetime(access) {}
     }
 
     /// A page as it looks on paper, upright and on white. Its long side has 2400 to 3600 pixels: two for each point, more on
     /// a small page and fewer on a very large one. A page shorter than a point can't be opened: it holds nothing to see, and
     /// it would have more pixels per point than the zoom can take.
-    func picture(of index: Int) throws -> (pixels: CGImage, pixelsPerPoint: CGFloat) {
-        try Task.checkCancellation()
+    func picture(of index: Int) throws -> Picture {
+        if let drawn, drawn.index == index { return drawn.picture }
         guard let page = document.page(at: index) else { throw Failure.unreadable }
         let box = page.bounds(for: .cropBox).size
         let size = page.rotation % 180 == 0 ? box : CGSize(width: box.height, height: box.width)
@@ -160,6 +269,7 @@ private actor PDFFile {
         context.scaleBy(x: scale, y: scale)
         page.draw(with: .cropBox, to: context)
         guard let pixels = context.makeImage() else { throw Failure.unreadable }
+        drawn = (index, (pixels, scale))
         return (pixels, scale)
     }
 
@@ -227,6 +337,9 @@ struct PDFStateView: View {
             case .missing: Text("File missing")
             case .locked: Text("This PDF needs a password")
             case .unreadable: Text("This PDF can’t be opened")
+            case .busy:
+                Text("Inkpluck is still busy with another PDF, so this one can’t open yet. Try again in a moment. If it still can’t open, quit and reopen Inkpluck.")
+                    .multilineTextAlignment(.center).padding(.horizontal, 24)
             }
         }
         .controlSize(.small)

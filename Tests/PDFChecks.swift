@@ -16,6 +16,8 @@ enum PDFChecks {
         try await checkControls(directory)
         try await checkReader(directory)
         try await checkLeftPages(directory.appending(path: "left"))
+        // Last, as its endless page keeps a thread busy until the checks end.
+        try await checkSlowPages(directory.appending(path: "slow"))
     }
 
     // MARK: Sample files
@@ -34,6 +36,39 @@ enum PDFChecks {
             context.endPage()
         }
         context.closePDF()
+    }
+
+    /// A page of forms that each draw the next form ten times, `depth` deep. Seven deep it takes seconds to draw, and twelve
+    /// deep it would take days.
+    private static func makeSlowPDF(depth: Int, at url: URL) throws {
+        var data = Data("%PDF-1.7\n".utf8)
+        var offsets: [Int] = []
+        func object(_ body: String) {
+            offsets.append(data.count)
+            data.append(Data("\(offsets.count) 0 obj\n\(body)\nendobj\n".utf8))
+        }
+        func stream(_ dictionary: String, _ content: String) -> String {
+            "<< \(dictionary) /Length \(content.utf8.count) >>\nstream\n\(content)endstream"
+        }
+        object("<< /Type /Catalog /Pages 2 0 R >>")
+        object("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        object("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /XObject << /F0 5 0 R >> >> >>")
+        object(stream("", "q 0.001 0 0 0.001 0 0 cm /F0 Do Q\n"))
+        let form = "/Type /XObject /Subtype /Form /BBox [0 0 1000000 1000000]"
+        for level in 0..<depth {
+            if level == depth - 1 {
+                object(stream(form, "0 0 0 rg 0 0 1 1 re f\n"))
+            } else {
+                // The form after this one is the next object.
+                let next = "/Resources << /XObject << /F\(level + 1) \(offsets.count + 2) 0 R >> >>"
+                object(stream("\(form) \(next)", (0..<10).map { "q 1 0 0 1 \($0 * 3) \(level * 5) cm /F\(level + 1) Do Q\n" }.joined()))
+            }
+        }
+        let table = data.count
+        data.append(Data("xref\n0 \(offsets.count + 1)\n0000000000 65535 f \n".utf8))
+        for offset in offsets { data.append(Data(String(format: "%010d 00000 n \n", offset).utf8)) }
+        data.append(Data("trailer\n<< /Size \(offsets.count + 1) /Root 1 0 R >>\nstartxref\n\(table)\n%%EOF\n".utf8))
+        try data.write(to: url)
     }
 
     /// Whether the pixel at a place given in points from the top left is the red of the square.
@@ -387,5 +422,119 @@ enum PDFChecks {
         try await waitUntil("page 2 to stop") { events.all.contains("stopped 1220") }
         try check(model.result == nil, "Closing the PDF stops the reading of its page")
         await model.finishHistory()
+    }
+
+    /// Nothing can stop a page that is being drawn. So files are opened and pages drawn on one thread of their own, one at a
+    /// time, and a page that takes too long holds that thread only.
+    private static func checkSlowPages(_ directory: URL) async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let slow = directory.appending(path: "Slow.pdf"), endless = directory.appending(path: "Endless.pdf")
+        let other = directory.appending(path: "Other.pdf")
+        try makeSlowPDF(depth: 7, at: slow)
+        try makeSlowPDF(depth: 12, at: endless)
+        try makePDF([CGSize(width: 400, height: 600)], at: other)
+        // Drawn on the threads that Swift shares among all tasks, the pages of the visits below would take every one of them,
+        // and nothing that waits on one could end. This ends the checks instead, from the main thread.
+        let deadline = DispatchWorkItem { @Sendable in
+            print("FAIL Visits to a PDF whose page takes long to draw stopped Inkpluck.")
+            exit(1)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: deadline)
+        defer { deadline.cancel() }
+
+        let pages = PDFPages(), slowClip = UUID(), otherClip = UUID()
+        var shown: [Shown] = []
+        pages.show = { shown.append(($0, $1, $2)) }
+        // The pointer rests on the row and moves on, more often than the Mac has cores, and then stays.
+        for _ in 0...ProcessInfo.processInfo.activeProcessorCount {
+            open(slow, as: slowClip, in: pages)
+            try await ReadingChecks.settle(0.05)
+            pages.close()
+        }
+        open(slow, as: slowClip, in: pages)
+        let start = ContinuousClock.now, before = processorSeconds()
+        try await Task.sleep(for: .seconds(1))
+        let slept = ContinuousClock.now - start, used = processorSeconds() - before
+        try check(slept < .seconds(2) && used < 2.5, "Visits to a PDF whose page takes seconds to draw keep one core busy, and the rest of " +
+                  "Inkpluck goes on (\(String(format: "%.1f", used)) seconds of work in a second)")
+        open(other, as: otherClip, in: pages)
+        try await waitUntil("the other PDF") { pages.state != .opening }
+        try check(pages.state == .ready && shown.count == 1, "A PDF opened while another's page is still being drawn opens once that page is done")
+        open(slow, as: slowClip, in: pages)
+        try await waitUntil("the slow page") { pages.state != .opening }
+        try check(pages.state == .ready && shown.count == 2, "The page that takes seconds shows once it is drawn")
+        pages.close()
+        open(slow, as: slowClip, in: pages)
+        try await waitUntil("the slow page again") { shown.count == 3 }
+        try check(shown[2].pixels === shown[1].pixels, "Back on that PDF, its page shows without being drawn again")
+        pages.close()
+
+        // With a time limit shorter than the slow page, the page is given up, and then drawn after all.
+        let busy = "Inkpluck is still busy with another PDF, so this one can’t open yet. Try again in a moment. If it still can’t open, quit and reopen Inkpluck."
+        let limited = PDFPages(timeLimit: .milliseconds(500))
+        var limitedShown = 0
+        limited.show = { _, _, _ in limitedShown += 1 }
+        let window = PanelWindow(PDFStateView(pages: limited), width: 400)
+        defer { window.close() }
+        open(slow, as: slowClip, in: limited)
+        try await waitUntil("the short time limit") { limited.state != .opening }
+        try check(limited.state == .unreadable && limitedShown == 0, "A page that takes longer than the time limit is given up")
+        open(other, as: otherClip, in: limited)
+        try await waitUntil("the other PDF") { limited.state != .opening }
+        try? await waitUntil("its message", timeout: .seconds(2)) { shows(busy, in: window) }
+        try check(limitedShown == 0 && shows(busy, in: window),
+                  "Meanwhile another PDF says that Inkpluck is still busy with one, not that it can’t be opened")
+        var drawn = false
+        let waiting = ContinuousClock.now
+        while !drawn, ContinuousClock.now - waiting < .seconds(60) {
+            try await ReadingChecks.settle(0.2)
+            open(slow, as: slowClip, in: limited)
+            try await waitUntil("the slow PDF again") { limited.state != .opening }
+            drawn = limited.state == .ready
+        }
+        try check(drawn && limitedShown == 1, "Once that page has been drawn after all, its PDF opens at the next try, on that page")
+        open(other, as: otherClip, in: limited)
+        try await waitUntil("the other PDF again") { limited.state != .opening }
+        try check(limited.state == .ready && limitedShown == 2, "And so does the other PDF")
+        // Now that another PDF has been opened, the slow page is drawn again in full.
+        open(slow, as: slowClip, in: limited)
+        try await waitUntil("the slow PDF a second time") { limited.state != .opening }
+        try check(limited.state == .unreadable && limitedShown == 2, "Back on the slow PDF after that, its page takes too long a second time")
+        var free = false
+        let drawing = ContinuousClock.now
+        while !free, ContinuousClock.now - drawing < .seconds(60) {
+            try await ReadingChecks.settle(0.2)
+            open(other, as: otherClip, in: limited)
+            try await waitUntil("the other PDF meanwhile") { limited.state != .opening }
+            free = limited.state == .ready
+        }
+        try check(free && limitedShown == 3, "Once that page has been drawn, the other PDF opens again")
+        let tried = ContinuousClock.now
+        open(slow, as: slowClip, in: limited)
+        try await waitUntil("the slow PDF a third time") { limited.state != .opening }
+        let took = ContinuousClock.now - tried
+        try check(limited.state == .unreadable && limitedShown == 3 && took < .milliseconds(250),
+                  "After its page took too long twice, the slow PDF can't be opened until Inkpluck quits, and says so at once (\(took))")
+        open(other, as: otherClip, in: limited)
+        try await waitUntil("the other PDF after that") { limited.state != .opening }
+        try check(limited.state == .ready && limitedShown == 4, "So it doesn't hold up another PDF again")
+        limited.close()
+
+        let endlessPages = PDFPages()
+        var endlessShown = 0
+        endlessPages.show = { _, _, _ in endlessShown += 1 }
+        let endlessWindow = PanelWindow(PDFStateView(pages: endlessPages), width: 400)
+        defer { endlessWindow.close() }
+        open(endless, in: endlessPages)
+        try await waitUntil("the time limit", timeout: .seconds(60)) { endlessPages.state != .opening }
+        try check(endlessPages.state == .unreadable && endlessShown == 0, "A page that takes too long to draw is given up: the PDF can’t be opened")
+        open(endless, in: endlessPages)
+        try await waitUntil("the file again", timeout: .seconds(1)) { endlessPages.state != .opening }
+        try check(endlessPages.state == .unreadable, "That file isn’t tried again while its page is still being drawn")
+        open(other, in: endlessPages)
+        try await waitUntil("another file", timeout: .seconds(1)) { endlessPages.state != .opening }
+        try? await waitUntil("its message", timeout: .seconds(2)) { shows(busy, in: endlessWindow) }
+        try check(endlessShown == 0 && shows(busy, in: endlessWindow), "While that page is still being drawn, no other PDF opens either, and the pane says why")
+        endlessPages.close()
     }
 }

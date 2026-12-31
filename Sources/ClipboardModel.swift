@@ -311,6 +311,7 @@ final class ClipboardModel {
         feedback?.cancel()
         commitDeletion()
         closePane()
+        pages.forget()
         query = ""
         filter = .all
         showsAllPins = false

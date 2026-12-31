@@ -25,7 +25,8 @@ struct ReaderPane: View {
         }
     }
 
-    /// They stay when one page can't be shown, as the others still can.
+    /// They stay when one page can't be shown, so that another can be chosen. After a page that took too long, the others
+    /// open only once that page has been drawn, and after a second one not until Inkpluck quits.
     private var pageControls: some View {
         PDFPageControls(pages: model.pages).padding(.bottom, PanelMetrics.readerFooterHeight + 12)
     }
