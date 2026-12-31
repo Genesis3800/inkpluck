@@ -20,6 +20,11 @@ class ClipHistory {
     @ObservationIgnored private var revision = 0
     /// Clips whose files Inkpluck is still taking lasting access to. Quitting looks at them without the main thread.
     @ObservationIgnored private nonisolated let filesInProgress = Mutex<[UUID: Task<Void, Never>]>([:])
+    /// Clips whose files didn't answer in time when they were last looked at, as when a disk or a server has stopped answering.
+    /// They may still be there.
+    @ObservationIgnored private(set) var unanswered: Set<UUID> = []
+    /// The files of a clip in `unanswered` have answered a later look.
+    @ObservationIgnored var answeredAgain: (UUID) -> Void = { _ in }
 
     init(store: ClipStore) { self.store = store }
 
@@ -71,12 +76,12 @@ class ClipHistory {
     /// Changes made off the main thread are read again here, as they can arrive in any order.
     func refresh() { publish("open the saved copies") { try store.snapshot() } }
 
-    /// Puts a clip back on the clipboard. Returns false if it can't, as when its file is missing.
+    /// Puts a clip back on the clipboard. Returns false if it can't, as when its file is missing or doesn't answer in time.
     func copy(_ id: UUID, plain: Bool, to pasteboard: NSPasteboard) async -> Bool {
         guard let kind = clips.first(where: { $0.id == id })?.kind else { return false }
         if kind == .files {
             let version = pasteboard.changeCount
-            let urls = await fileStates(of: id).compactMap(\.url)
+            let urls = await fileStates(of: id)?.compactMap(\.url) ?? []
             // Something newer may have been copied while a slow disk answered.
             guard !urls.isEmpty, pasteboard.changeCount == version else { return false }
             // The app that pastes gets the access that Inkpluck has while it writes.
@@ -156,16 +161,20 @@ class ClipHistory {
         }
     }
 
-    /// The clip's files as they are now, in order. Finding them can touch the disk, so it happens off the main thread. Empty when
-    /// the files stop answering, as then nothing is known about them.
-    func fileStates(of id: UUID) async -> [FileState] {
+    /// The clip's files as they are now, in order. Finding them can touch the disk, so it happens off the main thread. Nil when
+    /// the files stop answering, as then nothing is known about them: they aren't missing for that.
+    func fileStates(of id: UUID) async -> [FileState]? {
         let bookmarks = filesInProgress.withLock { $0[id] }
         let found = await store.whileFilesAnswer { [store] in
             // A path alone doesn't give access, so a clip that was just copied has to wait for its bookmarks.
             await bookmarks?.value
             return await store.fileStates(of: id)
         }
-        guard let found else { return [] }
+        guard let found else {
+            unanswered.insert(id)
+            return nil
+        }
+        if unanswered.remove(id) != nil { answeredAgain(id) }
         if found.haveChanged { refresh() }
         return found.states
     }

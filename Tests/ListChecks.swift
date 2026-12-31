@@ -20,6 +20,7 @@ enum ListChecks {
         try await checkMovingPins(directory.appending(path: "pins"))
         try await checkStates(directory.appending(path: "states"))
         try await checkManyFiles(directory.appending(path: "many-files"))
+        try await checkFilesNotAnswering(directory.appending(path: "not-answering"))
         try await checkFailedCopy(directory.appending(path: "failed"))
         try await checkBottomBar(directory.appending(path: "bar"))
         try await checkLongList(directory.appending(path: "long"))
@@ -727,6 +728,86 @@ enum ListChecks {
         try check(true, "They are looked for when they are used")
     }
 
+    /// A copied file that stops answering, as on a server that hangs, holds up the looks at other files. A click on one of them
+    /// gives up after a few seconds, and its row says to try again, without taking the file for missing. So does the pane of a PDF
+    /// whose look gives up. Once the files answer, the next look at them takes the words away.
+    private static func checkFilesNotAnswering(_ directory: URL) async throws {
+        let gate = FileGate(holding: "On the server.txt")
+        defer { gate.open() }
+        let stage = try await Stage(directory.appending(path: "stage"), beforeLooking: { gate.look(at: $0) })
+        defer { stage.close() }
+        let model = stage.model
+        let server = directory.appending(path: "On the server.txt"), plan = directory.appending(path: "Kiln plan.pdf")
+        let pair = [directory.appending(path: "Rota.txt"), directory.appending(path: "Glaze list.txt")]
+        for url in pair + [server] { try Data(count: 100).write(to: url) }
+        try PDFChecks.makePDF([CGSize(width: 400, height: 600)], at: plan)
+        stage.clips.add(.files(pair), at: .now - 0.2, limit: 200)
+        stage.clips.add(.files([plan]), at: .now - 0.1, limit: 200)
+        stage.clips.add(.files([server]), at: .now, limit: 200)
+        try await stage.settle()
+        let lease = try stage.row("Studio lease.pdf").id, rota = try stage.row("Rota.txt").id, kiln = try stage.row("Kiln plan.pdf").id
+        model.click(lease)
+        model.click(rota)
+        // As when the pointer rests on the PDF's row.
+        model.show(kiln, hold: true)
+        try await waitUntil("the looks to give up", timeout: .seconds(15)) {
+            model.notAnswering == [lease, rota] && model.pages.state != .opening
+        }
+        try await stage.settle()
+        try check(model.notAnswering == [lease, rota] && stage.values.contains("Try again") && model.missing.isEmpty && model.copied == nil
+                      && stage.closings == 0 && !stage.values.contains("File missing"),
+                  "A click on a file that waits for one that doesn't answer gives up, and its row says Try again, not File missing")
+        try check(try stage.row("Studio lease.pdf").buttonsWidth == stage.row("On the server.txt").buttonsWidth, "The row keeps its buttons")
+
+        guard let clip = model.item(lease)?.clip, let both = model.item(rota)?.clip else { throw CheckFailure("The rows of the files are gone.") }
+        func says(_ text: String, in window: PanelWindow) -> Bool {
+            window.host.layoutSubtreeIfNeeded()
+            func search(_ element: AnyObject) -> Bool {
+                // SwiftUI's elements answer to the selector only.
+                let value = element.perform?(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String
+                return value == text || (element.accessibilityChildren?() ?? []).contains { search($0 as AnyObject) }
+            }
+            return search(window.host)
+        }
+        let pane = PanelWindow(TextPane(model: model, clip: clip), width: PanelMetrics.textPaneWidth)
+        defer { pane.close() }
+        try await waitUntil("the pane's buttons") { ["Show in Finder", "Open", "Copy Path"].allSatisfy(pane.hasElement) }
+        try check(says("This took too long. Try again.", in: pane) && !says("File missing", in: pane),
+                  "Its side pane says that this took too long and to try again, and keeps Show in Finder, Open and Copy Path")
+        let names = PanelWindow(TextPane(model: model, clip: both), width: PanelMetrics.textPaneWidth)
+        defer { names.close() }
+        try await waitUntil("the names' buttons") { names.hasElement(labelled: "Show in Finder") }
+        try check(says("Rota.txt, Try again", in: names) && says("Glaze list.txt, Try again", in: names),
+                  "In a pane of several files, each name says Try again")
+        let reader = PanelWindow(ReaderPane(model: model), width: PanelMetrics.readerPaneWidth)
+        defer { reader.close() }
+        try? await waitUntil("the PDF's buttons", timeout: .seconds(5)) { ["Show in Finder", "Copy File"].allSatisfy(reader.hasElement) }
+        try check(["Show in Finder", "Copy File"].allSatisfy(reader.hasElement) && says("This took too long. Try again.", in: reader)
+                      && !says("File missing", in: reader),
+                  "The pane of a PDF whose look gives up says so too, not File missing, and keeps Show in Finder and Copy File")
+
+        gate.open()
+        // A pane looks at its files as it opens, and this time they answer.
+        let again = [clip, both].map { PanelWindow(TextPane(model: model, clip: $0), width: PanelMetrics.textPaneWidth) }
+        defer { again.forEach { $0.close() } }
+        try? await waitUntil("the panes' looks", timeout: .seconds(10)) { model.notAnswering.isEmpty }
+        try await stage.settle()
+        try check(!stage.values.contains("Try again")
+                      && [pane, names].allSatisfy { !says("This took too long. Try again.", in: $0) && !says("Rota.txt, Try again", in: $0) },
+                  "Once the files answer, a pane's own look takes the words away, there and from the rows")
+        model.copyShown()
+        try? await waitUntil("the PDF", timeout: .seconds(10)) { model.copied == .shown && model.pages.state == .ready }
+        let copiedPDF = stage.board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        try check(copiedPDF.map(\.lastPathComponent) == ["Kiln plan.pdf"] && model.pages.state == .ready
+                      && !says("This took too long. Try again.", in: reader),
+                  "Then Copy File copies the PDF, which opens in its pane")
+        model.click(lease)
+        try await waitUntil("the copy", timeout: .seconds(10)) { model.copied == .row(lease) }
+        let copied = stage.board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        try check(copied.map(\.lastPathComponent) == ["Studio lease.pdf"] && model.notAnswering.isEmpty,
+                  "Once the files answer, the next click copies")
+    }
+
     private static func checkFailedCopy(_ directory: URL) async throws {
         let stage = try await Stage(directory, pictures: 1)
         defer { stage.close() }
@@ -926,7 +1007,8 @@ private final class Stage {
     /// What the window was told about dragged items.
     private let preparation = PreparationStandIn(remembered: ReadingStage.build)
 
-    init(_ directory: URL, pictures: Int = 0, filled: Bool = true, hasPictures: Bool = true, actions: WindowActions = WindowActions()) async throws {
+    init(_ directory: URL, pictures: Int = 0, filled: Bool = true, hasPictures: Bool = true, actions: WindowActions = WindowActions(),
+         beforeLooking: @escaping @Sendable (String) -> Void = { _ in }) async throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         file = directory.appending(path: "Studio lease.pdf")
         try Data(count: 1_200_000).write(to: file)
@@ -939,7 +1021,7 @@ private final class Stage {
         let readers = TextReaders(document: { Self.reading(words, $0) }, liveText: nil, clock: SystemReadingClock())
         let reader = PanelModel(pasteboard: board, historyStore: hasPictures ? store : nil, readers: readers,
                                 preparation: preparation.steps)
-        clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips")))
+        clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips"), beforeLooking: beforeLooking))
         let preferences = Preferences(defaults: MemoryDefaults())
         preferences.startsWithNewestPicture = false
         model = ClipboardModel(reader: reader, clips: clips, preferences: preferences, pasteboard: board, clock: clock)

@@ -23,7 +23,7 @@ enum PDFChecks {
     // MARK: Sample files
 
     /// Pages of the given sizes, each with a red square at its top left and the page's number.
-    private static func makePDF(_ sizes: [CGSize], at url: URL, password: String? = nil) throws {
+    static func makePDF(_ sizes: [CGSize], at url: URL, password: String? = nil) throws {
         let options = password.map { [kCGPDFContextUserPassword: $0, kCGPDFContextOwnerPassword: $0] as CFDictionary }
         guard let context = CGContext(url as CFURL, mediaBox: nil, options) else { throw CheckFailure("Could not write a PDF.") }
         for (number, size) in sizes.enumerated() {

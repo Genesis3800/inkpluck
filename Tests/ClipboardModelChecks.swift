@@ -53,7 +53,7 @@ private final class StandInClips: ClipHistory {
         if holdsSearches { await withCheckedContinuation { searches.append((normalizedQuery, $0)) } }
         return found
     }
-    override func fileStates(of id: UUID) async -> [FileState] {
+    override func fileStates(of id: UUID) async -> [FileState]? {
         if holdsCopies { await withCheckedContinuation { copies.append($0) } }
         return gone.contains(id) ? [.missing] : [.available(URL(filePath: "/Harbour/" + (texts[id] ?? "")))]
     }

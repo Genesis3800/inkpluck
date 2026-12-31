@@ -45,6 +45,10 @@ struct ListPane: View {
         .onChange(of: model.isPaused) { if model.isPaused { announce(model.reader.pauseText) } }
         .onChange(of: model.deleted?.id) { if model.deleted != nil { hasDeleted = true; announce("Deleted") } }
         .onChange(of: model.missing) { if !model.missing.isEmpty { announce("File missing") } }
+        // Only for files that have just stopped answering, not when others answer again.
+        .onChange(of: model.notAnswering) { before, now in
+            if !now.isSubset(of: before) { announce("This took too long. Try again.") }
+        }
         .onChange(of: model.isLookingUp) {
             if !model.isLookingUp, model.isSearching, model.results.isEmpty { announce("No matches") }
         }

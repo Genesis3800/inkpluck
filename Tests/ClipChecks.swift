@@ -33,6 +33,7 @@ enum ClipChecks {
         try await checkFolders(directory: directory.appending(path: "folders"))
         try await checkPipes(directory: directory.appending(path: "pipes"))
         try await checkBookmarks(directory: directory.appending(path: "bookmarks"))
+        try await checkFileNotAnswering(directory: directory.appending(path: "not-answering"))
         try checkQuitAfterCopy(directory: directory.appending(path: "quit"))
         try await checkQuickCopies(directory: directory.appending(path: "quick"))
     }
@@ -967,7 +968,7 @@ enum ClipChecks {
         try files.moveItem(at: lease, to: moved)
         try Data(repeating: 37, count: 1500).write(to: moved)
         let restarted = history(store)
-        var states = await restarted.fileStates(of: id)
+        var states = await restarted.fileStates(of: id) ?? []
         guard case .available(let found)? = states.first else { throw CheckFailure("A moved file is found: \(states)") }
         try check(found.resolvingSymlinksInPath().path == moved.resolvingSymlinksInPath().path, "After a restart a moved and renamed file is found")
         let renamed = restarted.clips[0]
@@ -980,11 +981,11 @@ enum ClipChecks {
         try files.createSymbolicLink(at: link, withDestinationURL: moved)
         let linked = history(links)
         let linkID = try await add([link], to: linked, at: 1)
-        states = await linked.fileStates(of: linkID)
+        states = await linked.fileStates(of: linkID) ?? []
         try check(linked.clips[0].title == "Signed lease.pdf" && states.first?.url?.lastPathComponent == "Signed lease.pdf",
                   "A symbolic link goes by the name of the file that it leads to")
         linked.add(.files([link]), at: date(2), limit: 200)
-        states = await linked.fileStates(of: linkID)
+        states = await linked.fileStates(of: linkID) ?? []
         try check(linked.clips.count == 1 && linked.clips[0].title == "Signed lease.pdf" && linked.clips[0].date == date(2),
                   "The same link copied again moves up instead of appearing twice")
         let target = try link.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess])
@@ -1001,14 +1002,14 @@ enum ClipChecks {
         let trashed = trash.appending(path: "Signed lease.pdf")
         try files.moveItem(at: moved, to: trashed)
         let version = board.changeCount
-        states = await restarted.fileStates(of: id)
+        states = await restarted.fileStates(of: id) ?? []
         done = await restarted.copy(id, plain: false, to: board)
         try check(states == [.missing] && !done && board.changeCount == version, "A file in the Trash is missing, and copying it writes nothing")
         try files.moveItem(at: trashed, to: moved)
-        states = await restarted.fileStates(of: id)
+        states = await restarted.fileStates(of: id) ?? []
         try check(states.first?.url != nil, "Put back from the Trash it is there again")
         try files.removeItem(at: moved)
-        states = await restarted.fileStates(of: id)
+        states = await restarted.fileStates(of: id) ?? []
         done = await restarted.copy(id, plain: false, to: board)
         try check(states == [.missing] && !done && board.changeCount == version && restarted.clips[0].title == "Signed lease.pdf",
                   "A deleted file is missing and keeps its name in the list")
@@ -1024,7 +1025,7 @@ enum ClipChecks {
         try await waitUntil("the files' sizes") { clips.clips[0].files.compactMap(\.byteCount).reduce(0, +) == 300 }
         try check(clips.clips[0].title == "Studio lease.pdf and 2 more", "Several files show the first one's name and how many more there are")
         try FileManager.default.removeItem(at: urls[0])
-        let states = await clips.fileStates(of: id)
+        let states = await clips.fileStates(of: id) ?? []
         try check(states.map { $0 == .missing } == [true, false, false], "Every file has its own state")
         var done = await clips.copy(id, plain: false, to: board)
         try check(done && paths(on: board) == ["Rota.txt", "Floor plan.pdf"], "Copying several files gives back those that are still there")
@@ -1037,7 +1038,7 @@ enum ClipChecks {
     private final class SleepingDisk: ClipHistory {
         private(set) var asked: CheckedContinuation<Void, Never>?
 
-        override func fileStates(of id: UUID) async -> [FileState] {
+        override func fileStates(of id: UUID) async -> [FileState]? {
             await withCheckedContinuation { asked = $0 }
             return await super.fileStates(of: id)
         }
@@ -1069,7 +1070,7 @@ enum ClipChecks {
         try check(!late && board.string(forType: .string) == "Old Quay" && paths(on: board).isEmpty,
                   "A file whose disk answers late doesn't replace what was copied meanwhile")
         let undisturbed = try await copy {}
-        try check(undisturbed && paths(on: board) == ["Studio lease.pdf"], "With nothing copied meanwhile it is copied, however late")
+        try check(undisturbed && paths(on: board) == ["Studio lease.pdf"], "With nothing copied meanwhile it is copied once the disk answers in time")
     }
 
     private static func checkFolders(directory: URL) async throws {
@@ -1082,7 +1083,7 @@ enum ClipChecks {
         let id = try await add([photos], to: clips, at: 1)
         try await waitUntil("the folder's size") { clips.clips[0].files[0].byteCount != nil }
         try check(clips.clips[0].files[0].isFolder && clips.clips[0].files[0].byteCount == 1500, "A folder's size counts everything in it, without following links")
-        let states = await clips.fileStates(of: id)
+        let states = await clips.fileStates(of: id) ?? []
         guard case .available? = states.first, clips.clips[0].files[0].byteCount == 1500 else {
             throw CheckFailure("A folder keeps its size: \(states)")
         }
@@ -1167,7 +1168,7 @@ enum ClipChecks {
         var waited = ContinuousClock.now - start
         try check(waited < .seconds(1.5), "Quitting right after a named pipe was copied doesn't wait for it (\(waited))")
         start = .now
-        let states = (await clips.fileStates(of: pipeRow), await clips.fileStates(of: pipeLinkRow))
+        let states = (await clips.fileStates(of: pipeRow) ?? [], await clips.fileStates(of: pipeLinkRow) ?? [])
         waited = ContinuousClock.now - start
         try check(states.0.map(\.url?.path) == [pipe.path] && states.1.map(\.url?.path) == [pipeLink.path] && waited < .seconds(1.5),
                   "A copied named pipe, and a link to one, are looked at at once (\(waited))")
@@ -1179,6 +1180,58 @@ enum ClipChecks {
         defer { board.releaseGlobally() }
         let copiedBack = await clips.copy(pipeRow, plain: false, to: board)
         try check(copiedBack && paths(on: board) == ["Kiln log"], "A click on the pipe's row copies it")
+    }
+
+    /// A copied file that stops answering, as on a server that hangs. The others wait for it in turn, but nothing else does, and
+    /// they don't wait for ever.
+    private static func checkFileNotAnswering(directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let gate = FileGate(holding: "On the server.txt")
+        defer { gate.open() }
+        let folder = directory.appending(path: "store")
+        let clips = ClipHistory(store: ClipStore(directory: folder, beforeLooking: { gate.look(at: $0) }))
+        clips.start()
+        clips.add(.text("Glaze firing at 1240 degrees"), at: date(0), limit: 200)
+        let text = clips.clips[0].id
+        let server = try makeFile("On the server.txt", in: directory)
+        // Swift has as many shared threads for this work as the Mac has cores, and each look could keep one waiting for good.
+        for time in 1...ProcessInfo.processInfo.activeProcessorCount + 1 { clips.add(.files([server]), at: date(Double(time)), limit: 200) }
+        clips.add(.files([try makeFile("Studio lease.pdf", in: directory)]), at: date(100), limit: 200)
+        let lease = clips.clips[0].id
+
+        guard let pixels = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+                                            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let png = pixels.representation(using: .png, properties: [:]) else { throw CheckFailure("Could not draw a picture.") }
+        let pictures = HistoryStore(directory: directory.appending(path: "history")), texts = ClipStore(directory: folder)
+        // The main thread waits without Swift's shared threads, as they may all be taken.
+        let finished = DispatchSemaphore(value: 0)
+        let others = Task.detached(priority: Task.currentPriority) { () -> Bool in
+            defer { finished.signal() }
+            let picture = try? await pictures.insert(ImageImport.decode(.bytes(png)))
+            let found = await texts.matches(TranscriptIndex.normalize("glaze"))
+            await clips.finish()
+            return picture != nil && found == [text]
+        }
+        try check(signalled(finished, within: 10),
+                  "While a copied file doesn't answer, waits still end, pictures are saved, searches answer and Inkpluck can quit")
+        try check(await others.value, "The picture is saved and the search finds the text")
+
+        var answeredAgain: [UUID] = []
+        clips.answeredAgain = { answeredAgain.append($0) }
+        let start = ContinuousClock.now
+        let look = Task { await clips.fileStates(of: lease) }
+        // The check doesn't wait for ever either.
+        try await waitUntil("the look to give up", timeout: .seconds(10)) { clips.unanswered.contains(lease) }
+        let waited = ContinuousClock.now - start, states = await look.value
+        try check(states == nil && waited > .seconds(4.5) && waited < .seconds(8),
+                  "A look at another file that waits for it gives up after about five seconds, without calling it missing (\(waited))")
+        gate.open()
+        let copied = await clips.copy(lease, plain: false, to: board)
+        try check(copied && paths(on: board) == ["Studio lease.pdf"] && !clips.unanswered.contains(lease),
+                  "Once the file answers, the other one is copied")
+        _ = await clips.fileStates(of: lease)
+        try check(answeredAgain == [lease], "The list hears once that its files answer again, so that it no longer says to try again")
     }
 
     /// Waits on the main thread, which needs none of Swift's shared threads.
@@ -1221,4 +1274,22 @@ enum ClipChecks {
         try check(clips.clips.map(\.title) == expected.filter { $0 != "Crossing 20.txt" } && history(directory.appending(path: "store")).clips == clips.clips,
                   "Looking at the files changes neither the order nor what was deleted meanwhile")
     }
+}
+
+/// Keeps every look at one file waiting until the check opens it, as a disk or a server that has stopped answering would.
+final class FileGate: Sendable {
+    private let name: String
+    private let opened = DispatchSemaphore(value: 0)
+
+    init(holding name: String) { self.name = name }
+
+    /// On the queue for copied files, before each file is looked at.
+    func look(at path: String) {
+        guard URL(filePath: path).lastPathComponent == name else { return }
+        opened.wait()
+        // So does the next look that waits.
+        opened.signal()
+    }
+
+    func open() { opened.signal() }
 }

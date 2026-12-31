@@ -167,7 +167,7 @@ struct CopiedFiles: View {
         .padding(EdgeInsets(top: 2, leading: 22, bottom: 14, trailing: 24))
         .task(id: clip.id) {
             states = []
-            states = await model.clips.fileStates(of: clip.id)
+            states = await model.clips.fileStates(of: clip.id) ?? []
         }
     }
 
@@ -178,7 +178,8 @@ struct CopiedFiles: View {
                 .padding(.vertical, 14)
                 .accessibilityHidden(true)
             Text(file.shownName).font(.system(size: 15, weight: .semibold))
-            Text(isMissing ? "File missing" : Self.details(size: file.byteCount, path: file.path))
+            Text(isMissing ? "File missing" : isNotAnswering ? "This took too long. Try again."
+                : Self.details(size: file.byteCount, path: file.path))
                 .font(.system(size: 13)).foregroundStyle(Glass.quietInk).lineLimit(3).padding(.top, 3)
         }
     }
@@ -189,7 +190,8 @@ struct CopiedFiles: View {
             Image(systemName: file.isFolder ? "folder" : "doc").frame(width: 18).foregroundStyle(Glass.quietInk).accessibilityHidden(true)
             Text(file.shownName).font(.system(size: 13)).lineLimit(1).truncationMode(.middle(unlessIn: file.shownName))
             Spacer(minLength: 8)
-            Text(isMissing(index) ? "File missing" : file.byteCount.map(Self.size) ?? "").font(.system(size: 12)).foregroundStyle(Glass.quietInk)
+            Text(isMissing(index) ? "File missing" : isNotAnswering ? "Try again" : file.byteCount.map(Self.size) ?? "")
+                .font(.system(size: 12)).foregroundStyle(Glass.quietInk)
         }
         .frame(height: PanelMetrics.rowHeight)
         .accessibilityElement(children: .combine)
@@ -197,6 +199,8 @@ struct CopiedFiles: View {
 
     private func isMissing(_ index: Int) -> Bool { model.missing.contains(clip.id) || (states.indices.contains(index) && states[index] == .missing) }
     private var isMissing: Bool { clip.files.indices.allSatisfy(isMissing) }
+    /// The files didn't answer in time when they were used. They may still be there, so the buttons stay.
+    private var isNotAnswering: Bool { model.notAnswering.contains(clip.id) }
 
     private static func size(_ byteCount: Int64) -> String { byteCount.formatted(.byteCount(style: .file)) }
 

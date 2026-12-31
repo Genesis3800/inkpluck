@@ -121,10 +121,14 @@ final class ClipStore: Sendable {
     private let fileQueue = DispatchQueue(label: "Look at copied files")
     /// When a copied file last answered, in nanoseconds since the Mac started.
     private let lastAnswer = Atomic<UInt64>(0)
+    /// For checks, which can keep a file waiting here as a disk that has stopped answering would. It runs on the queue for copied
+    /// files, with the file's path, just before the file is looked at.
+    private let beforeLooking: @Sendable (_ path: String) -> Void
 
-    init(directory: URL? = nil) {
+    init(directory: URL? = nil, beforeLooking: @escaping @Sendable (_ path: String) -> Void = { _ in }) {
         self.directory = directory ??
             URL.applicationSupportDirectory.appending(path: "PicTexter/Clips", directoryHint: .isDirectory)
+        self.beforeLooking = beforeLooking
         searchable.totalCostLimit = 64 * 1024 * 1024
     }
 
@@ -493,6 +497,7 @@ extension ClipStore {
             let files = try contents(of: id).clip.files
             var current = files
             for (index, url) in zip(current.indices, urls) {
+                beforeLooking(url.path)
                 _ = current[index].check(at: url, hasMoved: true)
                 answered()
             }
@@ -507,6 +512,7 @@ extension ClipStore {
             var current = files
             let states = current.indices.map { index in
                 defer { answered() }
+                beforeLooking(current[index].path)
                 return current[index].find()
             }
             if current == files { return (states, false) }

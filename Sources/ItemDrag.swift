@@ -80,7 +80,7 @@ struct DragContents {
             content.setData(png, forType: .png)
             writers = [content]
         case .clip(let clip) where clip.kind == .files:
-            files = await model.clips.fileStates(of: clip.id).compactMap(\.url)
+            files = await model.clips.fileStates(of: clip.id)?.compactMap(\.url) ?? []
             writers = files.map { $0 as NSURL }
         case .clip(let clip):
             writers = model.clips.pasteboardItem(for: clip.id).map { [$0] } ?? []

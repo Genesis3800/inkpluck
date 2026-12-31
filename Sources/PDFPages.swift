@@ -13,6 +13,8 @@ final class PDFPages {
         case ready, missing, locked, unreadable
         /// Another PDF is still being opened or drawn, past the time limit, so this one can't be opened yet.
         case busy
+        /// The look for the file took too long, as when a disk or a server has stopped answering. It may still be there.
+        case notAnswering
     }
     private(set) var state: State = .closed
     private(set) var clip: UUID?
@@ -55,8 +57,8 @@ final class PDFPages {
         self.timeLimit = timeLimit
     }
 
-    /// Opens the file that `locate` finds, on the page it was last on.
-    func open(_ clip: UUID, locating locate: @escaping () async -> FileState) {
+    /// Opens the file that `locate` finds, on the page it was last on. `locate` gives nil when the look for the file took too long.
+    func open(_ clip: UUID, locating locate: @escaping () async -> FileState?) {
         close()
         self.clip = clip
         state = .opening
@@ -64,15 +66,17 @@ final class PDFPages {
             do {
                 let url: URL
                 switch await locate() {
-                case .available(let found):
+                case .available(let found)?:
                     url = found
-                case .inCloud(let found):
+                case .inCloud(let found)?:
                     try Task.checkCancellation()
                     state = .downloading
                     try await PDFFile.download(found)
                     url = found
-                case .missing:
+                case .missing?:
                     throw PDFFile.Failure.missing
+                case nil:
+                    throw PDFFile.Failure.notAnswering
                 }
                 try Task.checkCancellation()
                 let earlier = kept.flatMap { $0.clip == clip ? $0.file : nil }
@@ -177,6 +181,7 @@ final class PDFPages {
         case .missing: .missing
         case .locked: .locked
         case .busy: .busy
+        case .notAnswering: .notAnswering
         case .unreadable, nil: .unreadable
         }
     }
@@ -193,7 +198,7 @@ private actor PDFThread {
 /// An open PDF. PDFKit's documents belong to one thread at a time, so everything with them happens on the PDF thread.
 private actor PDFFile {
     typealias Picture = (pixels: CGImage, pixelsPerPoint: CGFloat)
-    enum Failure: Error { case missing, locked, unreadable, busy }
+    enum Failure: Error { case missing, locked, unreadable, busy, notAnswering }
 
     nonisolated let pageCount: Int
     /// Tells a file from a later version of it, whose pages can differ.
@@ -337,6 +342,7 @@ struct PDFStateView: View {
             case .missing: Text("File missing")
             case .locked: Text("This PDF needs a password")
             case .unreadable: Text("This PDF can’t be opened")
+            case .notAnswering: Text("This took too long. Try again.")
             case .busy:
                 Text("Inkpluck is still busy with another PDF, so this one can’t open yet. Try again in a moment. If it still can’t open, quit and reopen Inkpluck.")
                     .multilineTextAlignment(.center).padding(.horizontal, 24)

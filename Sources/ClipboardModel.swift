@@ -60,6 +60,9 @@ final class ClipboardModel {
     private(set) var deleted: ClipboardItem?
     /// A file that couldn't be copied, so its row says File missing.
     private(set) var missing: Set<UUID> = []
+    /// Files that didn't answer in time when they were used, as when a disk or a server has stopped answering. Their row says to
+    /// try again and keeps its buttons, until a later look at them answers.
+    private(set) var notAnswering: Set<UUID> = []
     var showsAllPins = false
     var filter: Filter = .all {
         didSet {
@@ -129,6 +132,7 @@ final class ClipboardModel {
         self.pasteboard = pasteboard
         self.clock = clock
         reader.historyChanged = { [weak self] in self?.historyChanged() }
+        clips.answeredAgain = { [weak self] in self?.filesAnswered($0) }
         pages.show = { [weak self] pixels, scale, id in self?.reader.showPage(pixels, pixelsPerPoint: scale, id: id) }
         pages.hide = { [weak self] in self?.reader.closePages() }
     }
@@ -301,6 +305,7 @@ final class ClipboardModel {
         firstDates = [:]
         isOpen = true
         missing = []
+        notAnswering = []
         closedByKey = false
         listScrolled()
         reader.opened()
@@ -389,9 +394,14 @@ final class ClipboardModel {
         if item.isImage {
             reader.selectHistory(id)
         } else if item.isPDF {
-            pages.open(id) { [clips] in await clips.fileStates(of: id).first ?? .missing }
+            openPDF(id)
         }
         workAtShowing = reader.workCount
+    }
+
+    /// A look at its file that took too long isn't taken for a missing file.
+    private func openPDF(_ id: UUID) {
+        pages.open(id) { [clips] in await clips.fileStates(of: id).map { $0.first ?? .missing } }
     }
 
     func closePane() {
@@ -496,9 +506,10 @@ final class ClipboardModel {
             guard visit == self.visit else { return }
             if done {
                 missing.remove(id)
+                notAnswering.remove(id)
                 finish()
             } else if item.clip?.kind == .files, pasteboard.changeCount == version {
-                missing.insert(id)
+                foundNoFiles(id, answered: !clips.unanswered.contains(id))
             }
         }
     }
@@ -840,15 +851,35 @@ final class ClipboardModel {
     private func withFiles(of id: UUID, _ act: @escaping ([URL]) -> Void) {
         let visit = visit
         Task {
-            let urls = await clips.fileStates(of: id).compactMap(\.url)
+            let states = await clips.fileStates(of: id)
             guard visit == self.visit else { return }
-            guard !urls.isEmpty else { missing.insert(id); return }
+            let urls = states?.compactMap(\.url) ?? []
+            guard !urls.isEmpty else { return foundNoFiles(id, answered: states != nil) }
             // An app in the sandbox can only pass on a file that it has access to itself.
             let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
             act(urls)
             accessed.forEach { $0.stopAccessingSecurityScopedResource() }
             closeWindow()
         }
+    }
+
+    /// A use of a row's files got none. If they answered they are gone, and the row says File missing. If not they may still be
+    /// there, so the row says to try again.
+    private func foundNoFiles(_ id: UUID, answered: Bool) {
+        if answered {
+            missing.insert(id)
+            notAnswering.remove(id)
+        } else {
+            notAnswering.insert(id)
+            missing.remove(id)
+        }
+    }
+
+    /// The files of a clip that didn't answer have answered a later look: the row's own, the pane's or a use. So the row no longer
+    /// says to try again, and a PDF that couldn't open for that opens now.
+    private func filesAnswered(_ id: UUID) {
+        if notAnswering.contains(id) { notAnswering.remove(id) }
+        if pages.clip == id, pages.state == .notAnswering { openPDF(id) }
     }
 
     // MARK: Pausing

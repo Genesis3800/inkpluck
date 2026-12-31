@@ -3,6 +3,8 @@ import SwiftUI
 /// What a row shows of its item's place in the window: copied, chosen, in the side pane, under the pointer.
 struct RowState: Equatable {
     var isCopied = false, isChosen = false, isOpen = false, isHovered = false, isMissing = false
+    /// Its files didn't answer in time when they were used. They may still be there.
+    var isNotAnswering = false
     /// A dragged pin would go above or below this row.
     var gap: VerticalEdge?
     /// Only for a row of files, which looks at them again at every opening.
@@ -14,17 +16,17 @@ struct RowState: Equatable {
 @MainActor
 struct RowLook {
     private let copied: ClipboardModel.Copied?, chosen: UUID?, shown: UUID?, hovered: UUID?, gap: PinGap?
-    private let missing: Set<UUID>, readerHasKeyboard: Bool, isOpen: Bool
+    private let missing: Set<UUID>, notAnswering: Set<UUID>, readerHasKeyboard: Bool, isOpen: Bool
 
     init(_ model: ClipboardModel, _ mouse: ListMouse) {
         (copied, chosen, shown, readerHasKeyboard) = (model.copied, model.chosen, model.shown, model.readerHasKeyboard)
-        (missing, isOpen, hovered, gap) = (model.missing, model.isOpen, mouse.hovered, mouse.pinGap)
+        (missing, notAnswering, isOpen, hovered, gap) = (model.missing, model.notAnswering, model.isOpen, mouse.hovered, mouse.pinGap)
     }
 
     func state(of item: ClipboardItem) -> RowState {
         let id = item.id
         return RowState(isCopied: copied == .row(id), isChosen: chosen == id && !readerHasKeyboard, isOpen: shown == id || chosen == id,
-                        isHovered: hovered == id, isMissing: missing.contains(id),
+                        isHovered: hovered == id, isMissing: missing.contains(id), isNotAnswering: notAnswering.contains(id),
                         gap: gap?.row == id ? (gap?.isBelow == true ? .bottom : .top) : nil,
                         windowIsOpen: isOpen && item.clip?.kind == .files)
     }
@@ -134,6 +136,7 @@ struct ClipboardRow: View {
 
     private var note: String? {
         if isMissing { return "File missing" }
+        if state.isNotAnswering { return "Try again" }
         let gone = files.count { $0 == .missing }
         if gone > 0 { return gone == 1 ? "1 file missing" : "\(gone) files missing" }
         guard let files = item.clip?.files, !files.isEmpty else { return nil }
@@ -148,7 +151,7 @@ struct ClipboardRow: View {
         // for that. So a row of more files than the pane shows doesn't look for them, and never says how many of them are missing.
         // A click, Open or Show in Finder still looks, and says File missing only when none of them is left.
         guard model.isOpen, let clip = item.clip, clip.kind == .files, clip.files.count <= CopiedFiles.mostNames else { return }
-        files = await model.clips.fileStates(of: item.id)
+        files = await model.clips.fileStates(of: item.id) ?? []
     }
 
     /// How many characters can come before the words. A file's size takes some of a row.
