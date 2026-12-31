@@ -8,6 +8,7 @@ enum PinChecks {
         try await checkLimits(directory.appending(path: "limits"))
         try await checkLargestLimit(directory.appending(path: "largest"))
         try await checkTwoStores(directory.appending(path: "two-stores"))
+        try await checkRememberedList(directory.appending(path: "remembered"))
         try await checkOldFormat(directory.appending(path: "old-format"))
         try await checkOldLimit(directory.appending(path: "old-limit"))
         try await checkCopyPicture(directory.appending(path: "copy"))
@@ -210,6 +211,72 @@ enum PinChecks {
         try check(reopened.historyEntries.first { $0.id == third }?.pin == 3 && reopened.historyNotice?.hasPrefix("Couldn’t unpin this picture.") == true,
                   "A pin that can't be removed on disk stays in the list too, with a message")
         await reopened.finishHistory()
+    }
+
+    /// The store remembers the list of pictures it last read or saved, and reads the file again only when it is another one.
+    private static func checkRememberedList(_ directory: URL) async throws {
+        let ids = try await seed(2, in: directory)
+        let store = HistoryStore(directory: directory), index = directory.appending(path: "index.json")
+        _ = try store.settings()
+        try ClipChecks.rewriteUnnoticed(index) { $0.replacing("\"limit\":20", with: "\"limit\":30") }
+        try check(try store.settings().limit == 20, "The list of pictures is read from disk again only once its file has changed")
+        try Data(contentsOf: index).write(to: index, options: .atomic)
+        try check(try store.settings().limit == 30, "A list of pictures that another running copy saved is read again")
+        try store.setPin(1, for: ids[0])
+        try ClipChecks.rewriteUnnoticed(index) { $0.replacing("\"isPaused\":false", with: "\"isPaused\":true ") }
+        try check(try store.settings().limit == 30 && !store.settings().isPaused,
+                  "What the picture store saves is the list it remembers, with its own limit while a picture is pinned")
+
+        // A removal that another running copy began, which this one can't save as finished.
+        var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any] ?? [:]
+        saved["pendingRemoval"] = ["ids": [ids[1].uuidString], "settingsAfterRemoval": saved["preferences"] ?? [:], "clearing": false]
+        try JSONSerialization.data(withJSONObject: saved).write(to: index, options: .atomic)
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: index.path)
+        let during = try store.indexedImageIDs()
+        try FileManager.default.removeItem(at: directory.appending(path: "entry-\(ids[1])"))
+        let after = try store.indexedImageIDs()
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: index.path)
+        try check(during == Set(ids) && after == [ids[0]], "A list with a removal under way is read again until the removal is saved")
+
+        // Two running copies, each with a store of its own, take turns at every kind of change.
+        let shared = directory.appending(path: "shared")
+        let stores = [HistoryStore(directory: shared), HistoryStore(directory: shared)]
+        let clipboard = HistoryClipboardVersion(board: "checks", boot: "checks", version: 1)
+        func shape(_ snapshot: HistoryStore.Snapshot) -> [String] {
+            let settings = snapshot.settings
+            return snapshot.entries.map { "\($0.id) \($0.date.timeIntervalSinceReferenceDate) \($0.pin ?? -1) \($0.byteCount)" } +
+                ["\(settings.limit) \(settings.isPaused) \(settings.keepTime?.rawValue ?? "-") \(snapshot.usedBytes)"]
+        }
+        var missed: [Int] = []
+        for step in 0..<32 {
+            let store = stores[step % 2], entries = try await store.snapshot().entries
+            let some = entries.isEmpty ? nil : entries[step * 5 % entries.count]
+            switch step % 8 {
+            case 0, 1, 2:
+                let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: 40 + step)))
+                _ = try await store.insert(pixels, at: Date(timeIntervalSinceReferenceDate: Double(2_000 + step)))
+            case 3: if let some { try store.setPin(Double(step), for: some.id) }
+            case 4: if let pinned = entries.first(where: { $0.pin != nil }) { try store.setPin(nil, for: pinned.id) }
+            case 5: if let some { _ = try store.promote(some.id) }
+            case 6:
+                if let some {
+                    _ = try store.apply(HistoryChange.remove([some.id]).plan(for: entries.map(\.id)), clipboard: clipboard, requestedAt: .now)
+                }
+            default:
+                switch step / 8 {
+                case 0: _ = try store.setPaused(true, clipboard: clipboard)
+                case 1: try store.setKeepTime(.month)
+                case 2: _ = try store.setPaused(false, clipboard: clipboard)
+                default:
+                    let plan = HistoryChange.limit(3).plan(for: entries.map(\.id), pinned: Set(entries.filter { $0.pin != nil }.map(\.id)))
+                    _ = try store.apply(plan, clipboard: clipboard, requestedAt: .now)
+                }
+            }
+            let fresh = try await HistoryStore(directory: shared).snapshot()
+            for store in stores where shape(try await store.snapshot()) != shape(fresh) { missed.append(step) }
+        }
+        try check(missed.isEmpty, "Two picture stores on one folder, as two running copies have, always see each other's changes" +
+                  (missed.isEmpty ? "" : ", but not at steps \(missed)"))
     }
 
     /// The index as Inkpluck 1.0.0 reads and writes it.

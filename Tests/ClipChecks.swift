@@ -23,6 +23,7 @@ enum ClipChecks {
         try await checkDamagedRows(directory: directory.appending(path: "rows"))
         try checkLaterVersion(directory: directory.appending(path: "later"))
         try await checkSharedFolder(directory: directory.appending(path: "shared"))
+        try await checkRememberedList(directory: directory.appending(path: "remembered"))
         try await checkSearch(directory: directory.appending(path: "search"))
         try await checkManyAccents(directory: directory.appending(path: "accents"))
         try await checkLargeText(directory: directory.appending(path: "large"))
@@ -762,6 +763,67 @@ enum ClipChecks {
         first.removeAll()
         try check(history(directory).clips.isEmpty && names(in: directory, prefix: "clip-").isEmpty,
                   "Clearing also removes what the other copy has saved since")
+    }
+
+    /// Changes a file in place, as no copy of Inkpluck writes, with as many bytes as before and its old time put back. Its inode,
+    /// time and size stay as they were, so a store that remembers what the file held can't tell that it changed.
+    static func rewriteUnnoticed(_ file: URL, _ change: (String) -> String) throws {
+        var before = stat(), after = stat()
+        let saved = try Data(contentsOf: file), changed = Data(change(String(decoding: saved, as: UTF8.self)).utf8)
+        guard stat(file.path, &before) == 0, changed.count == saved.count, changed != saved else {
+            throw CheckFailure("The change to \(file.lastPathComponent) has to keep its size.")
+        }
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.write(contentsOf: changed)
+        try handle.close()
+        guard utimensat(AT_FDCWD, file.path, [before.st_atimespec, before.st_mtimespec], 0) == 0, stat(file.path, &after) == 0,
+              after.st_ino == before.st_ino, after.st_size == before.st_size,
+              after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec, after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec else {
+            throw CheckFailure("\(file.lastPathComponent) didn't keep its inode, time and size.")
+        }
+    }
+
+    /// A store remembers the list it last read or saved, and reads the file again only when it is another one.
+    private static func checkRememberedList(directory: URL) async throws {
+        let store = ClipStore(directory: directory), index = directory.appending(path: "index.json")
+        func titles() throws -> [String] { try store.snapshot().clips.map(\.title) }
+        _ = try store.add(.text("Crossing 1"), at: date(1), limit: 200)
+        try rewriteUnnoticed(index) { $0.replacing("Crossing 1", with: "Crossing 9") }
+        try check(try titles() == ["Crossing 1"], "The list of texts is read from disk again only once its file has changed")
+        try Data(contentsOf: index).write(to: index, options: .atomic)
+        try check(try titles() == ["Crossing 9"], "A list that another running copy saved is read again, also with the same size")
+        try Data(String(decoding: Data(contentsOf: index), as: UTF8.self).replacing("Crossing 9", with: "Crossing 8").utf8).write(to: index)
+        try check(try titles() == ["Crossing 8"], "So is a list written over the old file")
+        _ = try store.add(.text("Crossing 2"), at: date(2), limit: 200)
+        try rewriteUnnoticed(index) { $0.replacing("Crossing 2", with: "Crossing 7") }
+        try check(try titles() == ["Crossing 2", "Crossing 8"], "What a store saves is the list it remembers")
+
+        // Two running copies, each with a store of its own, take turns at every kind of change.
+        let shared = directory.appending(path: "shared")
+        let stores = [ClipStore(directory: shared), ClipStore(directory: shared)]
+        let query = TranscriptIndex.normalize("crossing")
+        var missed: [Int] = []
+        for step in 0..<54 {
+            let store = stores[step % 2], clips = try store.snapshot().clips
+            let some = clips.isEmpty ? nil : clips[step * 7 % clips.count]
+            switch step % 9 {
+            case 0, 1, 2: _ = try store.add(.text("Crossing \(step)"), at: date(Double(step)), limit: 12)
+            case 3: _ = try store.add(.text("Crossing \(step - 3)"), at: date(Double(step)), limit: 12)
+            case 4: if let some { _ = try store.update(some.id) { $0.clip.pin = Double(step) } }
+            case 5: if let pinned = clips.first(where: { $0.pin != nil }) { _ = try store.update(pinned.id) { $0.clip.pin = nil } }
+            case 6: if let some { _ = try store.update(some.id) { $0.text = "Ferry \(step)" } }
+            case 7: if let some { _ = try store.remove([some.id]) }
+            default: _ = try step % 18 == 8 ? store.removeOld(before: date(Double(step - 12))) : store.trim(to: 4)
+            }
+            let fresh = ClipStore(directory: shared), now = try fresh.snapshot(), found = await fresh.matches(query)
+            for store in stores {
+                let seen = try store.snapshot()
+                if seen.clips != now.clips || seen.usedBytes != now.usedBytes { missed.append(step) }
+                if await store.matches(query) != found { missed.append(step) }
+            }
+        }
+        try check(missed.isEmpty, "Two stores on one folder, as two running copies have, always see each other's changes" +
+                  (missed.isEmpty ? "" : ", but not at steps \(missed)"))
     }
 
     // MARK: Searching

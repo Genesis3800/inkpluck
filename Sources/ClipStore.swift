@@ -110,6 +110,12 @@ final class ClipStore: Sendable {
     nonisolated(unsafe) private let searchable = NSCache<NSData, NSData>()
     /// Whether `load` has kept files that no row names. Looking for them at every change would slow down each copy.
     private let hasStrayFiles = Atomic(false)
+    /// The index as it was last read or written, for as long as index.json is still that file: the same inode, time and size.
+    /// Every writer, also another running copy, replaces the file while it holds the lock, so a change is another file.
+    private let remembered = Mutex<(version: FileVersion, index: Index)?>(nil)
+    private struct FileVersion: Equatable {
+        let inode: UInt64, seconds: Int, nanoseconds: Int, size: Int64
+    }
     /// Copied files are looked at here, one at a time and in turn, not on Swift's shared threads, which pictures, searches and
     /// quitting need. A file can take for ever to answer, such as one on a server that has stopped answering.
     private let fileQueue = DispatchQueue(label: "Look at copied files")
@@ -308,7 +314,7 @@ final class ClipStore: Sendable {
             try body(&index)
             // All ids count together, as a rebuilt row goes from the later ones to the others and still needs its file.
             func removeFiles(of ids: Set<UUID>) { for id in ids { try? FileManager.default.removeItem(at: clipURL(id)) } }
-            do { if index != before { try write(JSONEncoder().encode(index), to: indexURL) } }
+            do { if index != before { try writeIndex(index) } }
             catch {
                 // Without its row, a new clip can't be seen or deleted.
                 removeFiles(of: index.ids.subtracting(before.ids))
@@ -340,16 +346,22 @@ final class ClipStore: Sendable {
     // MARK: Files on disk
 
     private func readIndex(checkingFiles: Bool = false) throws -> Index {
+        let version = indexVersion()
+        if !checkingFiles, let version, let known = remembered.withLock({ $0 }), known.version == version { return known.index }
+        func remembering(_ index: Index) -> Index {
+            if let version { remembered.withLock { $0 = (version, index) } }
+            return index
+        }
         var index = Index()
         if FileManager.default.fileExists(atPath: indexURL.path) {
             do {
                 index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL))
-                guard checkingFiles else { return index }
+                guard checkingFiles else { return remembering(index) }
                 // Files are written before the index and removed after it, so no crash leaves a row without its file. If there is
                 // one, its id is damaged, and the file that it meant has no row.
                 let names = try Set(FileManager.default.contentsOfDirectory(atPath: directory.path)), count = index.rows.count
                 index.rows.removeAll { !names.contains(clipURL($0.clip.id).lastPathComponent) }
-                if index.rows.count == count { return index }
+                if index.rows.count == count { return remembering(index) }
             } catch is DecodingError {}
         }
         // Without a row, a clip's own file tells everything. One that can't be read or decoded loses only that clip. It still
@@ -365,8 +377,22 @@ final class ClipStore: Sendable {
             }
         }
         index.sort()
-        try write(JSONEncoder().encode(index), to: indexURL)
+        try writeIndex(index)
         return index
+    }
+
+    private func writeIndex(_ index: Index) throws {
+        // Forgotten first, so that whatever a write that fails leaves behind is read again.
+        remembered.withLock { $0 = nil }
+        try write(JSONEncoder().encode(index), to: indexURL)
+        if let version = indexVersion() { remembered.withLock { $0 = (version, index) } }
+    }
+
+    private func indexVersion() -> FileVersion? {
+        var info = stat()
+        guard stat(indexURL.path, &info) == 0 else { return nil }
+        return FileVersion(inode: info.st_ino, seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec,
+                           size: info.st_size)
     }
 
     /// Writes a clip's file, which comes before the index, and returns the clip's new row.

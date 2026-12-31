@@ -268,7 +268,9 @@ final class HistoryStore: Sendable {
         /// The saved reading arrives after capture, so it is measured again with the draft.
         let readingPath: String
     }
-    private let membership = Mutex<(version: FileVersion, ids: Set<UUID>)?>(nil)
+    /// The index as it was last read or written, for as long as index.json is still that file: the same inode, time and size.
+    /// Every writer, also another running copy or 1.0.0, replaces the file while it holds the lock, so a change is another file.
+    private let remembered = Mutex<(version: FileVersion, index: Index)?>(nil)
     // The list owns the bitmap. Remember its file version so refreshing Storage can reuse it.
     private let cachedThumbnails = Mutex<[UUID: CachedThumbnail]>([:])
     // Repeated edits need to validate the existing draft only if another writer replaced it.
@@ -647,15 +649,7 @@ final class HistoryStore: Sendable {
     // Index writes atomically replace its inode. Repeated keystrokes only stat the index
     // and the active entry's three files, even with thousands of saved images.
     private func contains(_ id: UUID) throws -> Bool {
-        guard let version = try fileVersion(of: indexURL) else {
-            return try readIndex().entries.contains { $0.id == id }
-        }
-        return try membership.withLock { cache in
-            if let cache, cache.version == version { return cache.ids.contains(id) }
-            let ids = Set(try readIndex().entries.map(\.id))
-            cache = (version, ids)
-            return ids.contains(id)
-        }
+        try readIndex().entries.contains { $0.id == id }
     }
 
     private func fileVersion(of url: URL) throws -> FileVersion? {
@@ -984,12 +978,13 @@ final class HistoryStore: Sendable {
     private func readingURL(_ id: UUID) -> URL { entryDirectory(id).appending(path: SavedReading.fileName) }
 
     private func readIndex() throws -> Index {
-        guard try fileInfo(atPath: indexURL.path) != nil else {
+        guard let version = try fileVersion(of: indexURL) else {
             // Without an index, existing image folders cannot safely be classified as orphans.
             let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
             if names.contains(where: { entryID(named: $0) != nil }) { throw Self.damaged("The history index is missing.") }
             return Index()
         }
+        if let known = remembered.withLock({ $0 }), known.version == version { return known.index }
         var index: Index
         do { index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL)) }
         catch is DecodingError { throw Self.damaged("The history index can’t be read.") }
@@ -1021,6 +1016,7 @@ final class HistoryStore: Sendable {
         }
         // Recovery and preference migration also work in memory on a read-only volume.
         if recovered || !limits.contains(oldLimit) { try? writeIndex(index) }
+        else { remembered.withLock { $0 = (version, index) } }
         return index
     }
 
@@ -1080,7 +1076,14 @@ final class HistoryStore: Sendable {
             settings.limit = HistorySettings.imageLimits.upperBound
             index.preferences = settings
         }
+        // Forgotten first, so that whatever a write that fails leaves behind is read again.
+        remembered.withLock { $0 = nil }
         try JSONEncoder().encode(index).write(to: indexURL, options: .atomic)
+        // As the next read would decode it, unless that read has a removal to finish or a limit to correct.
+        if let limit = index.limit { index.preferences?.limit = limit }
+        guard index.pendingRemoval == nil, HistorySettings.imageLimits.contains(index.settings.limit),
+              let version = try? fileVersion(of: indexURL) else { return }
+        remembered.withLock { $0 = (version, index) }
     }
 
     private func existingEntry(_ fingerprint: String, promotingTo date: Date?, from source: CopySource?,
