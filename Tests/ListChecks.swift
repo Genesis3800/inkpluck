@@ -11,6 +11,7 @@ enum ListChecks {
         try await checkClicks(directory.appending(path: "clicks"))
         try await checkPointing(directory.appending(path: "pointing"))
         try await checkTyping(directory.appending(path: "typing"))
+        try await checkLongSearch(directory.appending(path: "long-search"))
         try await checkSearch(directory.appending(path: "search"))
         try await checkLongText(directory.appending(path: "long-text"))
         try await checkDragging(directory.appending(path: "dragging"))
@@ -64,6 +65,16 @@ enum ListChecks {
         try check(marks.allSatisfy { text, query in found(query, in: text).map { $0.before == "…" && $0.words == query } == true }
                       && found("\u{301}x", in: "Invoice 2026 December\n\u{301}x", room: 14)?.words == "\u{301}x",
                   "A search that begins with an accent or a vowel sign finds it at the start of a line after a long word")
+        // Every row on view looks for the same search. Making its pattern takes long for a long one.
+        let long = TranscriptIndex.normalize(String(repeating: "Two ferries are out of service until noon. ", count: 50))
+        let started = mainThreadTime()
+        let first = SearchMatch(long, in: "Harbour Ferries Old Quay", room: 24)
+        let one = mainThreadTime() - started
+        let rows = mainThreadTime()
+        let others = (0..<100).map { SearchMatch(long, in: "Harbour Ferries \($0)", room: 24) }
+        let hundred = mainThreadTime() - rows
+        try check(first == nil && others.allSatisfy { $0 == nil } && hundred < one * 40,
+                  "A search's pattern is made once for all the rows (\(one) for the first, \(hundred) for a hundred more)")
     }
 
     private static func checkKeyPlaces() throws {
@@ -309,6 +320,25 @@ enum ListChecks {
         try await stage.settle()
         try check(field.performKeyEquivalent(with: try event(0, .command, "a")) && editor.selectedRange() == NSRange(location: 0, length: 7),
                   "Command-A selects the search's text without an Edit menu")
+    }
+
+    /// A long text pasted into the search field, as after a click on a large text's row and ⌘V at once. Every row on view
+    /// looked for all of it, one after another, while the window couldn't be used.
+    private static func checkLongSearch(_ directory: URL) async throws {
+        let stage = try await Stage(directory)
+        defer { stage.close() }
+        guard let editor = stage.panel.firstResponder as? NSTextView, editor.isFieldEditor, let field = stage.field else {
+            throw CheckFailure("The search field isn't ready to type in.")
+        }
+        let pasted = String(repeating: "The market by the old harbour opens early on weekdays and stays open late on Fridays. ", count: 2_400)
+        editor.insertText(pasted, replacementRange: editor.selectedRange())
+        let started = mainThreadTime()
+        stage.host.layoutSubtreeIfNeeded()
+        let took = mainThreadTime() - started
+        try await stage.settle()
+        let query = stage.model.query
+        try check(query.count == 300 && pasted.hasPrefix(query) && field.stringValue == query && editor.string == query && took < .seconds(0.5),
+                  "A long text pasted into the search is searched for by its first 300 characters, which the field shows, at once (\(took))")
     }
 
     private static func checkSearch(_ directory: URL) async throws {

@@ -73,13 +73,18 @@ struct SearchField: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
+        /// The most characters a search has. A long text pasted into the field is searched for by its start, which still finds it.
+        static let longestQuery = 300
         private let model: ClipboardModel
 
         init(_ model: ClipboardModel) { self.model = model }
 
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSTextField else { return }
-            model.query = field.stringValue
+            // The field shows what is searched for.
+            let text = field.stringValue, start = text.prefix(Self.longestQuery)
+            if start.endIndex < text.endIndex { field.stringValue = String(start) }
+            model.query = String(start)
         }
     }
 }

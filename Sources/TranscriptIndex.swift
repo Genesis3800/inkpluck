@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import SQLite3
+import Synchronization
 
 /// A rebuildable, on-device cache of original OCR. Keep queries off the history lock used by editors.
 struct TranscriptIndex: Sendable {
@@ -48,21 +49,31 @@ struct TranscriptIndex: Sendable {
     /// Where a search's words are in a text, found as the search finds them: in any case, across spaces and line breaks, and
     /// however an accent is written.
     static func ranges(of query: String, in text: String, limit: Int = .max) -> [NSRange] {
-        let words = normalize(query).split(separator: " ").map { word in
-            word.map { letter in
-                let composed = NSRegularExpression.escapedPattern(for: String(letter))
-                let decomposed = NSRegularExpression.escapedPattern(for: String(letter).decomposedStringWithCanonicalMapping)
-                return composed.utf8.elementsEqual(decomposed.utf8) ? composed : "(?:\(composed)|\(decomposed))"
-            }.joined()
-        }
-        guard !words.isEmpty, let pattern = try? NSRegularExpression(pattern: words.joined(separator: "\\s+") + "(?![\\u0300-\\u036F])", options: .caseInsensitive)
-        else { return [] }
+        guard let pattern = pattern(for: normalize(query)) else { return [] }
         var ranges: [NSRange] = []
         pattern.enumerateMatches(in: text, range: NSRange(location: 0, length: text.utf16.count)) { match, _, stop in
             if let match { ranges.append(match.range) }
             if ranges.count == limit || Task.isCancelled { stop.pointee = true }
         }
         return ranges
+    }
+
+    /// The last search's pattern. Every row on view asks for the same one, and making it takes long for a long search.
+    private static let lastPattern = Mutex<(query: String, pattern: NSRegularExpression?)?>(nil)
+
+    private static func pattern(for query: String) -> NSRegularExpression? {
+        if let last = lastPattern.withLock({ $0 }), last.query == query { return last.pattern }
+        let words = query.split(separator: " ").map { word in
+            word.map { letter in
+                let composed = NSRegularExpression.escapedPattern(for: String(letter))
+                let decomposed = NSRegularExpression.escapedPattern(for: String(letter).decomposedStringWithCanonicalMapping)
+                return composed.utf8.elementsEqual(decomposed.utf8) ? composed : "(?:\(composed)|\(decomposed))"
+            }.joined()
+        }
+        let pattern = words.isEmpty ? nil
+            : try? NSRegularExpression(pattern: words.joined(separator: "\\s+") + "(?![\\u0300-\\u036F])", options: .caseInsensitive)
+        lastPattern.withLock { $0 = (query, pattern) }
+        return pattern
     }
 
     func indexedIDs(keeping exists: (UUID) -> Bool) throws -> Set<UUID> {
