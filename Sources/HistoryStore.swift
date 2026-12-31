@@ -415,7 +415,8 @@ final class HistoryStore: Sendable {
                 return Insertion(entry: duplicate)
             }
             // A history with more pictures than its limit, as an older version can leave it, stays intact until the user approves
-            // a trim. So a new picture only ever pushes out the oldest one.
+            // a trim, or Inkpluck removes the one picture too many that 2.0.0 can leave. So a new picture only ever pushes out the
+            // oldest one.
             guard index.unpinned.count <= index.settings.limit else { return nil }
             let record = Record(id: UUID(), date: Self.date(date, onTopOf: index.newest), fingerprint: fingerprint, source: source)
             index.entries.append(record)
@@ -724,8 +725,10 @@ final class HistoryStore: Sendable {
         }
     }
 
+    /// With `keepingSavedLimit`, a limit applies only while it is the one saved now, which another running copy may have changed
+    /// since the list was read. Inkpluck asks for that when it removes a picture by itself.
     func apply(_ plan: HistoryChangePlan, clipboard: HistoryClipboardVersion, clipboardWasDelivered: Bool = false,
-               requestedAt: HistoryMoment) throws -> HistoryChangeOutcome {
+               requestedAt: HistoryMoment, keepingSavedLimit: Bool = false) throws -> HistoryChangeOutcome {
         try withIndexLock {
             var index = try readIndex()
             if case .limit(let value) = plan.change, !HistorySettings.imageLimits.contains(value) {
@@ -743,7 +746,9 @@ final class HistoryStore: Sendable {
                 guard !removing.isEmpty else { return .applied }
             } else {
                 let pinned = Set(index.entries.filter { $0.pin != nil }.map(\.id))
-                let current = plan.change.plan(for: orderedIDs, pinned: pinned)
+                var change = plan.change
+                if keepingSavedLimit, case .limit = change { change = .limit(index.settings.limit) }
+                let current = change.plan(for: orderedIDs, pinned: pinned)
                 guard current == plan else { return .stale(current) }
             }
             var settings = index.settings

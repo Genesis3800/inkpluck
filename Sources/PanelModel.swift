@@ -289,6 +289,21 @@ final class PanelModel {
         await requestChange(history.plan(.clear))
     }
 
+    /// Removes the oldest picture that isn't pinned when there is exactly one too many, without asking. 2.0.0 leaves one after an
+    /// unpin in a full history and would remove it at the next copy, while this version saves no new picture until the oldest
+    /// goes. More than one too many still waits for the user. Returns whether the picture went.
+    @discardableResult
+    func removeOnePictureTooMany() async -> Bool {
+        guard let history, historySettingsReady, storageConfirmation == nil, !isChangingHistory, !finishingUpdate,
+              history.picturesOverLimit == 1 else { return false }
+        let plan = history.plan(.limit(history.limit))
+        guard plan.affectedIDs.count == 1 else { return false }
+        isChangingHistory = true
+        defer { isChangingHistory = false }
+        // If another running copy has changed the pictures or the limit meanwhile, the plan is out of date and nothing goes.
+        return (try? await history.apply(plan, keepingSavedLimit: true)) == .applied
+    }
+
     private func requestChange(_ plan: HistoryChangePlan) async {
         guard historySettingsReady, !isChangingHistory, !finishingUpdate else { return }
         settingsError = nil

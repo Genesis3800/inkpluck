@@ -80,7 +80,8 @@ final class ImageHistory {
         case pin(UUID, Double?, CheckedContinuation<Void, any Error>)
         case ignore(HistoryClipboardVersion)
         case drain(@Sendable () -> Void)
-        case change(HistoryChangePlan, HistoryClipboardVersion, clipboardWasDelivered: Bool, HistoryMoment, CheckedContinuation<HistoryChangeOutcome, any Error>)
+        case change(HistoryChangePlan, HistoryClipboardVersion, clipboardWasDelivered: Bool, HistoryMoment, keepingSavedLimit: Bool,
+                    CheckedContinuation<HistoryChangeOutcome, any Error>)
         case pause(Bool, until: Date?, ifOverBy: Date?, HistoryClipboardVersion, UUID, CheckedContinuation<Void, any Error>)
         case refresh(keeping: (time: KeepTime, pins: [UUID: Double])?, CheckedContinuation<Void, any Error>)
         case repair(CheckedContinuation<Void, any Error>)
@@ -177,9 +178,10 @@ final class ImageHistory {
                     }
                 case .ignore(let clipboard):
                     try? store.ignore(clipboard)
-                case .change(let plan, let clipboard, let delivered, let date, let completion):
+                case .change(let plan, let clipboard, let delivered, let date, let keepingLimit, let completion):
                     do {
-                        let outcome = try store.apply(plan, clipboard: clipboard, clipboardWasDelivered: delivered, requestedAt: date)
+                        let outcome = try store.apply(plan, clipboard: clipboard, clipboardWasDelivered: delivered, requestedAt: date,
+                                                      keepingSavedLimit: keepingLimit)
                         output.yield(.changed(try await store.snapshot(), outcome, completion))
                     } catch { output.yield(.changeFailed(try? await store.snapshot(), error, completion)) }
                 case .pause(let paused, let end, let date, let clipboard, let request, let completion):
@@ -433,9 +435,10 @@ final class ImageHistory {
 
     /// How many images the limit counts.
     var unpinnedCount: Int { entries.count { $0.pin == nil } }
-    /// Whether there are more pictures than the limit, so that new ones wait until the oldest are removed. A picture shown as
+    /// How many pictures there are beyond the limit, so that new ones wait until the oldest are removed. A picture shown as
     /// unpinned before its unpin is saved doesn’t count, as in a full history the oldest picture goes with it.
-    var isOverLimit: Bool { unpinnedCount - unpinsUnderWay > limit }
+    var picturesOverLimit: Int { max(0, unpinnedCount - unpinsUnderWay - limit) }
+    var isOverLimit: Bool { picturesOverLimit > 0 }
 
     private func removeEntries(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
@@ -451,7 +454,7 @@ final class ImageHistory {
         change.plan(for: entries.map(\.id), pinned: Set(entries.filter { $0.pin != nil }.map(\.id)))
     }
 
-    func apply(_ plan: HistoryChangePlan) async throws -> HistoryChangeOutcome {
+    func apply(_ plan: HistoryChangePlan, keepingSavedLimit: Bool = false) async throws -> HistoryChangeOutcome {
         storageChangesInFlight += 1
         defer {
             storageChangesInFlight -= 1
@@ -466,7 +469,7 @@ final class ImageHistory {
         }
         let version = HistoryClipboardVersion(pasteboard)
         let delivered = monitor?.settled == version.version
-        return try await send { .change(plan, version, clipboardWasDelivered: delivered, .now, $0) }
+        return try await send { .change(plan, version, clipboardWasDelivered: delivered, .now, keepingSavedLimit: keepingSavedLimit, $0) }
     }
 
     /// Without an end, a pause lasts until the user resumes.

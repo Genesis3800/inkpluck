@@ -780,11 +780,13 @@ final class ClipboardModel {
     /// is open, as its rows stay where they are then. Nor once the Mac's clock has gone ahead by much more than the time that
     /// really passed, as when the date is set wrong, which makes every item look old: then nothing goes for its age until the
     /// clock is right again, or until the next launch. The last look before this launch counts too, unless the Mac restarted.
-    /// Each look also sets the user's limit for pictures again where an older version has put it back to 499.
+    /// Each look also sets the user's limit for pictures again where an older version has put it back to 499, and removes the one
+    /// picture too many that 2.0.0 can leave.
     func keepRemovingOldItems() async {
         var agreed = preferences.clocksAtLastLook ?? readClocks()
         while !Task.isCancelled {
             await setChosenImageLimitAgain()
+            await removeOnePictureTooMany()
             let clocks = readClocks(), drift = clocks.drift(since: agreed) ?? 0
             if abs(drift) <= ClockReading.leeway { agreed = clocks }
             preferences.clocksAtLastLook = clocks
@@ -814,6 +816,17 @@ final class ClipboardModel {
               let chosen = preferences.chosenImageLimit, chosen > reader.imageLimit,
               reader.historyEntries.count(where: { $0.pin == nil }) <= chosen else { return }
         await reader.requestImageLimit(chosen)
+    }
+
+    /// 2.0.0 removes no picture when one is unpinned in a full history, so after the update there can be one picture too many, and
+    /// then no new one is saved. The oldest goes, as 2.0.0 would have removed it at the next copy. Not while the window is open, as
+    /// its rows stay where they are then. Nor where the limit may not be the user's own: at 499, where 2.0.0 leaves none too many,
+    /// but which older versions write back over a larger limit, and 1.0.0 beside a picture whose pin it dropped; or beside a larger
+    /// limit chosen in a later version, which this one can't keep.
+    private func removeOnePictureTooMany() async {
+        guard !isOpen, reader.imageLimit != HistorySettings.limitForOlderVersions,
+              (preferences.chosenImageLimit ?? 0) <= HistorySettings.imageLimits.upperBound else { return }
+        await reader.removeOnePictureTooMany()
     }
 
     // MARK: Editing a text

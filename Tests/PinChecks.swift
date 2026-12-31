@@ -10,6 +10,7 @@ enum PinChecks {
         try await checkOverLimit(directory.appending(path: "over-limit"))
         try await checkLimitWrittenBack(directory.appending(path: "written-back"))
         try await checkLimitSetAgain(directory.appending(path: "set-again"))
+        try await checkOnePictureTooMany(directory.appending(path: "one-too-many"))
         try await checkTwoStores(directory.appending(path: "two-stores"))
         try await checkRememberedList(directory.appending(path: "remembered"))
         try await checkOldFormat(directory.appending(path: "old-format"))
@@ -392,6 +393,128 @@ enum PinChecks {
         try await visitedMore.stop()
         try check(visitedNow.heard.isEmpty && visitedMore.heard.isEmpty,
                   "A minute's look while nothing has changed doesn't read the pictures again, so the list isn't drawn again")
+        await clips.finish()
+    }
+
+    /// 2.0.0 removes no picture when one is unpinned in a full history, so after the update there is one picture too many, and this
+    /// version would save no new picture. The first look after the launch removes the oldest one instead, without asking.
+    private static func checkOnePictureTooMany(_ directory: URL) async throws {
+        // Each history has a clipboard of its own, as a picture noticed on one is saved at the next launch.
+        let boards = (0..<9).map { _ in NSPasteboard.forChecks() }
+        defer { boards.forEach { $0.releaseGlobally() } }
+        let defaults = MemoryDefaults(), clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips")))
+        clips.start()
+        /// Starts Inkpluck, with its window open if `open`, and waits until its first look for old items is over.
+        func launched(_ folder: URL, _ board: NSPasteboard, open: Bool = false) async throws
+            -> (model: PanelModel, list: ClipboardModel, clock: ManualReadingClock, stop: @MainActor () async throws -> Void) {
+            let model = try await started(folder, board), clock = ManualReadingClock()
+            let list = ClipboardModel(reader: model, clips: clips, preferences: Preferences(defaults: defaults), pasteboard: board, clock: clock)
+            if open { list.opened() }
+            let looking = Task { await list.keepRemovingOldItems() }
+            try await waitUntil("the first look") { clock.sleepers(until: 60) == 1 }
+            return (model, list, clock, {
+                looking.cancel()
+                try await clock.pass(60)
+                list.closed()
+                await model.finishHistory()
+            })
+        }
+
+        let left = directory.appending(path: "left")
+        let ids = try await seed(4, in: left)
+        try saveLimit(3, in: left)
+        let one = try await launched(left, boards[0])
+        try check(one.model.historyEntries.map(\.id) == [ids[3], ids[2], ids[1]] && !isOnDisk(ids[0], in: left) &&
+                  one.model.storageConfirmation == nil && one.model.imageLimit == 3 && one.model.historyNotice == nil,
+                  "After 2.0.0 left 4 pictures beside a limit of 3, the first look removes the oldest without asking")
+        let new = try await collect(30, in: one.model, from: boards[0])
+        try check(one.model.historyEntries.map(\.id) == [new, ids[3], ids[2]], "So a new picture is saved again, and pushes out only the oldest one")
+        try await one.stop()
+
+        // As 2.0.0 leaves it while another picture is still pinned: its own limit apart, and 499 where 1.0.0 looks.
+        let stillPinned = directory.appending(path: "pinned"), index = stillPinned.appending(path: "index.json")
+        let kept = try await seed(5, in: stillPinned)
+        try HistoryStore(directory: stillPinned).setPin(1, for: kept[4])
+        var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any] ?? [:]
+        saved["limit"] = 3
+        try JSONSerialization.data(withJSONObject: saved).write(to: index, options: .atomic)
+        let pinned = try await launched(stillPinned, boards[1])
+        try check(Set(pinned.model.historyEntries.map(\.id)) == Set(kept.dropFirst()) && !isOnDisk(kept[0], in: stillPinned),
+                  "With another picture still pinned, the first look removes the oldest one too")
+        try await pinned.stop()
+
+        let opened = directory.appending(path: "open")
+        let shown = try await seed(4, in: opened)
+        try saveLimit(3, in: opened)
+        let open = try await launched(opened, boards[2], open: true)
+        try check(open.model.historyEntries.count == 4 && open.model.needsHistoryTrim, "No picture goes while the window is open")
+        open.list.closed()
+        try await open.clock.pass(60)
+        try await waitUntil("the look after closing") { open.clock.sleepers(until: 120) == 1 }
+        try check(open.model.historyEntries.map(\.id) == [shown[3], shown[2], shown[1]] && !open.model.needsHistoryTrim,
+                  "The oldest goes at the first look after the window closes")
+        try await open.stop()
+
+        // Another running copy raises the limit while this one's window is open, and this one hasn't read the history again.
+        let raised = directory.appending(path: "raised")
+        let before = try await seed(4, in: raised)
+        try saveLimit(3, in: raised)
+        let behind = try await launched(raised, boards[5], open: true)
+        let other = HistoryStore(directory: raised)
+        _ = try other.apply(HistoryChange.limit(10).plan(for: before.reversed()), clipboard: HistoryClipboardVersion(boards[5]), requestedAt: .now)
+        behind.list.closed()
+        try await behind.clock.pass(60)
+        try await waitUntil("the look after closing") { behind.clock.sleepers(until: 120) == 1 }
+        try check(before.allSatisfy { isOnDisk($0, in: raised) } && other.settings().limit == 10 && behind.model.imageLimit == 10,
+                  "A limit that another running copy raised meanwhile stays, and no picture goes")
+        try await behind.stop()
+
+        let two = directory.appending(path: "two")
+        let more = try await seed(5, in: two)
+        try saveLimit(3, in: two)
+        let waiting = try await launched(two, boards[3])
+        try check(waiting.model.historyEntries.count == 5 && more.allSatisfy { isOnDisk($0, in: two) } && waiting.model.needsHistoryTrim,
+                  "Two pictures too many stay until the user removes the oldest in Settings")
+        try await waiting.stop()
+
+        // A full history at 499 with one picture pinned, which 1.0.0 opened: it drops the pin, and keeps the 499 it found.
+        let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: 0)))
+        let dropped = directory.appending(path: "dropped")
+        let full = try await HistoryChecks.seedArchive(pixels, directory: dropped, count: 500, limit: 499)
+        try HistoryStore(directory: dropped).setPin(1, for: full[0])
+        try OldIndex.visit(dropped.appending(path: "index.json"))
+        let unpinned = try await launched(dropped, boards[7])
+        try check(unpinned.model.imageLimit == 499 && unpinned.model.historyEntries.count == 500 && isOnDisk(full[0], in: dropped) &&
+                  unpinned.model.needsHistoryTrim,
+                  "After 1.0.0 dropped a pin beside 499 pictures, the picture that was pinned stays, and the list asks instead")
+        try await unpinned.stop()
+
+        let written = directory.appending(path: "written-back")
+        let all = try await HistoryChecks.seedArchive(pixels, directory: written, count: 500, limit: 1000)
+        Preferences(defaults: defaults).chosenImageLimit = 1000
+        try visit(as: "2.0.0", written.appending(path: "index.json"))
+        let restored = try await launched(written, boards[4])
+        try check(restored.model.imageLimit == 1000 && restored.model.historyEntries.count == 500 && all.allSatisfy { isOnDisk($0, in: written) },
+                  "Beside 500 pictures and 499 written back by 2.0.0 over a chosen 1000, the first look sets 1000 again before any picture can go")
+        try await restored.stop()
+
+        // A later version that keeps more pictures may have chosen a limit this one can't set again.
+        let later = directory.appending(path: "later")
+        let earlier = try await HistoryChecks.seedArchive(pixels, directory: later, count: 500, limit: 1000)
+        Preferences(defaults: defaults).chosenImageLimit = 2000
+        try visit(as: "2.0.0", later.appending(path: "index.json"))
+        let unchanged = try await launched(later, boards[6])
+        try check(unchanged.model.imageLimit == 499 && unchanged.model.historyEntries.count == 500 && earlier.allSatisfy { isOnDisk($0, in: later) },
+                  "Beside 499 written back over a larger chosen limit that this version can't set again, no picture goes either")
+        try await unchanged.stop()
+
+        // That later version kept 1001 pictures, and this one reads its limit as the largest it knows.
+        let larger = directory.appending(path: "larger")
+        let thousand = try await HistoryChecks.seedArchive(pixels, directory: larger, count: 1001, limit: 2000)
+        let clamped = try await launched(larger, boards[8])
+        try check(clamped.model.imageLimit == 1000 && clamped.model.historyEntries.count == 1001 && thousand.allSatisfy { isOnDisk($0, in: larger) },
+                  "Nor beside a larger limit chosen in a later version, which this one reads as 1000")
+        try await clamped.stop()
         await clips.finish()
     }
 
