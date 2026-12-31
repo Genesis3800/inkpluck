@@ -193,6 +193,7 @@ final class ClipStore: Sendable {
     func add(_ capture: ClipCapture, from source: CopySource? = nil, at date: Date, limit: Int) throws -> (id: UUID, snapshot: Snapshot) {
         var contents = Contents(capture, at: date)
         contents.clip.source = source
+        let fresh = contents.clip.id
         let snapshot = try change { index in
             // A list beyond the limit, as after a lower limit came from elsewhere, loses no more than this copy adds. Only Settings
             // takes more, and asks first.
@@ -213,6 +214,9 @@ final class ClipStore: Sendable {
             index.rows.append(try save(&contents))
             index.sort()
             index.trim(to: room, keeping: contents.clip.id)
+            // A new copy that the limit cuts at once leaves no file that no row shows. A text copied before is in the index, so its
+            // file goes after the index, as the file of every removed row does.
+            if contents.clip.id == fresh, !index.ids.contains(fresh) { try? FileManager.default.removeItem(at: clipURL(fresh)) }
         }
         return (contents.clip.id, snapshot)
     }

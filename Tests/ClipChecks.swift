@@ -428,6 +428,12 @@ enum ClipChecks {
         piers.add(.text("Pier 3"), at: date(6), limit: 2)
         try check(piers.clips.map(\.title) == ["Pier 3", "Pier 5", "Pier 4", "Pier 2"] && names(in: lower, prefix: "clip-").count == 4,
                   "A copy takes no more texts than it adds, also under a lower limit from elsewhere. Only Settings takes more, after asking")
+
+        // The app's limit is at least 1, and a new copy counts first, so only a limit of 0 can cut it at once.
+        let none = directory.appending(path: "none"), nothing = history(none)
+        nothing.add(.text("Gate code 4471"), at: date(1), limit: 0)
+        try check(nothing.clips.isEmpty && nothing.notice == nil && names(in: none, prefix: "clip-").isEmpty,
+                  "A copy that the limit cuts at once leaves no file behind")
     }
 
     /// A copy removes no more texts than it adds, so a text unpinned in a full list would leave one too many for good.
