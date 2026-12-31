@@ -777,7 +777,10 @@ final class HistoryStore: Sendable {
         if clearing {
             let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
             let indexed = Set(index.entries.map(\.id))
-            let abandoned = names.filter { Self.isLeftover($0) || entryID(named: $0).map(indexed.contains) == false }
+            // The index that a repair set aside still lists the pictures from before it, with their dates and where they came from.
+            let abandoned = names.filter {
+                Self.isLeftover($0) || $0.hasPrefix(Self.setAsideIndex) || entryID(named: $0).map(indexed.contains) == false
+            }
             if let error = removeLeftovers(abandoned) { throw error }
         }
         // Check all candidates before deleting any. A Finder-locked file must remain
@@ -840,6 +843,10 @@ final class HistoryStore: Sendable {
 
     /// Staging and removal folders hold a full-size image. A crash or a kill can leave one behind.
     private static func isLeftover(_ name: String) -> Bool { name.hasPrefix("staging-") || name.hasPrefix("removing-") }
+
+    /// How a repair names the index that it can't read. It is kept until the pictures are cleared, as it holds their old dates
+    /// and pins.
+    private static let setAsideIndex = "index-damaged-"
 
     /// Prepares new files inside the history folder, on the same volume, so installing them stays a rename and Clear History
     /// reaches a leftover. It is created and locked under the index lock, so a sweep never sees it unlocked.
@@ -1057,7 +1064,7 @@ final class HistoryStore: Sendable {
             // Another running copy may have repaired the index first.
             guard try isDamaged() else { return }
             if try fileInfo(atPath: indexURL.path) != nil {
-                let aside = "index-damaged-\(Int(Date().timeIntervalSince1970)).json"
+                let aside = "\(Self.setAsideIndex)\(Int(Date().timeIntervalSince1970)).json"
                 try FileManager.default.moveItem(at: indexURL, to: directory.appending(path: aside))
             }
             try writeIndex(index)

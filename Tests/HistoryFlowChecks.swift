@@ -369,6 +369,13 @@ enum HistoryFlowChecks {
             try await waitUntil("recopied image") { model.historyEntries.first?.id == ids[0] }
             try check(Set(model.historyEntries.map(\.id)) == Set(ids.dropLast()).union([next]) && model.historyEntries[1].id == next,
                       "After resuming, one new copy is saved and recopying a recovered image preserves its ID")
+            if unreadable {
+                await model.requestClearHistory()
+                await model.confirmStorageChange()
+                let names = try files.contentsOfDirectory(atPath: folder.path)
+                try check(model.historyEntries.isEmpty && model.settingsError == nil && !names.contains { $0.hasPrefix("index-damaged-") },
+                          "Clearing the pictures also removes the index that repair set aside")
+            }
             await model.finishHistory()
         }
 
