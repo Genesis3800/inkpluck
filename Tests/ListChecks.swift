@@ -391,7 +391,7 @@ enum ListChecks {
             return Set(ids.indices.filter { rows.contains(ids[$0]) })
         }
         var looks: [String] = [], counts: [String] = []
-        func step(_ name: String, _ concerned: Set<Int>, _ change: () async throws -> Void) async throws {
+        func step(_ name: String, _ concerned: Set<Int>, drawing: Set<Int>? = nil, _ change: () async throws -> Void) async throws {
             let before = try drawings()
             // Another search's words make the rows forget theirs.
             _ = model.rowMatch(UUID(), query: "\u{1}", in: "", room: 0)
@@ -399,7 +399,7 @@ enum ListChecks {
             stage.host.layoutSubtreeIfNeeded()
             let after = try drawings(), again = drawn()
             if Set(ids.indices.filter { before[$0] != after[$0] }) != concerned { looks.append(name) }
-            if !again.isSubset(of: concerned) { counts.append("\(name) \(again.count) of \(ids.count)") }
+            if again != drawing ?? concerned { counts.append("\(name) \(again.count) of \(ids.count)") }
         }
         try await step("the pointer on a row", [1]) { try stage.move(to: try row(1), x: 100) }
         try await step("the pointer on the next row", [1, 2]) { try stage.move(to: try row(2), x: 100) }
@@ -415,7 +415,8 @@ enum ListChecks {
             model.copyAndClose(ids[2])
             try await waitUntil("the missing file") { model.missing.contains(ids[2]) }
         }
-        try await step("a copy", [0]) {
+        // A row that says Copied shows no words to look up.
+        try await step("a copy", [0], drawing: []) {
             model.copyAndClose(ids[0])
             try await waitUntil("the copy") { model.copied != nil }
         }
