@@ -44,7 +44,20 @@ enum ImageImport {
     @MainActor
     static func isPrivate(_ pasteboard: NSPasteboard) -> Bool {
         (pasteboard.types ?? []).contains { excludedTypes.contains($0.rawValue) } ||
-            containsPrivateItem(pasteboard.pasteboardItems ?? [])
+            containsPrivateItem(pasteboard.pasteboardItems ?? []) || isLeftOutOfHistories(pasteboard)
+    }
+
+    /// Passwords and macOS's other password panels mark a copied password without adding a type. Only a method of macOS's own
+    /// tells, the one its own clipboard history goes by. A macOS without it says nothing here.
+    @MainActor
+    private static func isLeftOutOfHistories(_ pasteboard: NSPasteboard) -> Bool {
+        // That method also says yes for every copy that Universal Clipboard brings from another device, which Inkpluck saves.
+        // For such a copy only the types above decide, as in 2.0.0. They hold the other types it goes by, but it also goes by
+        // an expiry, which isn't a type. So a copy from another device that macOS marks only with an expiry is saved.
+        let ask = NSSelectorFromString("_shouldExcludeFromHistory")
+        guard !(pasteboard.types ?? []).contains(where: { $0.rawValue == CopySource.otherDevice.rawValue }),
+              pasteboard.responds(to: ask), let method = pasteboard.method(for: ask) else { return false }
+        return unsafeBitCast(method, to: (@convention(c) (NSPasteboard, Selector) -> Bool).self)(pasteboard, ask)
     }
 
     /// Snapshot one representation per image, preserving pasteboard item order.

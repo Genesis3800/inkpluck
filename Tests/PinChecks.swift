@@ -741,9 +741,29 @@ enum PinChecks {
         try check(source() == "com.apple.Safari", "If that changed since the last check, it comes from the app that was left")
         try copyPicture(1, to: board)
         try check(source() == "com.apple.mail", "So does a picture")
+        // macOS adds the mark of Universal Clipboard as empty data.
+        let remote = NSPasteboard.PasteboardType(CopySource.otherDevice.rawValue)
         copyText("Skerry Island", to: board)
-        board.addTypes([.init(CopySource.otherDevice.rawValue)], owner: nil)
+        board.setData(Data(), forType: remote)
         try check(source() == .otherDevice, "A copy that Universal Clipboard brought comes from another device")
+        try copyPicture(2, to: board)
+        board.setData(Data(), forType: remote)
+        try check(collector.check() == ["picture"] && collector.sources.last == .otherDevice, "So does a picture that it brought")
+        copyText("secret from another device", to: board)
+        board.setData(Data(), forType: remote)
+        board.setData(Data(), forType: concealed)
+        try check(collector.check().isEmpty, "One that is also marked private stays out")
+
+        // Passwords marks a copied password with a method of macOS's own, which adds no type.
+        let expire = NSSelectorFromString("_setExpirationDate:")
+        board.clearContents()
+        guard board.responds(to: expire), let expiring = board.method(for: expire),
+              unsafeBitCast(expiring, to: (@convention(c) (NSPasteboard, Selector, NSDate) -> Bool).self)(
+                  board, expire, Date(timeIntervalSinceNow: 60) as NSDate),
+              board.setString("correct horse battery staple", forType: .string) else {
+            throw CheckFailure("This macOS no longer marks a copy the way Passwords does.")
+        }
+        try check(collector.check().isEmpty, "A copy that macOS marks to be left out of histories still stays out")
     }
 
     /// The app's connections, with the texts and files that arrived.

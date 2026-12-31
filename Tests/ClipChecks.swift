@@ -10,6 +10,7 @@ enum ClipChecks {
         try checkImport()
         try checkSlowApps()
         try checkPrivateCopies()
+        try checkLeftOutOfHistories()
         try checkPictures(directory: directory.appending(path: "pictures"))
         try await checkRoundTrip(directory: directory.appending(path: "round-trip"))
         try checkRepeatedCopies(directory: directory.appending(path: "repeated"))
@@ -201,6 +202,41 @@ enum ClipChecks {
         try check(late == nil, "A copy marked as private while its text is read is ignored")
         try check(try capture([URL(filePath: "/tmp/Studio lease.pdf") as NSURL, item([.init("org.nspasteboard.ConcealedType"): Data()])]) == nil,
                   "Copied files with a private mark are ignored")
+    }
+
+    /// Passwords copies with a method of macOS's own, which marks a password to be left out of histories and adds no type.
+    private static func checkLeftOutOfHistories() throws {
+        let services = "/System/Library/Frameworks/AuthenticationServices.framework/Versions/A/AuthenticationServices"
+        let write = NSSelectorFromString("as_writeString:isSensitive:"), expire = NSSelectorFromString("_setExpirationDate:")
+        guard let pixels = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+                                            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let png = pixels.representation(using: .png, properties: [:]) else { throw CheckFailure("Could not draw a picture.") }
+        try withBoard { board in
+            guard dlopen(services, RTLD_LAZY) != nil, board.responds(to: write), board.responds(to: expire),
+                  let writing = board.method(for: write), let expiring = board.method(for: expire) else {
+                throw CheckFailure("This macOS no longer has the method that Passwords copies with.")
+            }
+            let copy = unsafeBitCast(writing, to: (@convention(c) (NSPasteboard, Selector, NSString, Bool) -> Void).self)
+            copy(board, write, "correct horse battery staple", true)
+            try check(ClipImport.capture(from: board) == nil, "A password that Passwords copies is ignored, as macOS marks it to be left out")
+            copy(board, write, "maya.lindqvist", false)
+            guard case .text("maya.lindqvist", _, _)? = ClipImport.capture(from: board) else {
+                throw CheckFailure("A user name that Passwords copies without that mark is kept.")
+            }
+            try check(true, "A user name that Passwords copies without that mark is kept")
+            try put([item([.string: Data("Harbour Ferries".utf8)])], on: board)
+            guard case .text("Harbour Ferries", _, _)? = ClipImport.capture(from: board) else {
+                throw CheckFailure("An ordinary text copied next is kept.")
+            }
+            try check(true, "An ordinary text copied next is kept")
+
+            let mark = unsafeBitCast(expiring, to: (@convention(c) (NSPasteboard, Selector, NSDate) -> Bool).self)
+            board.clearContents()
+            guard mark(board, expire, Date(timeIntervalSinceNow: 60) as NSDate), board.setData(png, forType: .png) else {
+                throw CheckFailure("Could not mark a picture.")
+            }
+            try check(ImageImport.historyInputs(from: board, limit: 5).inputs.isEmpty, "A picture that macOS marks the same way is ignored too")
+        }
     }
 
     private static func checkPictures(directory: URL) throws {
