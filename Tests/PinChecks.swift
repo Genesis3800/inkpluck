@@ -18,6 +18,7 @@ enum PinChecks {
         try checkMonitor(directory.appending(path: "files"))
         try checkNoticedTimes()
         try await checkPolling()
+        try await checkAlerts()
         try checkExcludedApps()
         try checkAnnouncedApps()
         try checkSources()
@@ -648,6 +649,48 @@ enum PinChecks {
         checks = 0
         try await ReadingChecks.settle(0.5)
         try check(released == nil && checks == 0, "It can start again, and it also ends when nothing holds on to it")
+    }
+
+    /// An alert waits for its answer in a run loop of its own, and copies are saved all the while, wherever it was opened from.
+    /// No alert is shown: a run loop in the same mode stands in for one, while three texts are copied in another app.
+    private static func checkAlerts() async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        var saved: [String] = []
+        let monitor = ClipboardMonitor(pasteboard: board, onImage: { _, _, _, _ in }, onCopy: { _ in }, onAccessChange: { _ in },
+                                       captureClip: { texts($0) }, onClip: { clip, _, _, _ in
+            if case .text(let text, _, _) = clip { saved.append(text) }
+        })
+        monitor.start()
+        defer { monitor.stop() }
+        let answered = EventList()
+        func alert(copying name: String) -> @MainActor () -> Void {
+            {
+                // Something for the run loop to wait for, as an alert's window is.
+                let waiting = Timer(timeInterval: 0.05, repeats: true) { _ in }
+                RunLoop.current.add(waiting, forMode: .modalPanel)
+                for number in 1...3 {
+                    copyText("\(name) \(number)", to: board)
+                    let next = Date.now + 0.6
+                    while Date.now < next { _ = RunLoop.current.run(mode: .modalPanel, before: next) }
+                }
+                waiting.invalidate()
+                answered.add(name)
+            }
+        }
+        // Sparkle opens its alerts from work on the main queue.
+        let update = alert(copying: "update")
+        DispatchQueue.main.async { openAlert(update) }
+        try await waitUntil("the update alert to be answered") { answered.all == ["update"] }
+        try await ReadingChecks.settle(0.3)
+        try check(saved == ["update 1", "update 2", "update 3"], "Every text copied while an update alert waits for an answer is saved")
+        // The Save Image error opens in a task.
+        let picture = alert(copying: "picture")
+        Task { openAlert(picture) }
+        try await waitUntil("the Save Image error to be answered") { answered.all == ["update", "picture"] }
+        try await ReadingChecks.settle(0.3)
+        try check(saved == ["update 1", "update 2", "update 3", "picture 1", "picture 2", "picture 3"],
+                  "So is every text copied while the Save Image error waits")
     }
 
     private static func checkExcludedApps() throws {

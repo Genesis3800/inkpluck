@@ -100,8 +100,10 @@ final class UpdateEditorCheckpoint {
     }
 }
 
-/// Every alert that waits for its answer opens through here.
+/// Opens an alert, which waits for its answer in a run loop of its own. Opened from inside work on the main queue, as Sparkle's
+/// calls and tasks are, that loop would hold up all other work on the main thread until the answer, and no copy would be saved
+/// meanwhile. So the alert opens from the run loop once that work is done, and not while a menu is open or Quit waits.
 @MainActor
 func openAlert(_ alert: @escaping @MainActor () -> Void) {
-    alert()
+    RunLoop.main.perform(inModes: [.default]) { MainActor.assumeIsolated { alert() } }
 }
