@@ -12,6 +12,7 @@ enum PreferenceChecks {
         try await checkExcludedApps(directory: directory)
         try await checkTypedLimit()
         try await checkStorage(directory: directory.appending(path: "storage"))
+        try await checkLargeSizes(directory: directory.appending(path: "sizes"))
         try await checkKeepTime(directory: directory.appending(path: "keep"))
         try await checkKeepTimeElsewhere(directory: directory.appending(path: "keep-elsewhere"))
         try await checkAskingAgain(directory: directory.appending(path: "keep-again"))
@@ -311,6 +312,26 @@ enum PreferenceChecks {
         try check(StorageSettings.Removal.everything(pictures: 1, texts: 2, unreadable: true).details ==
                   "This removes 1 picture and 2 texts, links and files from Inkpluck, also pinned ones. Copied files stay where they are. " +
                   "It also removes items that this version can’t show.", "Beside other items the question names it as well")
+        await stage.finish()
+        await clips.finish()
+    }
+
+    /// An index of texts that was changed by hand can hold a size near the largest number. Storage adds the pictures to it.
+    private static func checkLargeSizes(directory: URL) async throws {
+        let stage = try await ReadingStage(directory.appending(path: "images"), images: 1)
+        let folder = directory.appending(path: "clips"), index = folder.appending(path: "index.json")
+        _ = try ClipStore(directory: folder).add(.text("Harbour plan"), at: .now, limit: 200)
+        var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any] ?? [:]
+        saved["rows"] = (saved["rows"] as? [[String: Any]] ?? []).map { $0.merging(["storedBytes": Int64.max]) { $1 } }
+        try JSONSerialization.data(withJSONObject: saved).write(to: index)
+        let clips = ClipHistory(store: ClipStore(directory: folder))
+        clips.start()
+        try await waitUntil("a picture and a text", timeout: .seconds(5)) { clips.isReady && (stage.model.storageBytes ?? 0) > 0 }
+        let storage = StorageSettings(model: stage.model, preferences: Preferences(defaults: MemoryDefaults()), clips: clips)
+        let window = PanelWindow(StorageSettingsView(storage: storage), width: 392)
+        defer { window.close() }
+        try check(clips.usedBytes == .max && window.hasElement(labelled: "Text, links and files"),
+                  "Storage shows pictures beside texts whose size is near the largest number, and doesn't stop Inkpluck")
         await stage.finish()
         await clips.finish()
     }

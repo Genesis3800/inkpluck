@@ -354,7 +354,7 @@ struct StorageSettingsView: View {
         }
     }
 
-    private var usedBytes: Int64 { (model.storageBytes ?? 0) + clips.usedBytes }
+    private var usedBytes: Int64 { (model.storageBytes ?? 0).addingSize(clips.usedBytes) }
 
     private var keepTimeNote: Text? {
         storage.droppedKeepTime.map { Text("Your choice, \($0.name), was reset. Choose again.") }

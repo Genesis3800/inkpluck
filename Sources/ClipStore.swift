@@ -316,7 +316,7 @@ final class ClipStore: Sendable {
                 hasStrayFiles.store(false, ordering: .relaxed)
             }
             forgetTexts(of: before.rows, except: index.rows)
-            return Snapshot(clips: index.rows.map(\.clip), usedBytes: index.rows.reduce(0) { $0 + $1.storedBytes },
+            return Snapshot(clips: index.rows.map(\.clip), usedBytes: index.rows.reduce(0) { $0.addingSize($1.storedBytes) },
                             hasUnreadable: !index.later.isEmpty || hasStrayFiles.load(ordering: .relaxed))
         }
     }
@@ -384,6 +384,15 @@ final class ClipStore: Sendable {
         try data.write(to: draft)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: draft.path)
         guard rename(draft.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+}
+
+extension Int64 {
+    /// Adds a size, but stops at the largest number instead of stopping Inkpluck. A size near it, or one below 0, which counts
+    /// as nothing, comes only from an index that was changed by hand.
+    func addingSize(_ size: Int64) -> Int64 {
+        let (sum, overflow) = addingReportingOverflow(Swift.max(0, size))
+        return overflow ? .max : sum
     }
 }
 

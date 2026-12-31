@@ -19,6 +19,7 @@ enum ClipChecks {
         try checkClockSetBack(directory: directory.appending(path: "clock"))
         try checkDamage(directory: directory.appending(path: "damage"))
         try checkUnreadableFiles(directory: directory.appending(path: "unreadable"))
+        try checkSizes(directory: directory.appending(path: "sizes"))
         try await checkDamagedRows(directory: directory.appending(path: "rows"))
         try checkLaterVersion(directory: directory.appending(path: "later"))
         try await checkSharedFolder(directory: directory.appending(path: "shared"))
@@ -577,6 +578,22 @@ enum ClipChecks {
         let readable = history(directory)
         try check(readable.clips == [rebuilt.clips[0]] + before && readable.text(of: before[1].id) == "Crossing 2" &&
                   files.fileExists(atPath: folder.path), "Once its file can be read again, the clip is back in its place, and the folder stays")
+    }
+
+    /// Sizes that only an index changed by hand can hold.
+    private static func checkSizes(directory: URL) throws {
+        let clips = history(directory)
+        for number in 1...3 { clips.add(.text("Crossing \(number)"), at: date(Double(number)), limit: 200) }
+        let saved = try rows(in: directory)
+        func launch(sizes: [Int64]) throws -> ClipHistory {
+            try save(zip(saved, sizes).map { row, size in row.merging(["storedBytes": size]) { $1 } }, in: directory)
+            return history(directory)
+        }
+        let huge = try launch(sizes: [.max, 100, 10])
+        try check(huge.clips == clips.clips && huge.notice == nil && huge.usedBytes == .max,
+                  "A size near the largest number doesn't stop a launch, and the total stops at the largest number")
+        let negative = try launch(sizes: [.min, 100, 10])
+        try check(negative.clips == clips.clips && negative.notice == nil && negative.usedBytes == 110, "A size below 0 counts as nothing")
     }
 
     private static func json(_ url: URL) throws -> [String: Any] {
