@@ -110,6 +110,11 @@ final class ClipStore: Sendable {
     nonisolated(unsafe) private let searchable = NSCache<NSData, NSData>()
     /// Whether `load` has kept files that no row names. Looking for them at every change would slow down each copy.
     private let hasStrayFiles = Atomic(false)
+    /// Copied files are looked at here, one at a time and in turn, not on Swift's shared threads, which pictures, searches and
+    /// quitting need. A file can take for ever to answer, such as one on a server that has stopped answering.
+    private let fileQueue = DispatchQueue(label: "Look at copied files")
+    /// When a copied file last answered, in nanoseconds since the Mac started.
+    private let lastAnswer = Atomic<UInt64>(0)
 
     init(directory: URL? = nil) {
         self.directory = directory ??
@@ -438,23 +443,64 @@ extension ClipStore.Contents {
 
 extension ClipStore {
     /// Takes lasting access to files that have just been copied, and notes their types and sizes.
-    func keepAccess(to urls: [URL], for id: UUID) throws {
-        let files = try contents(of: id).clip.files
-        var current = files
-        for (index, url) in zip(current.indices, urls) { _ = current[index].check(at: url, hasMoved: true) }
-        try replace(files, with: current, in: id)
+    func keepAccess(to urls: [URL], for id: UUID) async throws {
+        try await onFileQueue { [self] in
+            let files = try contents(of: id).clip.files
+            var current = files
+            for (index, url) in zip(current.indices, urls) {
+                _ = current[index].check(at: url, hasMoved: true)
+                answered()
+            }
+            try replace(files, with: current, in: id)
+        }
     }
 
     /// The clip's files as they are now. Names, places and sizes that have changed are saved.
-    @concurrent
     func fileStates(of id: UUID) async -> (states: [FileState], haveChanged: Bool) {
-        guard let files = try? contents(of: id).clip.files else { return ([], false) }
-        var current = files
-        let states = current.indices.map { current[$0].find() }
-        if current == files { return (states, false) }
-        try? replace(files, with: current, in: id)
-        return (states, true)
+        await onFileQueue { [self] in
+            guard let files = try? contents(of: id).clip.files else { return ([], false) }
+            var current = files
+            let states = current.indices.map { index in
+                defer { answered() }
+                return current[index].find()
+            }
+            if current == files { return (states, false) }
+            try? replace(files, with: current, in: id)
+            return (states, true)
+        }
     }
+
+    /// What `body` gives, or nil if meanwhile no copied file answers for five seconds, as when one doesn't answer at all and the
+    /// others wait for it in turn. `body` goes on after that.
+    func whileFilesAnswer<T: Sendable>(_ body: @escaping @Sendable () async -> T) async -> T? {
+        let start = DispatchTime.now().uptimeNanoseconds
+        return await withCheckedContinuation { continuation in
+            let waiting = Mutex<CheckedContinuation<T?, Never>?>(continuation)
+            @Sendable func answer(_ value: T?) { waiting.withLock { $0.take() }?.resume(returning: value) }
+            Task { answer(await body()) }
+            // Twice a second, on a thread that doesn't depend on the files or on Swift's shared threads.
+            @Sendable func look() {
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(500)) { [self] in
+                    guard waiting.withLock({ $0 != nil }) else { return }
+                    if DispatchTime.now().uptimeNanoseconds > max(start, lastAnswer.load(ordering: .relaxed)) + 5_000_000_000 {
+                        answer(nil)
+                    } else {
+                        look()
+                    }
+                }
+            }
+            look()
+        }
+    }
+
+    /// Does `work` on the queue for copied files, after what was asked of it before.
+    private func onFileQueue<T: Sendable, Failure: Error>(_ work: @escaping @Sendable () throws(Failure) -> T) async throws(Failure) -> T {
+        try await withCheckedContinuation { continuation in
+            fileQueue.async { continuation.resume(returning: Result(catching: work)) }
+        }.get()
+    }
+
+    private func answered() { lastAnswer.store(DispatchTime.now().uptimeNanoseconds, ordering: .relaxed) }
 
     private func replace(_ files: [CopiedFile], with current: [CopiedFile], in id: UUID) throws {
         _ = try update(id) {

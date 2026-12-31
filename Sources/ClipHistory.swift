@@ -56,7 +56,7 @@ class ClipHistory {
             tasks[id]?.cancel()
             tasks[id] = Task(name: "Keep access to copied files") { @concurrent [store] in
                 // If this fails the clip still has the files' paths.
-                try? store.keepAccess(to: urls, for: id)
+                try? await store.keepAccess(to: urls, for: id)
                 // The same files copied again have a task of their own.
                 self.filesInProgress.withLock { if !Task.isCancelled { $0[id] = nil } }
                 // Nobody waits for a folder's size.
@@ -152,13 +152,18 @@ class ClipHistory {
         }
     }
 
-    /// The clip's files as they are now, in order. Finding them can touch the disk, so it happens off the main thread.
+    /// The clip's files as they are now, in order. Finding them can touch the disk, so it happens off the main thread. Empty when
+    /// the files stop answering, as then nothing is known about them.
     func fileStates(of id: UUID) async -> [FileState] {
-        // A path alone doesn't give access, so a clip that was just copied has to wait for its bookmarks.
-        await filesInProgress.withLock { $0[id] }?.value
-        let (states, haveChanged) = await store.fileStates(of: id)
-        if haveChanged { refresh() }
-        return states
+        let bookmarks = filesInProgress.withLock { $0[id] }
+        let found = await store.whileFilesAnswer { [store] in
+            // A path alone doesn't give access, so a clip that was just copied has to wait for its bookmarks.
+            await bookmarks?.value
+            return await store.fileStates(of: id)
+        }
+        guard let found else { return [] }
+        if found.haveChanged { refresh() }
+        return found.states
     }
 
     /// Waits for saves still on their way, for quitting. AppKit can keep the main thread busy then, so this does without it.

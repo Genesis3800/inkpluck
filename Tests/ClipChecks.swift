@@ -27,6 +27,7 @@ enum ClipChecks {
         try await checkSeveralFiles(directory: directory.appending(path: "several"))
         try await checkSlowDisk(directory: directory.appending(path: "slow-disk"))
         try await checkFolders(directory: directory.appending(path: "folders"))
+        try await checkPipes(directory: directory.appending(path: "pipes"))
         try checkQuitAfterCopy(directory: directory.appending(path: "quit"))
         try await checkQuickCopies(directory: directory.appending(path: "quick"))
     }
@@ -952,6 +953,58 @@ enum ClipChecks {
         }
         try check(CopiedFile.folderSize(at: photos, before: .now) == nil && CopiedFile.folderSize(at: elsewhere, before: .now + .seconds(5)) == nil,
                   "A folder that takes too long to count has no size, and neither has a file")
+    }
+
+    /// A named pipe answers whoever opens it only once something writes to it. Copies of one must not hold up the rest of Inkpluck.
+    private static func checkPipes(directory: URL) async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let pipe = directory.appending(path: "Kiln log")
+        guard mkfifo(pipe.path, 0o600) == 0 else { throw CheckFailure("Could not make a named pipe.") }
+        // Whatever waits to read the pipe goes on once something opens it for writing.
+        defer {
+            let writer = open(pipe.path, O_WRONLY | O_NONBLOCK)
+            if writer >= 0 { close(writer) }
+        }
+        let folder = directory.appending(path: "store")
+        let clips = history(folder)
+        clips.add(.text("Glaze firing at 1240 degrees"), at: date(0), limit: 200)
+        let text = clips.clips[0].id
+        guard let copied = try capture([pipe as NSURL]) else { throw CheckFailure("The copied pipe wasn't read.") }
+        // Swift has as many shared threads for this work as the Mac has cores, and each copy could keep one waiting for good.
+        for time in 1...ProcessInfo.processInfo.activeProcessorCount + 1 { clips.add(copied, at: date(Double(time)), limit: 200) }
+        let pipeRow = clips.clips[0].id
+        clips.add(.files([try makeFile("Studio lease.pdf", in: directory)]), at: date(100), limit: 200)
+        let lease = clips.clips[0].id
+
+        guard let pixels = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+                                            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let png = pixels.representation(using: .png, properties: [:]) else { throw CheckFailure("Could not draw a picture.") }
+        let pictures = HistoryStore(directory: directory.appending(path: "history")), texts = ClipStore(directory: folder)
+        // The main thread waits without Swift's shared threads, as they may all be taken.
+        let finished = DispatchSemaphore(value: 0)
+        let others = Task.detached(priority: Task.currentPriority) { () -> Bool in
+            defer { finished.signal() }
+            try? await Task.sleep(for: .milliseconds(50))
+            let picture = try? await pictures.insert(ImageImport.decode(.bytes(png)))
+            let found = await texts.matches(TranscriptIndex.normalize("glaze"))
+            await clips.finish()
+            return picture != nil && found == [text]
+        }
+        try check(signalled(finished, within: 10),
+                  "After many copies of a named pipe, waits still end, pictures are saved, searches answer and Inkpluck can quit")
+        try check(await others.value, "The picture is saved and the search finds the text")
+
+        let start = ContinuousClock.now
+        async let pipeStates = clips.fileStates(of: pipeRow)
+        async let leaseStates = clips.fileStates(of: lease)
+        _ = await (pipeStates, leaseStates)
+        let waited = ContinuousClock.now - start
+        try check(waited < .seconds(8), "A look at the pipe's row, and at a file copied after it, ends within seconds (\(waited))")
+    }
+
+    /// Waits on the main thread, which needs none of Swift's shared threads.
+    private static func signalled(_ semaphore: DispatchSemaphore, within seconds: Double) -> Bool {
+        semaphore.wait(timeout: .now() + seconds) == .success
     }
 
     /// AppKit can keep the main thread busy while it waits for the app to finish, so finishing can't need it.
