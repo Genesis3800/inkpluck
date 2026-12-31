@@ -263,7 +263,9 @@ enum ListChecks {
                   "The first nine rows always show their number")
         try check(hasMark(link, from: -60, width: 22) && !hasMark(colour, from: -60, width: 22), "A link's symbol has a place of its own beside it")
         try check(!hasMark(colour, from: 8, width: 22), "A row whose app nobody knows keeps the icon's place free")
-        stage.clips.add(.text("#0A2EC4"), from: "com.apple.Safari", at: Date().addingTimeInterval(-4), limit: 200)
+        // Copying it again would move it to the top, so its file names the app instead.
+        _ = try ClipStore(directory: directory.appending(path: "clips")).update(colour.id) { $0.clip.source = "com.apple.Safari" }
+        stage.clips.refresh()
         try await stage.settle()
         try check(hasMark(try stage.row("#0A2EC4"), from: 8, width: 22) && stage.values.contains { $0.contains("from \u{2068}Safari") },
                   "Otherwise it shows the app's icon, and VoiceOver says the name")
@@ -790,7 +792,7 @@ private final class Stage {
         if filled {
             let copies: [ClipCapture] = [.text(Self.message), .text("https://harbourferries.example/bookings"), .files([file]), .text("#0A2EC4"),
                                          .text("Two ferries are out of service until noon"), .text("Booking reference QK7F 2291")]
-            for (index, copy) in copies.enumerated() { clips.add(copy, at: Date().addingTimeInterval(-Double(index + 1)), limit: 200) }
+            for (index, copy) in copies.enumerated().reversed() { clips.add(copy, at: Date().addingTimeInterval(-Double(index + 1)), limit: 200) }
             try await waitUntil("the copied items") { clips.clips.count == copies.count }
         }
         host = NSHostingView(rootView: ListPane(model: model, actions: actions).environment(\.accessibilityEnabled, true))

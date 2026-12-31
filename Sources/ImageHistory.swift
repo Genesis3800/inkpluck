@@ -35,6 +35,8 @@ final class ImageHistory {
     private let pasteboard: NSPasteboard
     /// Where the last copy noticed while Inkpluck runs is kept for the next launch.
     @ObservationIgnored private var noticedCopies: UserDefaults?
+    /// The date of the newest text, link, colour or file, which a picture copied now goes above.
+    @ObservationIgnored private var newestClip: () -> Date? = { nil }
     @ObservationIgnored private var monitor: ClipboardMonitor?
     @ObservationIgnored private var writer: Task<Void, Never>?
     @ObservationIgnored private var displayUpdates: Task<Void, Never>?
@@ -72,7 +74,7 @@ final class ImageHistory {
 
     private enum Command: Sendable {
         case capture(Capture)
-        case copyPicture(UUID, clipboardVersion: Int, CheckedContinuation<Bool, any Error>)
+        case copyPicture(UUID, clipboardVersion: Int, at: Date, CheckedContinuation<Bool, any Error>)
         case pin(UUID, Double?, CheckedContinuation<Void, any Error>)
         case ignore(HistoryClipboardVersion)
         case drain(@Sendable () -> Void)
@@ -111,11 +113,13 @@ final class ImageHistory {
     }
 
     func start(captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
-               onClip: @escaping (ClipCapture, CopySource?) -> Void = { _, _ in }, currentSource: @escaping () -> CopySource? = { nil },
+               onClip: @escaping (ClipCapture, CopySource?) -> Void = { _, _ in }, newestClip: @escaping () -> Date? = { nil },
+               currentSource: @escaping () -> CopySource? = { nil },
                isExcluded: @escaping () -> Bool = { false }, noticedCopies: UserDefaults? = nil,
                entriesChanged: @escaping () -> Void) {
         guard writer == nil else { return }
         self.noticedCopies = noticedCopies
+        self.newestClip = newestClip
         // The clipboard counts from the start again after logging in, so a later copy could get the number of an old one.
         if let ignored = try? store.settings().ignoredClipboard, ignored != HistoryClipboardVersion(pasteboard) { try? store.ignore(nil) }
         let (stream, input) = AsyncStream<Command>.makeStream()
@@ -149,7 +153,7 @@ final class ImageHistory {
                     } catch {
                         output.yield(.failure("Couldn’t save the image in history. \(error.localizedDescription)"))
                     }
-                case .copyPicture(let id, let version, let completion):
+                case .copyPicture(let id, let version, let date, let completion):
                     do {
                         guard let png = try store.original(id),
                               await Self.writeImage(png, to: boardName, ifVersion: version) else {
@@ -157,7 +161,7 @@ final class ImageHistory {
                             continue
                         }
                         // The picture is on the clipboard, also if its new place can't be saved.
-                        if let entry = try? store.promote(id) { output.yield(.inserted(HistoryStore.Insertion(entry: entry))) }
+                        if let entry = try? store.promote(id, at: date) { output.yield(.inserted(HistoryStore.Insertion(entry: entry))) }
                         output.yield(.finished { completion.resume(returning: true) })
                     } catch { completion.resume(throwing: error) }
                 case .pin(let id, let pin, let completion):
@@ -275,7 +279,8 @@ final class ImageHistory {
         var lastDate = Date.distantPast
         let watcher = ClipboardMonitor(pasteboard: pasteboard, onImage: { [pasteboard] version, data, source, noticed in
             if version == launchVersion, !sawLaunchCopy { return }
-            var date = Date()
+            // Above the texts too, also one from this copy, as the list mixes them with the pictures by date.
+            var date = HistoryStore.date(Date(), onTopOf: newestClip())
             if version == lastVersion, date <= lastDate {
                 date = Date(timeIntervalSinceReferenceDate: lastDate.timeIntervalSinceReferenceDate.nextUp)
             }
@@ -577,11 +582,12 @@ final class ImageHistory {
         }
     }
 
-    /// Puts the saved picture on the clipboard and moves it to the top. Returns false if it has left history, or if something
-    /// else was copied meanwhile.
+    /// Puts the saved picture on the clipboard and moves it to the top, above the texts too. Returns false if it has left history,
+    /// or if something else was copied meanwhile.
     func copyPicture(_ id: UUID) async throws -> Bool {
         monitor?.checkNow()
-        return try await send { .copyPicture(id, clipboardVersion: pasteboard.changeCount, $0) }
+        let date = HistoryStore.date(Date(), onTopOf: newestClip())
+        return try await send { .copyPicture(id, clipboardVersion: pasteboard.changeCount, at: date, $0) }
     }
 
     func setPin(_ pin: Double?, for id: UUID) async throws {

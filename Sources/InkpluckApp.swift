@@ -60,7 +60,10 @@ private final class InkpluckDelegate: NSObject, NSApplicationDelegate {
         PictureFile.removeTemporary()
         model.closeWindow = { [panel] in panel.close() }
         reader.captureClip = ClipImport.capture(from:)
-        reader.onClip = { [clips, preferences] in clips.add($0, from: $1, at: Date(), limit: preferences.textLimit) }
+        reader.onClip = { [clips, preferences, unowned reader] in
+            clips.add($0, from: $1, at: reader.dateForNewClip, limit: preferences.textLimit)
+        }
+        reader.newestClipDate = { [clips] in clips.clips.map(\.date).max() }
         let front = FrontApp()
         // The window doesn't make Inkpluck the app in front, but while it is open, copies come from there.
         reader.currentSource = { [model] in model.isOpen ? .inkpluck : front.identifier.map(CopySource.init) }

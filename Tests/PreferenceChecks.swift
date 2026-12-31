@@ -300,7 +300,7 @@ enum PreferenceChecks {
         let model: PanelModel = stage.model
         let clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips")))
         clips.start()
-        for days in [0.5, 3, 40, 50] { clips.add(.text("From \(days) days ago"), at: .now - days * 86_400, limit: 200) }
+        for days in [50, 40, 3, 0.5] { clips.add(.text("From \(days) days ago"), at: .now - days * 86_400, limit: 200) }
         try await waitUntil("four texts and three pictures", timeout: .seconds(5)) {
             clips.isReady && clips.clips.count == 4 && model.historySettingsReady
         }
@@ -339,6 +339,9 @@ enum PreferenceChecks {
         for number in 7...8 { _ = try await stage.store.insert(ImageImport.decode(.bytes(ReadingStage.picture(number: number))), at: .now) }
         _ = await model.refreshHistory()
         clips.add(.text("From 2 days ago"), at: .now - 2 * 86_400, limit: 200)
+        // A copy goes at the top, so only its file can make it older than the texts there.
+        _ = try ClipStore(directory: directory.appending(path: "clips")).update(clips.clips[0].id) { $0.clip.date = .now - 2 * 86_400 }
+        clips.refresh()
         await storage.keep(for: .day)
         let confirming = Task.immediate { await storage.confirm() }
         await model.requestImageLimit(1)

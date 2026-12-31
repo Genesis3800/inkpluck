@@ -91,8 +91,11 @@ final class ClipStore: Sendable {
             rows.sort { HistoryStore.isNewer(($0.clip.date, $0.clip.id), than: ($1.clip.date, $1.clip.id)) }
         }
 
-        mutating func trim(to limit: Int) {
-            let surplus = Set(rows.filter { $0.clip.pin == nil }.dropFirst(max(0, limit)).map(\.clip.id))
+        /// The row `kept`, a copy just made, counts as the newest, so the limit never cuts it.
+        mutating func trim(to limit: Int, keeping kept: UUID? = nil) {
+            let unpinned = rows.filter { $0.clip.pin == nil }
+            let counted = unpinned.filter { $0.clip.id == kept } + unpinned.filter { $0.clip.id != kept }
+            let surplus = Set(counted.dropFirst(max(0, limit)).map(\.clip.id))
             rows.removeAll { surplus.contains($0.clip.id) }
         }
     }
@@ -191,11 +194,14 @@ final class ClipStore: Sendable {
         var contents = Contents(capture, at: date)
         contents.clip.source = source
         let snapshot = try change { index in
+            // At the top, also when the saved texts carry later dates, as after the clock was set back.
+            let top = HistoryStore.date(date, onTopOf: index.rows.map(\.clip.date).max())
+            contents.clip.date = top
             let digest = contents.text.map(Self.digest), paths = contents.clip.files.map(\.path)
             if let position = index.rows.firstIndex(where: { $0.digest == digest && $0.clip.files.map(\.path) == paths }) {
                 let known = index.rows.remove(at: position).clip
                 var saved = (try? self.contents(of: known.id)) ?? Contents(clip: known, text: contents.text)
-                saved.clip.date = date
+                saved.clip.date = top
                 saved.clip.source = .updated(saved.clip.source, by: source)
                 // A copy without formatting leaves the saved one as it is. Copy as Plain Text makes such a copy too.
                 if contents.rtf != nil || contents.html != nil { (saved.rtf, saved.html) = (contents.rtf, contents.html) }
@@ -203,7 +209,7 @@ final class ClipStore: Sendable {
             }
             index.rows.append(try save(&contents))
             index.sort()
-            index.trim(to: limit)
+            index.trim(to: limit, keeping: contents.clip.id)
         }
         return (contents.clip.id, snapshot)
     }

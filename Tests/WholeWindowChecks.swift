@@ -447,7 +447,7 @@ enum WholeWindowChecks {
         let stage = try await open(directory, [try ReaderPictures.ferries()])
         let model = stage.model
         // Half of them are newer than the picture.
-        for number in 0..<60 {
+        for number in (0..<60).reversed() {
             model.clips.add(.text("Harbour ferries trip \(number)"), at: Date().addingTimeInterval(number < 30 ? 1 : -1000 - Double(number)), limit: 200)
         }
         model.query = "ferries"

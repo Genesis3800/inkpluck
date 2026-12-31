@@ -225,8 +225,6 @@ final class HistoryStore: Sendable {
         /// The images that the limit counts, newest first. Pinned ones are kept on top of these.
         var unpinned: [Record] { entries.filter { $0.pin == nil } }
         var newest: Date? { entries.map(\.date).max() }
-        /// Puts an image at the top, also after the clock was set back.
-        var nextDate: Date { HistoryStore.date(Date(), onTopOf: newest) }
 
         mutating func sortByRecency() {
             entries.sort { HistoryStore.isNewer(($0.date, $0.id), than: ($1.date, $1.id)) }
@@ -483,12 +481,12 @@ final class HistoryStore: Sendable {
         try png.write(to: url, options: .atomic)
     }
 
-    /// Moves an image to the top, as if it had just been copied. Nil if it has left history.
-    func promote(_ id: UUID) throws -> HistoryEntry? {
+    /// Moves an image to the top, as if it had just been copied at `date`. Nil if it has left history.
+    func promote(_ id: UUID, at date: Date = Date()) throws -> HistoryEntry? {
         try withIndexLock {
             var index = try readIndex()
             guard let position = index.entries.firstIndex(where: { $0.id == id }) else { return nil }
-            return try entry(at: position, promotingTo: index.nextDate, index: &index)
+            return try entry(at: position, promotingTo: date, index: &index)
         }
     }
 

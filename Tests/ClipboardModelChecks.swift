@@ -166,6 +166,7 @@ enum ClipboardModelChecks {
             ("opening", checkOpening), ("arrivals", checkArrivals), ("pointing", checkPointing), ("holding", checkHolding),
             ("cells", checkCells), ("escape", checkEscape), ("arrows", checkArrows), ("space", checkSpaceAtFirst), ("return", checkReturn),
             ("numbers", checkNumbers), ("order", checkOrder), ("pins", checkPins), ("deleting", checkDeleting),
+            ("later-dates", checkLaterDates),
             ("captions", checkDeletedCaption), ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
             ("late-results", checkLateResults), ("pausing", checkPausing), ("old", checkOldItems), ("old-on-disk", checkOldOnDisk),
             ("clock", checkClockAhead), ("pictures", checkPictures), ("picture-text", checkPictureText), ("failures", checkFailures), ("speed", checkSpeed)
@@ -684,6 +685,67 @@ enum ClipboardModelChecks {
         try await stage.open()
         try check(model.rows.map(\.id) == [c, d, e, a, b], "At the next opening, what was copied last is on top")
         await stage.finish()
+    }
+
+    /// After the clock was set back, the saved texts or the saved pictures can carry later dates than the clock shows. The list
+    /// mixes them by date, so a copy made now goes above both kinds.
+    private static func checkLaterDates(_ root: URL) async throws {
+        let ahead = Date.now + 86_400
+        /// As the app connects them.
+        func connect(_ stage: ReadingStage, _ clips: ClipHistory) -> ClipboardModel {
+            let reader: PanelModel = stage.model
+            reader.captureClip = ClipImport.capture(from:)
+            reader.onClip = { [unowned reader] in clips.add($0, from: $1, at: reader.dateForNewClip, limit: 200) }
+            reader.newestClipDate = { clips.clips.map(\.date).max() }
+            clips.start()
+            return ClipboardModel(reader: reader, clips: clips, preferences: Preferences(defaults: MemoryDefaults()), pasteboard: stage.board)
+        }
+
+        // Pictures from a day ahead, then a text copied in another app.
+        let pictures = try await ReadingStage(root.appending(path: "pictures"), images: 0, autostart: false)
+        for number in 0..<3 {
+            let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: number)))
+            _ = try await pictures.store.insert(pixels, at: ahead + Double(number))
+        }
+        pictures.start()
+        let texts = ClipHistory(store: ClipStore(directory: root.appending(path: "texts")))
+        let list = connect(pictures, texts)
+        try await waitUntil("three pictures") { pictures.model.historySettingsReady && pictures.model.historyEntries.count == 3 }
+        pictures.board.clearContents()
+        pictures.board.setString("Copied once the clock was right", forType: .string)
+        try await waitUntil("the text") { texts.clips.count == 1 }
+        try check(list.recentItems.first?.id == texts.clips[0].id && list.numberedRows.first == texts.clips[0].id,
+                  "A text copied now goes above pictures that carry later dates, so ⌘1 copies it")
+        await pictures.finish()
+        await texts.finish()
+
+        // Texts from a day ahead, then a new picture copied in another app.
+        func textsAhead(_ name: String) -> ClipHistory {
+            let clips = ClipHistory(store: ClipStore(directory: root.appending(path: name)))
+            for number in 1...3 { clips.add(.text("Copied while the clock was ahead \(number)"), at: ahead + Double(number), limit: 200) }
+            return clips
+        }
+        let elsewhere = try await ReadingStage(root.appending(path: "elsewhere"), images: 0)
+        let notes = textsAhead("notes"), other = connect(elsewhere, notes)
+        try await waitUntil("the history") { elsewhere.model.historySettingsReady }
+        elsewhere.board.clearContents()
+        guard elsewhere.board.setData(try ReadingStage.picture(number: 7), forType: .png) else { throw CheckFailure("Could not copy a picture.") }
+        try await waitUntil("the picture") { elsewhere.model.historyEntries.count == 1 }
+        let new = elsewhere.model.historyEntries[0].id
+        try check(other.recentItems.first?.id == new && other.numberedRows.first == new,
+                  "A picture copied now goes above texts that carry later dates, so ⌘1 copies it")
+        await elsewhere.finish()
+        await notes.finish()
+
+        // Texts like those beside a picture from 2001, which is copied from the list.
+        let older = try await ReadingStage(root.appending(path: "older"), images: 1)
+        let kept = textsAhead("kept"), third = connect(older, kept)
+        try await waitUntil("the picture from 2001") { older.model.historySettingsReady && older.model.historyEntries.count == 1 }
+        let copied = await older.model.copyPicture(older.ids[0])
+        try check(copied && third.recentItems.first?.id == older.ids[0] && third.numberedRows.first == older.ids[0],
+                  "So does a picture copied from the list")
+        await older.finish()
+        await kept.finish()
     }
 
     private static func checkPins(_ root: URL) async throws {
@@ -1293,8 +1355,10 @@ enum ClipboardModelChecks {
         await copied.finish()
 
         let ancient = Date(timeIntervalSinceReferenceDate: -1e12)
+        // A copy goes at the top, so only its file can give it such a date.
         clips.add(.text("Before the year 1"), at: ancient, limit: 200)
-        // A new picture goes at the top, so only the file can give it such a date.
+        _ = try other.update(clips.clips[0].id) { $0.clip.date = ancient }
+        clips.refresh()
         let added = try await pictures.store.insert(ImageImport.decode(.bytes(ReadingStage.picture(number: 5))), at: ancient)
         let index = pictures.directory.appending(path: "index.json")
         var file = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any] ?? [:]

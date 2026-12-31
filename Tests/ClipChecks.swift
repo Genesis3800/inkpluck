@@ -15,6 +15,7 @@ enum ClipChecks {
         try await checkRoundTrip(directory: directory.appending(path: "round-trip"))
         try checkRepeatedCopies(directory: directory.appending(path: "repeated"))
         try checkLimits(directory: directory.appending(path: "limits"))
+        try checkClockSetBack(directory: directory.appending(path: "clock"))
         try checkDamage(directory: directory.appending(path: "damage"))
         try await checkDamagedRows(directory: directory.appending(path: "rows"))
         try checkLaterVersion(directory: directory.appending(path: "later"))
@@ -418,6 +419,26 @@ enum ClipChecks {
         clips.trim(to: 2)
         try check(titles() == ["7", "6", "1"] && history(directory).clips == clips.clips && names(in: directory, prefix: "clip-").count == 3,
                   "A lower limit applies at once, also on disk, and pinned clips stay")
+    }
+
+    /// Texts saved before the clock was set back carry later dates than the clock shows now.
+    private static func checkClockSetBack(directory: URL) throws {
+        let clips = history(directory), ahead = Date.now + 24 * 3_600
+        for number in 1...3 { clips.add(.text("Ahead \(number)"), at: ahead + Double(number), limit: 3) }
+        clips.add(.text("Copied now"), at: .now, limit: 3)
+        try check(clips.clips.map(\.title) == ["Copied now", "Ahead 3", "Ahead 2"] && clips.clips[0].date > ahead + 3 &&
+                  names(in: directory, prefix: "clip-").count == 3,
+                  "After the clock was set back, a new copy is saved at the top of a full list, just after the later dates")
+        clips.add(.text("Ahead 2"), at: .now, limit: 3)
+        clips.add(.text("Copied later"), at: .now, limit: 3)
+        try check(clips.clips.map(\.title) == ["Copied later", "Ahead 2", "Copied now"],
+                  "A text copied again goes to the top too, so the next copy doesn't push it out")
+
+        let end = history(directory.appending(path: "end"))
+        end.add(.text("At the end of time"), at: Date(timeIntervalSinceReferenceDate: .greatestFiniteMagnitude), limit: 1)
+        end.add(.text("Copied now"), at: .now, limit: 1)
+        try check(end.clips.map(\.title) == ["Copied now"] && end.notice == nil,
+                  "No date comes after the largest one a file can hold, and still the limit never cuts the copy just made")
     }
 
     private static func checkDamage(directory: URL) throws {
@@ -907,9 +928,9 @@ enum ClipChecks {
         let clips = history(directory.appending(path: "store"))
         for (index, url) in urls.enumerated() {
             clips.add(.files([url]), at: date(Double(index)), limit: 200)
-            clips.add(.text("Text \(index + 1)"), at: date(Double(index) + 0.5), limit: 200)
             // The same file twice in a row, before the first copy has been looked at.
             clips.add(.files([url]), at: date(Double(index) + 0.2), limit: 200)
+            clips.add(.text("Text \(index + 1)"), at: date(Double(index) + 0.5), limit: 200)
         }
         let expected = (1...20).reversed().flatMap { ["Text \($0)", "Crossing \($0).txt"] }
         try check(clips.clips.map(\.title) == expected, "Files and texts copied in quick succession keep their order")

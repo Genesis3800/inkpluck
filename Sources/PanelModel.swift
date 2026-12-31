@@ -115,6 +115,12 @@ final class PanelModel {
     /// The app connects these to the clipboard window's list.
     @ObservationIgnored var captureClip: (NSPasteboard) -> ClipCapture? = { _ in nil }
     @ObservationIgnored var onClip: (ClipCapture, CopySource?) -> Void = { _, _ in }
+    /// The date of the newest text, link, colour or file. The list mixes them with the pictures by date, so a picture copied now
+    /// goes above it too. The app connects this to the list as well.
+    @ObservationIgnored var newestClipDate: () -> Date? = { nil }
+    /// When a text, link, colour or file copied now goes in the list: at the top, also above pictures that carry later dates, as
+    /// after the clock was set back. Its own store puts it above the other texts.
+    var dateForNewClip: Date { HistoryStore.date(Date(), onTopOf: historyEntries.map(\.date).max()) }
     /// Where a copy made now would come from.
     @ObservationIgnored var currentSource: () -> CopySource? = { nil }
     /// Whether the app in front is one whose copies are never saved.
@@ -149,6 +155,7 @@ final class PanelModel {
 
     func startHistory() {
         history?.start(captureClip: { [weak self] in self?.captureClip($0) }, onClip: { [weak self] in self?.onClip($0, $1) },
+                       newestClip: { [weak self] in self?.newestClipDate() },
                        currentSource: { [weak self] in self?.currentSource() },
                        isExcluded: { [weak self] in self?.isExcluded() ?? false },
                        noticedCopies: noticedCopies) { [weak self] in self?.historyChanged?() }
