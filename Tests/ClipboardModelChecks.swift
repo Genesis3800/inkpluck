@@ -165,6 +165,7 @@ enum ClipboardModelChecks {
         let parts: [(String, (URL) async throws -> Void)] = [
             ("opening", checkOpening), ("arrivals", checkArrivals), ("pointing", checkPointing), ("holding", checkHolding),
             ("cells", checkCells), ("escape", checkEscape), ("arrows", checkArrows), ("space", checkSpaceAtFirst), ("return", checkReturn),
+            ("picture-keys", checkKeysInPicture),
             ("numbers", checkNumbers), ("order", checkOrder), ("pins", checkPins), ("deleting", checkDeleting),
             ("later-dates", checkLaterDates),
             ("captions", checkDeletedCaption), ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
@@ -636,6 +637,54 @@ enum ClipboardModelChecks {
         _ = model.press(.enter)
         try await stage.settle()
         try check(model.copied == .row(quay), "After typing, Return copies the first result, not words selected before")
+        await stage.finish()
+    }
+
+    /// Keys pressed in a picture that the pane shows because the pointer rested on its row, while another row is chosen.
+    private static func checkKeysInPicture(_ root: URL) async throws {
+        let stage = try await Stage(root, pictures: 2)
+        let model = stage.model, older = stage.pictures.ids[0], newer = stage.pictures.ids[1]
+        stage.preferences.startsWithNewestPicture = false
+        // The pointer rests on the older picture's row, and Tab moves the keyboard into the picture.
+        func enterOlder() async throws {
+            stage.point(at: older)
+            try await stage.pass(0.7)
+            try await waitUntil("the older picture") { model.shown == older && stage.reader.activeHistoryID == older }
+            guard !model.isHeld, model.press(.tab), model.readerHasKeyboard else { throw CheckFailure("The picture has no keyboard.") }
+        }
+        try await stage.open()
+        model.query = "indexed"
+        try await waitUntil("both pictures found") { !model.isLookingUp && model.results.count == 2 }
+        try await enterOlder()
+        try check(model.chosen == newer && model.subjectPicture?.id == older,
+                  "With the keyboard in a result that pointing opened, ⌘S saves that picture, not the first result")
+        try check(model.press(.delete) && model.deleted?.id == older, "⌥⌫ deletes that picture")
+        model.undoDelete()
+        try await enterOlder()
+        _ = model.press(.pin)
+        try await waitUntil("the pin") { !model.pinnedItems.isEmpty }
+        try check(model.pinnedItems.map(\.id) == [older], "⌥P pins it")
+        _ = model.press(.pin)
+        try await waitUntil("no pin") { model.pinnedItems.isEmpty }
+        model.closed()
+
+        try await stage.open()
+        _ = model.press(.down)
+        try await enterOlder()
+        try check(model.chosen == newer && model.press(.delete) && model.deleted?.id == older,
+                  "Without a search, ⌥⌫ there deletes that picture, not the row chosen with the arrow keys")
+        model.undoDelete()
+        try await enterOlder()
+        stage.board.clearContents()
+        _ = model.press(.copy)
+        try await waitUntil("the copy") { model.copied != nil }
+        try check(model.copied == .shown && stage.board.data(forType: .png) != nil && model.isOpen,
+                  "With nothing selected in it, ⌘C copies that picture and the window stays open")
+        _ = model.press(.enter)
+        try await waitUntil("the copy after Return") { model.copied != .shown }
+        try check(model.copied == .row(older), "Return copies that picture too")
+        try await stage.pass(0.05)
+        try check(stage.closings == 1 && !model.isOpen, "Then the window closes")
         await stage.finish()
     }
 

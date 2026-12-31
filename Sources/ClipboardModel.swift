@@ -610,8 +610,12 @@ final class ClipboardModel {
         return reader.activeHistoryID == shown
     }
 
-    /// The item that keys act on: the chosen row, or else the one in the pane.
-    private var subject: UUID? { chosen ?? (isSearching && !isHeld ? nil : item(shown)?.id) }
+    /// The item that keys act on: the chosen row, or else the one in the pane. While the keyboard is in the picture, the one
+    /// in the pane, as no row looks chosen then.
+    private var subject: UUID? {
+        if readerHasKeyboard, let shown = item(shown)?.id { return shown }
+        return chosen ?? (isSearching && !isHeld ? nil : item(shown)?.id)
+    }
     private var rowUnderPointer: UUID? { pointerMoved ? item(pointed)?.id : nil }
 
     /// The arrow keys go on from the chosen row, or from the one in the pane.
