@@ -77,7 +77,8 @@ enum DocumentReader {
     static let smallestText: Float = 0.015
 
     /// Reads one image as the app does, without its Live Text backup. An empty result is read once more at 88% of the
-    /// picture's size, which brings back most lines that a badly prepared reader loses.
+    /// picture's size, which brings back most lines that a badly prepared reader loses, and then on white if the picture
+    /// can be seen through.
     @concurrent
     static func read(_ image: CGImage, fonts: LetterFonts = .installed) async throws -> TextReading {
         try await read(image, fonts: fonts, piece: readWhole)
@@ -91,10 +92,18 @@ enum DocumentReader {
         let reading = try await readPieces(image, fonts: fonts, piece: piece)
         guard reading.lines.isEmpty else { return reading }
         let width = Int((CGFloat(image.width) * 0.88).rounded()), height = Int((CGFloat(image.height) * 0.88).rounded())
-        guard width > 8, height > 8, let smaller = image.resized(width: width, height: height) else { return reading }
+        if width > 8, height > 8, let smaller = image.resized(width: width, height: height) {
+            try Task.checkCancellation()
+            let retried = try await readPieces(smaller, fonts: fonts, piece: piece)
+            if !retried.lines.isEmpty { return retried.resized(to: reading.size) }
+        }
+        // The readers see a transparent background as black, so black text on it is lost. Such a picture is read once more,
+        // drawn onto white. Only this copy is changed: the saved picture keeps its transparency. A QR code alone gives a link
+        // without lines.
+        guard let paper = image.drawnOnWhite() else { return reading }
         try Task.checkCancellation()
-        let retried = try await readPieces(smaller, fonts: fonts, piece: piece)
-        return retried.lines.isEmpty ? reading : retried.resized(to: reading.size)
+        let again = try await read(paper, fonts: fonts, piece: piece)
+        return again.lines.isEmpty && again.links.isEmpty ? reading : again
     }
 
     // MARK: Strips
@@ -493,5 +502,34 @@ extension CGImage {
         context.interpolationQuality = .high
         context.draw(self, in: CGRect(x: 0, y: 0, width: width, height: height))
         return context.makeImage()
+    }
+
+    /// Whether any pixel can be seen through.
+    var hasSeeThroughPixels: Bool {
+        switch alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return false
+        default: break
+        }
+        let width = width, height = height
+        var alpha = [UInt8](repeating: 0, count: width * height)
+        return alpha.withUnsafeMutableBytes { raw in
+            guard let mask = CGContext(data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue)
+            else { return false }
+            mask.draw(self, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return raw.contains { $0 < 255 }
+        }
+    }
+
+    /// A copy drawn onto white for the readers, or nil if no pixel can be seen through.
+    func drawnOnWhite() -> CGImage? {
+        guard hasSeeThroughPixels, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let paper = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        let all = CGRect(x: 0, y: 0, width: width, height: height)
+        paper.setFillColor(CGColor(gray: 1, alpha: 1))
+        paper.fill(all)
+        paper.draw(self, in: all)
+        return paper.makeImage()
     }
 }

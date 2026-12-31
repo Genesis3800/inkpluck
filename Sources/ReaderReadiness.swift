@@ -116,7 +116,10 @@ enum LiveTextReader {
     @concurrent
     static func read(_ pixels: CGImage) async throws -> String {
         try Task.checkCancellation()
-        return try await ImageAnalyzer().analyze(pixels, orientation: .up, configuration: .init(.text)).transcript
+        let text = try await ImageAnalyzer().analyze(pixels, orientation: .up, configuration: .init(.text)).transcript
+        // As the document reader does, a picture that can be seen through and shows no text is read once more on white.
+        guard text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let paper = pixels.drawnOnWhite() else { return text }
+        return try await read(paper)
     }
 }
 

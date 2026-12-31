@@ -22,6 +22,7 @@ enum ReaderPipelineChecks {
         try await checking(checkLongPage)
         try await checking { try await checkFailingStrip(checkCuts()) }
         try await checking(checkSecondTry)
+        try await checking(checkSeeThrough)
         try await checking { try await checkMissingFonts(checkScripts()) }
         try await checking(checkSavedReading)
         try await checking(checkRowOnCut)
@@ -418,6 +419,104 @@ enum ReaderPipelineChecks {
         try check(compared >= lines.count + 1 && across <= 4 && down <= 10 && tableShift <= 12,
                   String(format: "Its letters are within 4 pixels across (%.1f) and 10 down (%.1f) of a full-size reading's, its table within 12 (%.1f)",
                          across, down, tableShift))
+    }
+
+    // MARK: A see-through background
+
+    /// The pictures that the replaced piece reader was asked to read, in order.
+    private final class PictureLog: Sendable {
+        private let pictures = Mutex<[CGImage]>([])
+
+        func record(_ picture: CGImage) { pictures.withLock { $0.append(picture) } }
+        var sizes: [CGSize] { pictures.withLock { $0 }.map { CGSize(width: $0.width, height: $0.height) } }
+        var seeThrough: [Bool] { pictures.withLock { $0 }.map(ReaderPipelineChecks.seesThrough) }
+    }
+
+    /// The readers see a transparent background as black. Black letters and a black QR code on it are read from a copy drawn
+    /// onto white, by both readers. A picture that reads as it is isn't read again.
+    private static func checkSeeThrough() async throws {
+        let sheet = try Sheet(width: 1400, height: 760, background: .clear)
+        let font = NSFont.systemFont(ofSize: 40)
+        let lines = ["Please water the tomatoes at noon", "The orchard opens in early spring"]
+        let inks = lines.enumerated().map { sheet.ink(in: sheet.text($1, x: 90, top: 70 + CGFloat($0) * 120, font: font)) }
+        let address = "https://example.com/seeds"
+        try drawSeeThroughCode(address, on: sheet, at: CGPoint(x: 900, y: 330))
+        let image = try await sheet.decoded()
+        try check(seesThrough(image), "A picture with a transparent background keeps it through the import")
+        let reading = try await DocumentReader.read(image)
+        let read = lines.map { line in reading.lines.first { $0.text == line } }
+        try check(read.allSatisfy { $0 != nil } && reading.links.map(\.url.absoluteString) == [address],
+                  "Black letters and a black QR code on a transparent background are read" +
+                  (read.allSatisfy { $0 != nil } ? "" : ", not \(reading.lines.map(\.text))"))
+        var placed = true
+        for (line, ink) in zip(read, inks) {
+            guard let line else { placed = false; continue }
+            let letters = zip(line.text, line.boxes).filter { !$0.0.isWhitespace }.map(\.1)
+            let reach = ink.insetBy(dx: -4, dy: -4)
+            placed = placed && letters.allSatisfy { !$0.isNull && reach.contains(CGPoint(x: $0.midX, y: $0.midY)) } &&
+                abs((letters.first?.minX ?? .infinity) - ink.minX) <= 6 && abs((letters.last?.maxX ?? .infinity) - ink.maxX) <= 6
+        }
+        try check(placed, "Their letters lie on their ink, so they can be selected")
+        let live = try await LiveTextReader.read(image)
+        try check(lines.allSatisfy(live.contains), "Live Text reads them too")
+        let alone = try Sheet(width: 700, height: 700, background: .clear)
+        try drawSeeThroughCode(address, on: alone, at: CGPoint(x: 150, y: 150))
+        let code = try await DocumentReader.read(try await alone.decoded())
+        try check(code.lines.isEmpty && code.links.map(\.url.absoluteString) == [address],
+                  "A black QR code alone on a transparent background, with no text, gives its link too" +
+                  (code.links.isEmpty ? ", but none was found" : ""))
+
+        let light = try Sheet(width: 1400, height: 300, background: .clear)
+        light.text(lines[0], x: 90, top: 70, font: font, color: .white)
+        let lightImage = try await light.decoded()
+        let asked = PictureLog()
+        let lightReading = try await DocumentReader.read(lightImage, fonts: .installed) { picture, fonts in
+            asked.record(picture)
+            return try await DocumentReader.readWhole(picture, fonts: fonts)
+        }
+        try check(lightReading.lines.map(\.text) == [lines[0]] && asked.sizes.count == 1,
+                  "White letters on a transparent background are read as they are, once")
+
+        let empty = PictureLog()
+        _ = try await DocumentReader.read(image, fonts: .installed) { picture, _ in
+            empty.record(picture)
+            return DocumentReader.Piece(transcript: "", lines: [], tables: [], codes: [])
+        }
+        let full = CGSize(width: image.width, height: image.height)
+        let smaller = CGSize(width: (full.width * 0.88).rounded(), height: (full.height * 0.88).rounded())
+        try check(empty.sizes == [full, smaller, full, smaller] && empty.seeThrough == [true, true, false, false],
+                  "A see-through picture that reads empty is read once more drawn onto white, at both sizes" +
+                  (empty.sizes.count == 4 ? "" : ", not \(empty.sizes)"))
+    }
+
+    /// Whether any pixel of `image` can be seen through, judged here rather than by the app.
+    nonisolated private static func seesThrough(_ image: CGImage) -> Bool {
+        let width = image.width, height = image.height
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue), let data = context.data else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let bytes = UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: width * height * 4)
+        return stride(from: 3, to: bytes.count, by: 4).contains { bytes[$0] < 255 }
+    }
+
+    /// A black QR code whose light parts can be seen through, 14 pixels a module, with its top left at `origin`.
+    private static func drawSeeThroughCode(_ payload: String, on sheet: Sheet, at origin: CGPoint) throws {
+        let code = try qrCode(payload)
+        let side = code.width
+        var modules = [UInt8](repeating: 0, count: side * side)
+        let drawn = modules.withUnsafeMutableBytes { raw -> Bool in
+            guard let grey = CGContext(data: raw.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
+                                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            grey.draw(code, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        guard drawn else { throw CheckFailure("Could not read the QR code's modules.") }
+        for row in 0..<side {
+            for column in 0..<side where modules[row * side + column] < 128 {
+                sheet.fill(CGRect(x: origin.x + CGFloat(column * 14), y: origin.y + CGFloat(row * 14), width: 14, height: 14), .black)
+            }
+        }
     }
 
     // MARK: Scripts that can't be dragged
@@ -837,7 +936,8 @@ enum ReaderPipelineChecks {
             }
         }
 
-        /// The smallest box around the dark pixels in `region`, or with `blue`, around the clearly blue ones.
+        /// The smallest box around the dark pixels in `region`, or with `blue`, around the clearly blue ones. Pixels that can be
+        /// seen through are never ink.
         func ink(in region: CGRect, blue: Bool = false) -> CGRect {
             guard let data = bitmap.bitmapData else { return .null }
             let row = bitmap.bytesPerRow, step = bitmap.bitsPerPixel / 8
@@ -849,7 +949,7 @@ enum ReaderPipelineChecks {
                     for x in x0..<x1 {
                         let pixel = data + y * row + x * step
                         let red = Int(pixel[0]), green = Int(pixel[1]), blueness = Int(pixel[2])
-                        guard blue ? blueness - red > 60 && blueness - green > 60 : min(red, green, blueness) < 150 else { continue }
+                        guard pixel[3] > 127, blue ? blueness - red > 60 && blueness - green > 60 : min(red, green, blueness) < 150 else { continue }
                         left = min(left, x)
                         right = max(right, x)
                         top = min(top, y)

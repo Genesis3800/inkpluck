@@ -16,6 +16,72 @@ enum HistoryFlowChecks {
         try await checkEvictedEditor(directory: directory.appending(path: "evicted"))
         try await checkDeleting(directory: directory.appending(path: "delete"))
         try await checkCaptureFormats(directory: directory.appending(path: "formats"))
+        try await checkSeeThroughReadAgain(directory: directory.appending(path: "see-through"))
+    }
+
+    /// Earlier builds saved an empty reading for black text on a see-through background. Opening such a picture reads it
+    /// again, once in each launch, and leaves the saved picture as it was. A QR code alone is read again only once.
+    private static func checkSeeThroughReadAgain(directory: URL) async throws {
+        let store = HistoryStore(directory: directory)
+        let address = "https://example.com/seeds"
+        var ids: [UUID] = []
+        for png in [try screenshot("AMBER HARBOR", background: .clear), try screenshot("", background: .clear), try seeThroughCode(address)] {
+            let pixels = try await ImageImport.decode(.bytes(png))
+            guard let entry = try await store.insert(pixels) else { throw CheckFailure("Could not seed a see-through picture.") }
+            // As an earlier build saved them.
+            _ = try store.saveNormalizedTranscript("", for: entry.id, replacing: true)
+            _ = try store.saveReading(.empty(size: CGSize(width: pixels.width, height: pixels.height)), for: entry.id)
+            ids.append(entry.id)
+        }
+        let (harbor, blank, code) = (ids[0], ids[1], ids[2])
+        let original = try store.original(harbor)
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let documents = Counter()
+        var readers = TextReaders.system
+        readers.document = { pixels in
+            documents.add()
+            return try await ReadingTurns.shared.run { try await DocumentReader.read(pixels) }
+        }
+        let model = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), readers: readers)
+        model.startHistory()
+        try await waitUntil("seeded history") { Set(model.historyEntries.map(\.id)) == Set(ids) }
+        func show(_ id: UUID) async throws {
+            model.selectHistory(id)
+            try await waitUntil("opened picture", timeout: .seconds(120)) { model.activeHistoryID == id && model.result?.document != nil }
+        }
+        try await show(harbor)
+        try check(model.result?.analysis.transcript.contains("AMBER HARBOR") == true && model.result?.fragmentMap != nil && documents.count == 1,
+                  "A see-through picture that an earlier build saved with an empty reading is read again when it is opened")
+        try await waitUntil("new reading saved") {
+            if case .reading(let reading)? = try? store.savedReading(for: harbor) { return !reading.lines.isEmpty }
+            return false
+        }
+        try await waitUntil("search row") { (try? store.searchTranscriptIDs(TranscriptIndex.normalize("harbor")))?.contains(harbor) == true }
+        let kept = try await store.image(for: harbor)
+        try check(try store.original(harbor) == original && seesThrough(kept),
+                  "Its new reading is saved and found by search, and the saved picture keeps its transparency")
+        try await show(blank)
+        try check(documents.count == 2 && model.result?.analysis.transcript.isEmpty == true, "A see-through picture without text is read again too")
+        try await show(harbor)
+        try await show(blank)
+        try check(documents.count == 2, "Each is read again only once in a launch")
+        try await show(code)
+        try check(documents.count == 3 && model.result?.links.map(\.url.absoluteString) == [address],
+                  "A see-through picture of a black QR code alone is read again too, and then gives its link")
+        try await waitUntil("its reading saved") {
+            if case .reading(let reading)? = try? store.savedReading(for: code) { return !reading.links.isEmpty }
+            return false
+        }
+        await model.finishHistory()
+        let relaunched = PanelModel(pasteboard: board, historyStore: HistoryStore(directory: directory), readers: readers)
+        relaunched.startHistory()
+        try await waitUntil("the history after a relaunch") { Set(relaunched.historyEntries.map(\.id)) == Set(ids) }
+        relaunched.selectHistory(code)
+        try await waitUntil("opened code", timeout: .seconds(120)) { relaunched.activeHistoryID == code && relaunched.result?.document != nil }
+        try check(documents.count == 3 && relaunched.result?.links.map(\.url.absoluteString) == [address],
+                  "In the next launch it opens with its link, without being read again")
+        await relaunched.finishHistory()
     }
 
     /// Only common picture formats are read automatically, from the copied bytes and from copied files alike.
@@ -546,6 +612,17 @@ enum HistoryFlowChecks {
         await reader.finishHistory()
     }
 
+    /// Whether any pixel of `image` can be seen through, judged here rather than by the app.
+    private static func seesThrough(_ image: CGImage) -> Bool {
+        let width = image.width, height = image.height
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue), let data = context.data else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let bytes = UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: width * height * 4)
+        return stride(from: 3, to: bytes.count, by: 4).contains { bytes[$0] < 255 }
+    }
+
     private static func selectFirstWord(in model: PanelModel) throws {
         guard let map = model.result?.fragmentMap, let box = map.firstTextBounds,
               let word = map.word(at: CGPoint(x: box.minX + 12, y: box.midY)) else { throw CheckFailure("No word to select.") }
@@ -584,7 +661,7 @@ enum HistoryFlowChecks {
         }
     }
 
-    private static func screenshot(_ text: String, size: CGFloat = 48) throws -> Data {
+    private static func screenshot(_ text: String, size: CGFloat = 48, background: NSColor = .white) throws -> Data {
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 200, bitsPerSample: 8,
                                             samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
                                             bytesPerRow: 0, bitsPerPixel: 0),
@@ -592,12 +669,39 @@ enum HistoryFlowChecks {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSGraphicsContext.current = context
-        NSColor.white.setFill()
+        background.setFill()
         NSRect(x: 0, y: 0, width: 640, height: 200).fill()
         (text as NSString).draw(at: NSPoint(x: 40, y: 70), withAttributes: [
             .font: NSFont.systemFont(ofSize: size, weight: .medium), .foregroundColor: NSColor.black
         ])
         guard let png = bitmap.representation(using: .png, properties: [:]) else { throw CheckFailure("Could not encode a screenshot.") }
+        return png
+    }
+
+    /// A black QR code with nothing else on a transparent background, as a PNG. Only its dark modules are drawn.
+    private static func seeThroughCode(_ address: String) throws -> Data {
+        guard let output = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data(address.utf8)])?.outputImage,
+              let code = CIContext().createCGImage(output, from: output.extent) else { throw CheckFailure("Could not make a QR code.") }
+        let side = code.width, module = 14, size = side * module + 200
+        var modules = [UInt8](repeating: 255, count: side * side)
+        let read = modules.withUnsafeMutableBytes { raw -> Bool in
+            guard let grey = CGContext(data: raw.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
+                                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            grey.draw(code, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        guard read, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw CheckFailure("Could not draw a QR code.") }
+        context.setFillColor(CGColor(gray: 0, alpha: 1))
+        // The first row in memory is the top one, and the context counts from the bottom.
+        for row in 0..<side {
+            for column in 0..<side where modules[row * side + column] < 128 {
+                context.fill(CGRect(x: 100 + column * module, y: 100 + (side - 1 - row) * module, width: module, height: module))
+            }
+        }
+        guard let picture = context.makeImage(), let png = NSBitmapImageRep(cgImage: picture).representation(using: .png, properties: [:])
+        else { throw CheckFailure("Could not encode a QR code.") }
         return png
     }
 

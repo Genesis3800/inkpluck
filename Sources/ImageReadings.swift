@@ -165,6 +165,17 @@ final class ImageReadings {
         return nil
     }
 
+    /// The saved reading of an image someone opens. Earlier builds saved an empty reading for black text on a see-through
+    /// background, which they saw as black on black. Such a picture is read again, once in each launch. A reading with a
+    /// link, as from a QR code alone, isn't empty.
+    func saved(_ id: UUID, opening pixels: CGImage) async -> TextReading? {
+        guard let reading = await saved(id) else { return nil }
+        guard reading.lines.isEmpty, reading.links.isEmpty, !savedIDs.contains(id), await Self.isSeeThrough(pixels) else { return reading }
+        return nil
+    }
+
+    @concurrent private static func isSeeThrough(_ pixels: CGImage) async -> Bool { pixels.hasSeeThroughPixels }
+
     /// A save already in flight goes first. The recovery can change only the matching table layout.
     func saveRecoveredTables(_ tables: [DocumentTable], replacing original: [DocumentTable], for id: UUID) async -> Bool {
         let store = store

@@ -1015,7 +1015,7 @@ final class PanelModel {
             do {
                 let pixels = try await history.image(for: id)
                 let pixelsPerPoint = await history.pixelsPerPoint(for: id)
-                let saved = await history.readings.saved(id)
+                let saved = await history.readings.saved(id, opening: pixels)
                 try Task.checkCancellation()
                 switchTo(id, pixels: pixels, pixelsPerPoint: pixelsPerPoint, saved: saved, from: history)
             } catch {
