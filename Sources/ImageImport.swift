@@ -33,6 +33,9 @@ enum ImageImport {
     /// The only formats read without the user asking. Other ImageIO parsers, such as camera RAW, never see a copied file.
     private static let allowedTypes: Set<String> = Set([UTType.png, .tiff, .jpeg, .heic, .heif, .gif, .webP, .bmp].map(\.identifier))
         .union(["public.avif"])
+    /// ImageIO reads these whole before it makes them smaller, at about 10 bytes a pixel: a GIF of 196 million pixels took 1.7 GB
+    /// for a moment. So they are held to 40 million pixels, about half a gigabyte. The others stay under 220 MB at any size.
+    private static let readWhole: Set<String> = Set([UTType.gif, .webP, .bmp].map(\.identifier))
 
     /// An exact match. A type that only conforms to one of these, such as a camera RAW format, is not allowed.
     private static func isImage(_ identifier: String) -> Bool {
@@ -172,7 +175,7 @@ enum ImageImport {
               let height = properties[kCGImagePropertyPixelHeight] as? Double,
               width > 0, height > 0 else { throw Failure.invalidImage }
         let area = width * height
-        guard area <= 200_000_000 else { throw Failure.tooLarge }
+        guard area <= (readWhole.contains(type as String) ? 40_000_000 : 200_000_000) else { throw Failure.tooLarge }
         let edge = max(width, height)
         let scale = min(1, 5120 / edge, sqrt(16_000_000 / area))
         let options: [CFString: Any] = [

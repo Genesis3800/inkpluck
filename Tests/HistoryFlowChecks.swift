@@ -48,6 +48,32 @@ enum HistoryFlowChecks {
         try check(refused,
                   "Photoshop, TGA, JPEG 2000 and OpenEXR content is never decoded, also from a file named .png")
 
+        // ImageIO reads a GIF, WebP or BMP whole before it makes it smaller.
+        let side = 6400
+        guard let canvas = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let wide = canvas.makeImage() else { throw CheckFailure("Could not draw a large picture.") }
+        func encodedLarge(_ type: String) throws -> Data {
+            let data = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(data, type as CFString, 1, nil) else {
+                throw CheckFailure("No \(type) encoder.")
+            }
+            CGImageDestinationAddImage(destination, wide, nil)
+            guard CGImageDestinationFinalize(destination) else { throw CheckFailure("Could not encode \(type).") }
+            return data as Data
+        }
+        func failure(_ data: Data) async -> ImageImport.Failure? {
+            do { _ = try await ImageImport.decode(.bytes(data)) } catch { return error as? ImageImport.Failure }
+            return nil
+        }
+        var failures: [ImageImport.Failure?] = []
+        for data in [try encodedLarge("com.compuserve.gif"), webP(side: side), try encodedLarge("com.microsoft.bmp")] {
+            failures.append(await failure(data))
+        }
+        try check(failures == [.tooLarge, .tooLarge, .tooLarge],
+                  "A GIF, WebP or BMP of more than 40 million pixels is refused as too large before it is read")
+        try check(await failure(try encodedLarge("public.png")) == nil, "A PNG of that size is still read")
+
         let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         func inputs() -> [ImageImport.Input] { ImageImport.historyInputs(from: board, limit: 5).inputs }
@@ -103,6 +129,26 @@ enum HistoryFlowChecks {
                 try check(bytes(found) == png, "A copy whose image is provided on request is read")
             }
         }
+    }
+
+    /// A lossless WebP of one grey, as ImageIO can't write WebP. Each colour has a code of one symbol, so the pixels take no bits.
+    /// ImageIO refuses a file that is far smaller than its pixels, so the rest is padding.
+    private static func webP(side: Int) -> Data {
+        var stream: [UInt8] = [0x2F], bits: UInt64 = 0, count: UInt64 = 0
+        func put(_ value: Int, _ width: UInt64) {
+            bits |= UInt64(value) << count
+            count += width
+            while count >= 8 { stream.append(UInt8(bits & 0xFF)); bits >>= 8; count -= 8 }
+        }
+        put(side - 1, 14); put(side - 1, 14); put(0, 4) // no alpha, version 0
+        put(0, 3) // no transform, colour cache or meta codes
+        for symbol in [128, 128, 128, 255] { put(1, 1); put(0, 1); put(1, 1); put(symbol, 8) } // green, red, blue, alpha
+        put(1, 1); put(0, 3) // distance 0
+        stream.append(UInt8(bits & 0xFF))
+        stream += [UInt8](repeating: 0, count: side * side / 4096)
+        if stream.count % 2 == 1 { stream.append(0) }
+        func le32(_ value: Int) -> [UInt8] { (0..<4).map { UInt8((value >> (8 * $0)) & 0xFF) } }
+        return Data(Array("RIFF".utf8) + le32(12 + stream.count) + Array("WEBPVP8L".utf8) + le32(stream.count) + stream)
     }
 
     /// Provides an image when asked. A password manager may mark the same copy concealed only then.
