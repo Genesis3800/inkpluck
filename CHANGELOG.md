@@ -9,6 +9,17 @@ bullet points. Scripts/release refuses to release a version without its section.
 # What’s New
 Every Inkpluck release, newest first.
 
+## 2.1.0 · Faster and safer
+
+- Passwords copied from the Passwords menu bar item are no longer saved.
+- Moving through the list is up to 3× faster.
+- Reading a 5K screenshot takes 20% less memory.
+- You can keep up to 1,000 pictures (was 499).
+- Fixes 31 other bugs, including rare freezes and crashes.
+- New since 1.0.0: Inkpluck saves everything you copy, not only pictures.
+
+---
+
 ## 2.0.0 · One window for everything you copy
 
 - Inkpluck now saves everything you copy, not only pictures: text, links, colours and files too, also from an iPhone or iPad that shares its clipboard with your Mac. It all stays on your Mac.
