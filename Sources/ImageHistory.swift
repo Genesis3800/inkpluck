@@ -33,6 +33,8 @@ final class ImageHistory {
 
     private let store: HistoryStore
     private let pasteboard: NSPasteboard
+    /// Where the last copy noticed while Inkpluck runs is kept for the next launch.
+    @ObservationIgnored private var noticedCopies: UserDefaults?
     @ObservationIgnored private var monitor: ClipboardMonitor?
     @ObservationIgnored private var writer: Task<Void, Never>?
     @ObservationIgnored private var displayUpdates: Task<Void, Never>?
@@ -110,9 +112,10 @@ final class ImageHistory {
 
     func start(captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
                onClip: @escaping (ClipCapture, CopySource?) -> Void = { _, _ in }, currentSource: @escaping () -> CopySource? = { nil },
-               isExcluded: @escaping () -> Bool = { false },
+               isExcluded: @escaping () -> Bool = { false }, noticedCopies: UserDefaults? = nil,
                entriesChanged: @escaping () -> Void) {
         guard writer == nil else { return }
+        self.noticedCopies = noticedCopies
         // The clipboard counts from the start again after logging in, so a later copy could get the number of an old one.
         if let ignored = try? store.settings().ignoredClipboard, ignored != HistoryClipboardVersion(pasteboard) { try? store.ignore(nil) }
         let (stream, input) = AsyncStream<Command>.makeStream()
@@ -262,9 +265,16 @@ final class ImageHistory {
             }
         }
         let launchVersion = pasteboard.changeCount
+        // Nobody knows which app a picture copied while no Inkpluck ran came from, as for a text. One that was noticed before is
+        // saved, such as picture files still waiting at quit or a picture copied while an update was installed.
+        let lastNoticed = noticedCopy
+        let sawLaunchCopy = lastNoticed == HistoryClipboardVersion(pasteboard, version: launchVersion)
+        // After logging in again the clipboard counts from the start, so an old number could match a later copy.
+        if lastNoticed != nil, !sawLaunchCopy { noticedCopy = nil }
         var lastVersion: Int?
         var lastDate = Date.distantPast
         let watcher = ClipboardMonitor(pasteboard: pasteboard, onImage: { [pasteboard] version, data, source, noticed in
+            if version == launchVersion, !sawLaunchCopy { return }
             var date = Date()
             if version == lastVersion, date <= lastDate {
                 date = Date(timeIntervalSinceReferenceDate: lastDate.timeIntervalSinceReferenceDate.nextUp)
@@ -274,7 +284,9 @@ final class ImageHistory {
             let stamp = HistoryClipboardVersion(pasteboard, version: version)
             input.yield(.capture(Capture(input: data, version: stamp, date: date, noticed: noticed,
                                          promoteExisting: version != launchVersion, source: source, submittedAt: .now)))
-        }, onCopy: { [weak self] skipped in
+        }, onCopy: { [weak self, pasteboard] skipped in
+            // None of its pictures is saved, so none was skipped either.
+            if pasteboard.changeCount == launchVersion, !sawLaunchCopy { return }
             self?.skippedFromLastCopy = skipped
         }, onAccessChange: { [weak self] access in self?.access = access },
            captureClip: {
@@ -284,6 +296,8 @@ final class ImageHistory {
             if store.accepts(HistoryClipboardVersion(pasteboard, version: version), noticedAt: noticed) { onClip(clip, source) }
         }, onExcluded: { [pasteboard] version in
             input.yield(.ignore(HistoryClipboardVersion(pasteboard, version: version)))
+        }, onNoticed: { [weak self, pasteboard] version in
+            self?.noticedCopy = HistoryClipboardVersion(pasteboard, version: version)
         }, currentSource: currentSource, isExcluded: isExcluded)
         // Read the small preference record before the monitor's first synchronous check.
         // This also permits a launch immediately followed by Quit to flush a new clipboard image.
@@ -302,6 +316,25 @@ final class ImageHistory {
         watcher.start()
         // macOS may still have to prepare the document reader, which takes most of a minute the first time.
         readings.readiness.start()
+    }
+
+    /// Without preferences to keep it in, the last copy noticed on each clipboard is kept as long as the process runs.
+    private static var noticedInThisProcess: [String: Data] = [:]
+
+    /// The last copy noticed while Inkpluck ran, in the form the settings keep an ignored copy in.
+    private var noticedCopy: HistoryClipboardVersion? {
+        get {
+            let saved = noticedCopies.map { $0.data(forKey: "noticedClipboard") } ?? Self.noticedInThisProcess[pasteboard.name.rawValue]
+            return saved.flatMap { try? JSONDecoder().decode(HistoryClipboardVersion.self, from: $0) }
+        }
+        set {
+            let saved = newValue.flatMap { try? JSONEncoder().encode($0) }
+            if let noticedCopies {
+                noticedCopies.set(saved, forKey: "noticedClipboard")
+            } else {
+                Self.noticedInThisProcess[pasteboard.name.rawValue] = saved
+            }
+        }
     }
 
     private func reportUnavailable(_ error: any Error, doing task: String) {

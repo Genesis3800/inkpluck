@@ -22,6 +22,8 @@ final class ClipboardMonitor {
     private let onClip: (ClipCapture, CopySource?, _ version: Int, _ noticed: Date) -> Void
     /// A copy from an excluded app, which the next launch mustn't save either.
     private let onExcluded: (Int) -> Void
+    /// Any other copy made while Inkpluck runs. The next launch may save its pictures.
+    private let onNoticed: (Int) -> Void
     /// Where a copy made now would come from. macOS doesn't tell which app copied something.
     private let currentSource: () -> CopySource?
     /// Whether the app in front is one whose copies are never saved. That also counts while Inkpluck's window is open over it.
@@ -53,6 +55,7 @@ final class ClipboardMonitor {
         captureClip: @escaping (NSPasteboard) -> ClipCapture? = { _ in nil },
         onClip: @escaping (ClipCapture, CopySource?, _ version: Int, _ noticed: Date) -> Void = { _, _, _, _ in },
         onExcluded: @escaping (Int) -> Void = { _ in },
+        onNoticed: @escaping (Int) -> Void = { _ in },
         currentSource: @escaping () -> CopySource? = { nil },
         isExcluded: @escaping () -> Bool = { false }
     ) {
@@ -63,6 +66,7 @@ final class ClipboardMonitor {
         self.captureClip = captureClip
         self.onClip = onClip
         self.onExcluded = onExcluded
+        self.onNoticed = onNoticed
         self.currentSource = currentSource
         self.isExcluded = isExcluded
     }
@@ -94,6 +98,7 @@ final class ClipboardMonitor {
         if version != seenVersion {
             // Nobody knows where a copy from before the launch was made.
             source = seenVersion == nil ? nil : lastSource ?? currentSource
+            if seenVersion != nil, !isExcluded, !wasExcluded { onNoticed(version) }
             seenVersion = version
             noticed = .now
             // The app that copied is in front now, or it was at the last check. It may not be once the copy can be read.

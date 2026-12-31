@@ -119,6 +119,9 @@ final class PanelModel {
     @ObservationIgnored var currentSource: () -> CopySource? = { nil }
     /// Whether the app in front is one whose copies are never saved.
     @ObservationIgnored var isExcluded: () -> Bool = { false }
+    /// Where the last copy noticed while Inkpluck runs is kept. The next launch saves a picture that is still on the clipboard only
+    /// if it is that copy. The app keeps it in its preferences; without them it lasts as long as the process.
+    @ObservationIgnored var noticedCopies: UserDefaults?
     /// Counts the user's own selections and edits, so the window can tell them from a saved selection that came back.
     private(set) var workCount = 0
 
@@ -147,7 +150,8 @@ final class PanelModel {
     func startHistory() {
         history?.start(captureClip: { [weak self] in self?.captureClip($0) }, onClip: { [weak self] in self?.onClip($0, $1) },
                        currentSource: { [weak self] in self?.currentSource() },
-                       isExcluded: { [weak self] in self?.isExcluded() ?? false }) { [weak self] in self?.historyChanged?() }
+                       isExcluded: { [weak self] in self?.isExcluded() ?? false },
+                       noticedCopies: noticedCopies) { [weak self] in self?.historyChanged?() }
     }
 
     func finishHistory() async { await history?.finish() }

@@ -22,6 +22,7 @@ enum PinChecks {
         try checkSources()
         try await checkSavedSources(directory.appending(path: "sources"))
         try await checkPausesAndRestarts(directory.appending(path: "collect"))
+        try await checkPicturesBeforeLaunch(directory.appending(path: "before-launch"))
         try await checkOwnCopies(directory.appending(path: "own"))
         try await checkNewLogin(directory.appending(path: "login"))
         try await checkCrashes(directory.appending(path: "crashes"))
@@ -907,6 +908,25 @@ enum PinChecks {
         third.resumeAfterFailedUpdate()
         try check(during.isEmpty && installing.texts == ["while installing"], "A text copied while an update installs waits until that is over")
         await third.finishHistory()
+    }
+
+    /// Nobody knows which app a picture copied while Inkpluck wasn't running came from.
+    private static func checkPicturesBeforeLaunch(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        try copyPicture(1, to: board)
+        let first = try await started(directory, board)
+        try await ReadingChecks.settle(0.5)
+        try check(first.historyEntries.isEmpty, "A picture copied before the launch is left out, like a text")
+        _ = try await collect(2, in: first, from: board)
+        try check(first.historyEntries.count == 1, "The next one is saved")
+        await first.finishHistory()
+
+        try copyPicture(3, to: board)
+        let second = try await started(directory, board)
+        try await ReadingChecks.settle(0.5)
+        try check(second.historyEntries.count == 1, "One copied after quitting is left out at the next launch too, also when the copy before it was saved")
+        await second.finishHistory()
     }
 
     private static func checkOwnCopies(_ directory: URL) async throws {
