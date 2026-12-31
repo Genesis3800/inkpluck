@@ -312,7 +312,8 @@ struct SearchMatch: Equatable, Sendable {
     /// Finds what TranscriptIndex finds: capitals, line breaks and the way an accent is written make no difference.
     /// `room` is how many characters of the row can come before the words. A text that starts further back loses its start.
     init?(_ query: String, in text: String, room: Int) {
-        let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        // With as many marks on a letter as the search keeps. Foundation takes very long for more of them.
+        let line = TranscriptIndex.withFewerMarks(text).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         // Foundation takes twenty times as long in a long text. It also passes over a match that ends before a vowel sign or a
         // tone mark, as while typing a word in Hindi or Thai.
         guard let range = TranscriptIndex.ranges(of: query, in: line, limit: 1).first.flatMap({ Range($0, in: line) })

@@ -24,6 +24,7 @@ enum ClipChecks {
         try checkLaterVersion(directory: directory.appending(path: "later"))
         try await checkSharedFolder(directory: directory.appending(path: "shared"))
         try await checkSearch(directory: directory.appending(path: "search"))
+        try await checkManyAccents(directory: directory.appending(path: "accents"))
         try await checkLargeText(directory: directory.appending(path: "large"))
         try await checkFiles(directory: directory.appending(path: "files"))
         try await checkSeveralFiles(directory: directory.appending(path: "several"))
@@ -792,6 +793,38 @@ enum ClipChecks {
         clips.edit(quay, text: "Ferry from Old Quay")
         let during = await search.value
         try check(during == [quay], "A text that changes during a search is searched again")
+    }
+
+    /// One letter with tens of thousands of accents of two kinds took seconds to prepare for search, four times as long for
+    /// twice as many. The search keeps 30 marks on a letter, as Unicode does in a stream-safe text.
+    private static func checkManyAccents(directory: URL) async throws {
+        func asBefore(_ text: String) -> String {
+            text.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX")).precomposedStringWithCanonicalMapping
+                .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        }
+        let zalgo = String(repeating: "Z\u{301}\u{323}\u{334}\u{30A}\u{325}\u{301}\u{323}\u{334}\u{30A}\u{325}\u{301}\u{323}\u{334}\u{30A}\u{325}\u{301}\u{323}\u{334}\u{30A}\u{325} ",
+                               count: 300)
+        let ordinary = ["Saturday’s crossing leaves Old Quay at 08:15.\n  The Café GLAZE is by the door.", zalgo,
+                        "報告 Straße İstanbul ﬁle 👩‍👩‍👧 🇬🇧 \u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{915}\u{93F}", "e" + String(repeating: "\u{301}\u{323}", count: 15),
+                        "\u{E01}" + String(repeating: "\u{E49}", count: 30)]
+        try check(ordinary.allSatisfy { TranscriptIndex.normalize($0) == asBefore($0) },
+                  "Ordinary texts, and letters with up to 30 accents, are prepared for search exactly as before")
+
+        let clips = history(directory)
+        let accents = "a" + String(repeating: "\u{301}\u{323}", count: 64_000) + " harbour"
+        clips.add(.text(accents), at: date(1), limit: 200)
+        clips.add(.text("The harbour"), at: date(2), limit: 200)
+        await clips.finish()
+        let started = ContinuousClock.now
+        let found = await clips.matches(TranscriptIndex.normalize("harbour"))
+        let took = ContinuousClock.now - started
+        try check(found.count == 2 && took < .seconds(1), "A text with a letter with 128,000 accents of two kinds is searched at once (\(took))")
+        let shown = ContinuousClock.now
+        let missing = SearchMatch(TranscriptIndex.normalize("kiln"), in: accents, room: 24), there = SearchMatch(TranscriptIndex.normalize("harbour"), in: accents, room: 24)
+        let looked = ContinuousClock.now - shown
+        try check(missing == nil && there?.words == "harbour" && looked < .seconds(1), "So is its row's look for the words around a match (\(looked))")
+        let many = await clips.matches(TranscriptIndex.normalize("a" + String(repeating: "\u{301}\u{323}", count: 40)))
+        try check(many == [clips.clips[1].id], "A search with more accents on a letter than are kept still finds the text")
     }
 
     private static func checkLargeText(directory: URL) async throws {

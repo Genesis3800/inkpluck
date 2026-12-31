@@ -14,9 +14,35 @@ struct TranscriptIndex: Sendable {
     var url: URL { directory.appending(path: "search-v1.sqlite") }
 
     static func normalize(_ text: String) -> String {
-        text.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        withFewerMarks(text).folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
             .precomposedStringWithCanonicalMapping
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// Unicode's limit for the marks on one letter in a stream-safe text. Foundation takes a time that grows with the square
+    /// of a longer run of marks of different kinds, such as accents above and below, to prepare it.
+    static let mostMarks = 30
+
+    /// The text with at most `mostMarks` marks after each letter. A text without longer runs is returned as it is.
+    static func withFewerMarks(_ text: String) -> String {
+        // Marks all come at U+0300 or later, which UTF-8 begins with a byte of 0xCC or more. Most texts are passed at once.
+        guard text.utf8.contains(where: { $0 >= 0xCC }) else { return text }
+        var run = 0
+        func isKept(_ scalar: Unicode.Scalar) -> Bool {
+            run = isMark(scalar) ? run + 1 : 0
+            return run <= mostMarks
+        }
+        if text.unicodeScalars.allSatisfy(isKept) { return text }
+        run = 0
+        return String(text.unicodeScalars.filter(isKept))
+    }
+
+    private static func isMark(_ scalar: Unicode.Scalar) -> Bool {
+        guard scalar.value >= 0x300 else { return false }
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark: return true
+        default: return false
+        }
     }
 
     /// Where a search's words are in a text, found as the search finds them: in any case, across spaces and line breaks, and
