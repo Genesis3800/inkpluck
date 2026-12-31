@@ -24,16 +24,17 @@
 
 ## The draft
 
-Both commands need the update key in the Keychain of the Mac they run on. Leave out `--non-notarized` once there is a Developer ID certificate.
+Both commands need the update key in the Keychain of the Mac they run on. Leave out `--non-notarized` once there is a Developer ID certificate. `<commit>` is the full commit you pushed to `main` in step 5, as `git rev-parse main` shows it.
 
 ```sh
-Scripts/release 2.0.0 --non-notarized --local-only   # builds and signs the files, and keeps them in build/releases
-Scripts/release 2.0.0 --non-notarized                # uploads the same files to a draft
+Scripts/release 2.0.0 --non-notarized --local-only --expected-commit <commit>   # builds and signs the files, and keeps them in build/releases
+Scripts/release 2.0.0 --non-notarized --expected-commit <commit>                # uploads the same files to a draft
 ```
 
-- Between the two, install the app from that disk image over the previous version and try it.
+- Between the two, install the app from that disk image over the previous version and try it. The first command ends by showing the second one with the commit filled in.
+- If someone pushes to `main` in between, the command stops instead of building code that nobody tried. Then try the new `main` first: run both commands again with its commit.
 - If a command stops half way, run it again. It carries on where it stopped.
-- If the draft needs newer code, raise the build number, push, and add `--replace-draft`.
+- If the draft needs newer code, raise the build number, push, and run both commands again with `--replace-draft` and the new commit.
 - Write the release’s text in the draft on GitHub.
 
 ## Publish

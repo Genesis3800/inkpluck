@@ -1,6 +1,8 @@
 """Regression checks for the release command's version policy, Apple receipts and draft boundaries."""
+from contextlib import redirect_stdout
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import io
 import json
 from pathlib import Path
 import plistlib
@@ -56,6 +58,51 @@ class Draft:
         if name in self.assets:
             raise AssertionError("GitHub rejects a name that is already in use")
         self.assets[name] = "sha256:" + release.digest(command[command.index("--input") + 1])
+
+
+class Trial:
+    """Runs of the release command with every outside tool replaced: no network, git, Xcode or Keychain. GitHub main, the
+    project's build number and the draft can change between runs, as they can between the two commands in RELEASING.md."""
+    def __init__(self, main, draft=None, build=35):
+        self.main, self.draft, self.build = main, draft, build
+        self.snapshots, self.archived, self.staged = [], [], []
+
+    def api(self, endpoint, *options):
+        # A draft's commit is always an earlier commit of main here.
+        return {"merge_base_commit": {"sha": self.draft["target_commitish"]}} if endpoint.startswith("compare/") else {"sha": self.main}
+
+    def snapshot(self, commit, source):
+        self.snapshots.append(commit)
+        (source / "Inkpluck.xcodeproj").mkdir(parents=True)
+        (source / "Inkpluck.xcodeproj/project.pbxproj").write_text(f"CURRENT_PROJECT_VERSION = {self.build};")
+        (source / "Configuration").mkdir()
+        (source / "Configuration/GitHubRelease.xcconfig").write_text("INKPLUCK_UPDATE_PUBLIC_KEY = test-key\n")
+        (source / "CHANGELOG.md").write_text("# Changelog\n\n## 2.0.1\n\n- Fixes.\n")
+
+    def archive(self, source, work, dmg, version, build, packages, public, identity, non_notarized):
+        self.archived.append((self.snapshots[-1], build))
+        dmg.write_bytes(b"installer built from " + self.snapshots[-1].encode())
+
+    def run(self, *command, **kwargs):
+        if Path(command[0]).name == "generate_appcast":
+            command[-2].write_bytes(b"signed feed")
+
+    def stage(self, kind):
+        return lambda existing, tag, sha, files: self.staged.append((kind, sha))
+
+    def prepare(self, base, **options):
+        """What the command printed."""
+        printed = io.StringIO()
+        with patch.object(release, "api", side_effect=self.api), \
+                patch.object(release, "github_releases", side_effect=lambda: [self.draft] if self.draft else []), \
+                patch.object(release, "verify_target"), patch.object(release, "snapshot", side_effect=self.snapshot), \
+                patch.object(release, "signing_identity"), patch.object(release, "notarize"), \
+                patch.object(release, "run", side_effect=self.run), patch.object(release, "output", return_value="test-key"), \
+                patch.object(release, "archive_and_package", side_effect=self.archive), patch.object(release, "verify_channel"), \
+                patch.object(release, "stage_draft", side_effect=self.stage("staged")), \
+                patch.object(release, "replace_draft", side_effect=self.stage("replaced")), redirect_stdout(printed):
+            release.prepare("2.0.1", False, base, non_notarized=True, **options)
+        return printed.getvalue()
 
 
 class ReleaseChecks(unittest.TestCase):
@@ -159,6 +206,69 @@ class ReleaseChecks(unittest.TestCase):
             release.prepare("1.0.0", False, Path("unused"), non_notarized=True, expected_commit="a" * 40)
         snapshot.assert_not_called()
         stage.assert_not_called()
+
+    def test_local_trial_prints_the_upload_command_with_its_commit(self):
+        tried = "a" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            printed = Trial(tried).prepare(Path(directory), local_only=True)
+        self.assertIn(f" Scripts/release 2.0.1 --non-notarized --expected-commit {tried}\n", printed)
+
+    def test_upload_stops_when_main_moved_after_the_trial(self):
+        tried, newer = "a" * 40, "b" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            base, trial = Path(directory), Trial(tried)
+            trial.prepare(base, local_only=True)
+            # Someone pushes to main while the owner tries the disk image. The build number stays.
+            trial.main = newer
+            with self.assertRaises(release.ReleaseError) as stop:
+                trial.prepare(base)
+            self.assertIn(f"made from {tried}, but GitHub main is now at {newer}.", str(stop.exception))
+            self.assertIn(f"Scripts/release 2.0.1 --non-notarized --local-only --expected-commit {newer}", str(stop.exception))
+            self.assertEqual((trial.archived, trial.staged), ([(tried, 35)], []))
+            # Naming the commit builds the newer code for a trial, and then uploads those files.
+            trial.prepare(base, local_only=True, expected_commit=newer)
+            trial.prepare(base, expected_commit=newer)
+            self.assertEqual((trial.archived, trial.staged), ([(tried, 35), (newer, 35)], [("staged", newer)]))
+
+    def test_upload_without_its_commit_takes_the_files_tried_from_main_also_when_older_ones_were_tried(self):
+        tried, newer = "a" * 40, "b" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            base, trial = Path(directory), Trial(tried)
+            trial.prepare(base, local_only=True)
+            trial.main = newer
+            trial.prepare(base, local_only=True, expected_commit=newer)
+            # Both commits now have tried files of build 35. Main's own are uploaded, and nothing is built again.
+            trial.prepare(base)
+            self.assertEqual((trial.archived, trial.staged), ([(tried, 35), (newer, 35)], [("staged", newer)]))
+
+    def test_resuming_a_draft_that_holds_the_files_of_main_needs_no_commit_also_when_older_ones_were_tried(self):
+        tried, newer = "a" * 40, "b" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            for commit in (tried, newer):
+                (base / "v2.0.1" / commit / "35/non-notarized/assets").mkdir(parents=True)
+            trial = Trial(newer, draft=dict(record("v2.0.1", build=35), target_commitish=newer))
+            trial.prepare(base)
+            self.assertEqual((trial.archived, trial.staged), ([], [("staged", newer)]))
+
+    def test_resuming_a_draft_with_files_or_replacing_it_needs_no_commit(self):
+        tried, newer = "a" * 40, "b" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            for commit in (tried, newer):
+                (base / "v2.0.1" / commit / "35/non-notarized/assets").mkdir(parents=True)
+            trial = Trial(newer, draft=dict(record("v2.0.1", build=35), target_commitish=tried))
+            trial.prepare(base)
+            trial.build = 36
+            trial.prepare(base, replace=True)
+            self.assertEqual((trial.archived, trial.staged), ([(newer, 36)], [("staged", tried), ("replaced", newer)]))
+
+    def test_releasing_md_names_the_commit_in_every_release_command(self):
+        guide = (release.ROOT / "RELEASING.md").read_text().splitlines()
+        commands = [line for line in guide if line.startswith("Scripts/release ")]
+        self.assertEqual(len(commands), 2)
+        for command in commands:
+            self.assertIn(" --expected-commit ", command)
 
     def test_project_floor_next_number_and_draft_retry(self):
         old = record(build=23, draft=False)

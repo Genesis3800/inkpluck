@@ -470,6 +470,18 @@ def digest(file):
     return checksum.hexdigest()
 
 
+def release_command(version, sha, non_notarized, *, local_only=False, replace=False):
+    """The command for these choices, with the commit written out."""
+    chosen = [("--non-notarized", non_notarized), ("--local-only", local_only), ("--replace-draft", replace)]
+    return " ".join(["Scripts/release", version, *(flag for flag, on in chosen if on), "--expected-commit", sha])
+
+
+def kept_commits(base, tag, build, non_notarized):
+    """The commits whose verified files for this version and build number are kept in base."""
+    channel = Path(str(build), "non-notarized", "assets") if non_notarized else Path(str(build), "assets")
+    return {folder.name for folder in (base / tag).glob("*") if (folder / channel).is_dir()}
+
+
 def prepare(version, rehearsal, base, *, non_notarized=False, local_only=False, expected_commit=None, replace=False):
     main_sha = api("commits/main")["sha"]
     require(re.fullmatch(r"[0-9a-f]{40}", main_sha), "GitHub returned an unexpected main commit.")
@@ -489,6 +501,15 @@ def prepare(version, rehearsal, base, *, non_notarized=False, local_only=False, 
         require(len(floors) == 1, "Expected one numeric project build number.")
         project_build = int(floors.pop())
         _, build = release_plan(version, releases, project_build, replace)
+        if not rehearsal and expected_commit is None and sha == main_sha:
+            # The files tried by hand are kept under the commit they were made from. When GitHub main has moved on since,
+            # and its own commit has no such files, this would build the newer code under the same build number instead.
+            kept = kept_commits(base, tag, build, non_notarized)
+            others = [] if sha in kept else sorted(kept - {sha})
+            require(not others, f"{base / tag} keeps the files of build {build} made from {' and '.join(others)}, but GitHub "
+                                f"main is now at {sha}. This run would build that newer commit under the same build number, "
+                                f"and its files were never tried. To release it, build and try it first: "
+                                f"{release_command(version, sha, non_notarized, local_only=True, replace=replace)}")
         try:
             notes = release_notes(source, version)
         except ReleaseError:
@@ -546,6 +567,8 @@ def prepare(version, rehearsal, base, *, non_notarized=False, local_only=False, 
             print("Rehearsal passed. Archive, DMG, appcast, signatures and GitHub download URL verified.")
         elif local_only:
             print("Verified local release assets:", channel)
+            print("Try this build. Then upload the same files to a draft with:",
+                  release_command(version, sha, non_notarized, replace=replace))
         else:
             latest_draft, latest_build = release_plan(version, github_releases(), project_build, replace)
             require(latest_build == build, "Another release changed the next build number. Rerun to rebuild.")
