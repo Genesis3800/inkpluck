@@ -165,7 +165,7 @@ extension ClipboardItem {
             case .text: clip.title
             case .link: "Link, \(clip.title)"
             case .color: "Colour, \(clip.title)"
-            case .files: clip.files.count == 1 && clip.files[0].isFolder ? "Folder, \(clip.title)" : "File, \(clip.title)"
+            case .files: clip.files.count == 1 && clip.files[0].isFolder ? "Folder, \(clip.shownTitle)" : "File, \(clip.shownTitle)"
             }
         }
     }
@@ -187,11 +187,13 @@ struct RowLabel: View {
                 if let match { text(match).lineLimit(2).lineSpacing(1) }
             case .clip(let clip):
                 if clip.kind == .color { RowSwatch(text: clip.title) }
+                // A name that has to be shown as Finder shows it is shown so during a search too, without the found words in bold.
+                let match = clip.shownTitle == clip.rowTitle ? self.match : nil
                 Group {
-                    if let match { text(match) } else { Text(verbatim: clip.rowTitle) }
+                    if let match { text(match) } else { Text(verbatim: clip.shownTitle) }
                 }
                 // The end of a file's name tells versions and types apart.
-                .lineLimit(1).truncationMode(clip.kind == .files && match == nil ? .middle(unlessIn: clip.rowTitle) : .tail)
+                .lineLimit(1).truncationMode(clip.kind == .files && match == nil ? .middle(unlessIn: clip.shownTitle) : .tail)
                 .foregroundStyle(isSolid ? AnyShapeStyle(.white) : AnyShapeStyle(isMissing ? Glass.quietInk : Glass.ink))
             }
         }

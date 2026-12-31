@@ -20,6 +20,7 @@ enum TextPaneChecks {
         try await checkEditor()
         try await checkVeryLargeTexts()
         try checkLongCharacters()
+        try await checkTurnedFileNames(directory.appending(path: "turned-names"))
         try await checkHistory(directory)
     }
 
@@ -291,6 +292,63 @@ enum TextPaneChecks {
         shown.signal()
         try check(whole, "A text with a character longer than a piece is shown whole, without the pane hanging")
         try check(inOnePiece, "A line that is one such character is shown in one piece, without an empty line after it")
+    }
+
+    /// A right-to-left override can make a name seem to end in another extension than its own: this one reads "invoicepdf.command"
+    /// in Finder, and "invoicednammoc.pdf" as it is.
+    private static func checkTurnedFileNames(_ directory: URL) async throws {
+        let name = "invoice\u{202E}fdp.command", shown = "\u{2068}invoice\u{202E}fdp\u{2069}.command"
+        func clip(_ names: String...) -> Clip {
+            let files = names.map { CopiedFile(name: $0, path: "/Users/maya/Downloads/" + $0) }
+            return Clip(id: UUID(), date: .now, kind: .files, title: Clip.title(of: files), files: files)
+        }
+        let one = clip(name), several = clip(name, "Rota.txt", "Floor plan.pdf")
+        try check(ClipboardItem.clip(one).spokenLabel == "File, " + shown && one.title == name
+                      && ClipboardItem.clip(clip("Studio lease.pdf")).spokenLabel == "File, Studio lease.pdf"
+                      && ClipboardItem.clip(clip("\u{5E9}\u{5DC}\u{5D5}\u{5DD}.pdf")).spokenLabel == "File, \u{5E9}\u{5DC}\u{5D5}\u{5DD}.pdf",
+                  "A file's name with a mark that turns the text keeps its own extension at the end, and other names stay as they are")
+        // A name can hold its own mark that ends a part set apart, before or after the override, or one that starts such a part,
+        // and marks can follow the last dot. Each name is laid out as its row shows it, with "and 2 more" after it.
+        let crafted = [("invoice\u{2069}\u{202E}fdp.command", ".command"), ("invoice\u{2069}\u{2069}\u{202E}fdp.command", ".command"),
+                       ("invoice\u{202E}\u{2069}fdp.command", ".command"), ("a\u{2066}b\u{202E}fdp\u{2069}.command", ".command"),
+                       ("\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{202E}x.pdf", ".pdf"), ("invoice.\u{202E}dnammoc", ".dnammoc"), ("invoice.pdf\u{202E}", ".pdf")]
+        let turned = ([(name, ".command")] + crafted).compactMap { first, ending -> String? in
+            let drawn = drawnOrder(clip(first, "Rota.txt", "Floor plan.pdf").shownTitle)
+            return drawn.hasSuffix(ending + " and 2 more") ? nil : drawn
+        }
+        try check(turned.isEmpty, "So does a name with marks of its own that set a part apart, or with marks after its last dot: " +
+                  "its own extension is drawn at the end as it is" + (turned.isEmpty ? "" : ", not in \(turned)"))
+        let row = PanelWindow(RowLabel(item: .clip(several)), width: PanelMetrics.listWidth)
+        let found = PanelWindow(RowLabel(item: .clip(one), match: SearchMatch("invoice", in: one.rowTitle, room: 14)), width: PanelMetrics.listWidth)
+        defer { row.close(); found.close() }
+        try await withModel(directory) { model, _ in
+            let pane = PanelWindow(TextPane(model: model, clip: one), width: PanelMetrics.textPaneWidth)
+            let list = PanelWindow(TextPane(model: model, clip: several), width: PanelMetrics.textPaneWidth)
+            defer { pane.close(); list.close() }
+            @MainActor func named(_ window: PanelWindow, _ end: String = "") -> Bool { showsText(shown + end, in: window) || showsText(name + end, in: window) }
+            try await waitUntil("the names") { named(row, " and 2 more") && named(found) && named(pane) && named(list) }
+            try check(showsText(shown + " and 2 more", in: row) && showsText(shown, in: found) && showsText(shown, in: pane) && showsText(shown, in: list),
+                      "So it is in its row, also when a search found words in it, and in the side pane")
+        }
+    }
+
+    /// The letters of a line in the order they are drawn, from left to right, without the marks that can't be seen.
+    private static func drawnOrder(_ text: String) -> String {
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 13)]))
+        let units = Array(text.utf16)
+        var placed: [(x: CGFloat, index: Int)] = []
+        for run in CTLineGetGlyphRuns(line) as? [CTRun] ?? [] {
+            let count = CTRunGetGlyphCount(run)
+            var indices = [CFIndex](repeating: 0, count: count), positions = [CGPoint](repeating: .zero, count: count)
+            CTRunGetStringIndices(run, CFRange(location: 0, length: count), &indices)
+            CTRunGetPositions(run, CFRange(location: 0, length: count), &positions)
+            placed += zip(positions, indices).map { ($0.x, $1) }
+        }
+        return String(placed.sorted { $0.x < $1.x }.compactMap { glyph -> Character? in
+            guard glyph.index < units.count, let scalar = Unicode.Scalar(units[glyph.index]), scalar.properties.generalCategory != .format
+            else { return nil }
+            return Character(scalar)
+        })
     }
 
     // MARK: With the history

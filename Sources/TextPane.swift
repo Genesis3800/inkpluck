@@ -177,7 +177,7 @@ struct CopiedFiles: View {
                 .font(.system(size: 60, weight: .light)).foregroundStyle(isMissing ? Glass.quietInk : Glass.accentInk)
                 .padding(.vertical, 14)
                 .accessibilityHidden(true)
-            Text(file.name).font(.system(size: 15, weight: .semibold))
+            Text(file.shownName).font(.system(size: 15, weight: .semibold))
             Text(isMissing ? "File missing" : Self.details(size: file.byteCount, path: file.path))
                 .font(.system(size: 13)).foregroundStyle(Glass.quietInk).lineLimit(3).padding(.top, 3)
         }
@@ -187,7 +187,7 @@ struct CopiedFiles: View {
         let file = clip.files[index]
         return HStack(spacing: 8) {
             Image(systemName: file.isFolder ? "folder" : "doc").frame(width: 18).foregroundStyle(Glass.quietInk).accessibilityHidden(true)
-            Text(file.name).font(.system(size: 13)).lineLimit(1).truncationMode(.middle(unlessIn: file.name))
+            Text(file.shownName).font(.system(size: 13)).lineLimit(1).truncationMode(.middle(unlessIn: file.shownName))
             Spacer(minLength: 8)
             Text(isMissing(index) ? "File missing" : file.byteCount.map(Self.size) ?? "").font(.system(size: 12)).foregroundStyle(Glass.quietInk)
         }

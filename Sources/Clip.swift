@@ -18,6 +18,10 @@ struct Clip: Identifiable, Codable, Equatable, Sendable {
 
     /// The title as a row shows it: a link goes without the start that nearly all links share.
     var rowTitle: String { kind == .link ? title.replacing(/^https?:\/\//.ignoresCase(), with: "") : title }
+    /// The same with the first file's name as Finder shows it. Searches go by the row's title.
+    var shownTitle: String {
+        kind == .files && files.first.map { $0.shownName != $0.name } == true ? Self.title(of: files, shown: true) : rowTitle
+    }
 
     /// The start of a text on one line. Empty when there is nothing to see in it.
     static func title(of text: String) -> String {
@@ -31,8 +35,8 @@ struct Clip: Identifiable, Codable, Equatable, Sendable {
     }
 
     /// The first file's name, and how many more there are.
-    static func title(of files: [CopiedFile]) -> String {
-        (files.first?.name ?? "") + (files.count > 1 ? " and \(files.count - 1) more" : "")
+    static func title(of files: [CopiedFile], shown: Bool = false) -> String {
+        ((shown ? files.first?.shownName : files.first?.name) ?? "") + (files.count > 1 ? " and \(files.count - 1) more" : "")
     }
 }
 
@@ -49,6 +53,20 @@ struct CopiedFile: Codable, Equatable, Sendable {
     var bookmark: Data?
 
     var isPDF: Bool { type == "com.adobe.pdf" }
+
+    /// The name as Finder shows it. A mark that turns the direction of the text, such as a right-to-left override, stays in
+    /// the part before the extension, which is set apart, so that the name can't seem to end in another extension than its own.
+    /// Marks are kept there rather than removed, as names in Hebrew or Arabic can need them. Only the marks that set a part
+    /// apart are left out, as the name's own could end this part early. The extension is shown as it is, without marks, though
+    /// Finder lets one turn it. Only for showing: searches and Copy Path use the name.
+    var shownName: String {
+        let scalars = name.unicodeScalars
+        func turns(_ scalar: Unicode.Scalar) -> Bool { (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value) }
+        guard scalars.contains(where: turns) else { return name }
+        let dot = scalars.lastIndex(of: ".").flatMap { $0 > scalars.startIndex ? $0 : nil } ?? scalars.endIndex
+        let start = scalars[..<dot].filter { !(0x2066...0x2069).contains($0.value) }
+        return "\u{2068}" + String(start) + "\u{2069}" + String(scalars[dot...].filter { !turns($0) })
+    }
 }
 
 /// What a copy held, read from the clipboard.
