@@ -16,6 +16,7 @@ enum ListChecks {
         try await checkDragging(directory.appending(path: "dragging"))
         try await checkMovingPins(directory.appending(path: "pins"))
         try await checkStates(directory.appending(path: "states"))
+        try await checkManyFiles(directory.appending(path: "many-files"))
         try await checkFailedCopy(directory.appending(path: "failed"))
         try await checkBottomBar(directory.appending(path: "bar"))
         try await checkLongList(directory.appending(path: "long"))
@@ -566,6 +567,42 @@ enum ListChecks {
         defer { alone.close() }
         try check(alone.spoken.contains("Find Paste from Other Apps, and choose Allow for Inkpluck."),
                   "With an empty list it explains what to allow")
+    }
+
+    /// Looking for each of a row's files at every opening keeps the disk busy for as long as there are files.
+    private static func checkManyFiles(_ directory: URL) async throws {
+        let stage = try await Stage(directory.appending(path: "stage"), filled: false)
+        defer { stage.close() }
+        let folder = directory.appending(path: "Scans"), files = FileManager.default
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        func make(_ name: String) throws -> URL {
+            let url = folder.appending(path: name)
+            try Data(count: 100).write(to: url)
+            return url
+        }
+        let few = try ["Rota.txt", "Floor plan.pdf"].map(make)
+        let many = try (0...100).map { try make(String(format: "Scan %03d.pdf", $0)) }
+        stage.clips.add(.files(few), at: .now - 10, limit: 200)
+        stage.clips.add(.files(many), at: .now, limit: 200)
+        await stage.clips.finish()
+        try await stage.settle()
+        guard let fewRow = stage.clips.clips.first(where: { $0.files.count == few.count })?.id,
+              let manyRow = stage.clips.clips.first(where: { $0.files.count == many.count })?.id else { throw CheckFailure("The copied files aren't there.") }
+        @MainActor func title(_ id: UUID) -> String { stage.clips.clips.first { $0.id == id }?.title ?? "" }
+        // A look at a renamed file gives its row the new name.
+        try files.moveItem(at: few[0], to: folder.appending(path: "Rota for March.txt"))
+        try files.moveItem(at: many[0], to: folder.appending(path: "Scan of the lease.pdf"))
+        stage.model.closed()
+        try await stage.settle()
+        stage.model.opened()
+        try await waitUntil("the few files to be looked at") { title(fewRow).hasPrefix("Rota for March.txt") }
+        // After anything that was asked before.
+        _ = await stage.clips.fileStates(of: fewRow)
+        stage.clips.refresh()
+        try check(title(manyRow).hasPrefix("Scan 000.pdf"), "Opening the window doesn't look for each of more than 100 copied files")
+        stage.model.click(manyRow)
+        try await waitUntil("the many files to be looked at") { title(manyRow).hasPrefix("Scan of the lease.pdf") }
+        try check(true, "They are looked for when they are used")
     }
 
     private static func checkFailedCopy(_ directory: URL) async throws {

@@ -27,12 +27,15 @@ struct TextPane: View {
         }
         .background(Glass.firm)
         .foregroundStyle(Glass.ink)
-        .onChange(of: clip) { text = model.clips.text(of: clip.id) }
+        .onChange(of: clip) { text = wholeText }
         .onChange(of: isEditing, initial: true) {
-            text = model.clips.text(of: clip.id)
+            text = wholeText
             if isEditing { model.editedText = { [editor] in editor.view?.text } }
         }
     }
+
+    /// Files have none, and reading the clip of thousands of them would hold up the window.
+    private var wholeText: String? { clip.kind == .files ? nil : model.clips.text(of: clip.id) }
 
     private var header: some View {
         HStack(spacing: 6) {
@@ -117,18 +120,38 @@ struct CopiedFiles: View {
     let clip: Clip
     /// Empty until the files have been looked for.
     @State private var states: [FileState] = []
+    /// Up to this many names are laid out as before, so VoiceOver reads them one by one where they fit. Thousands would take
+    /// seconds to lay out, and nobody reads that many here, so the pane shows this many of them in rows of one height that
+    /// needn't be measured. Show in Finder and Copy Path have them all.
+    static let mostNames = 100
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if clip.files.count == 1 {
                 single(clip.files[0])
-            } else {
+            } else if clip.files.count <= Self.mostNames {
                 let list = VStack(alignment: .leading, spacing: 0) {
                     ForEach(clip.files.indices, id: \.self) { row($0) }
                 }
                 ViewThatFits(in: .vertical) {
                     list
                     ScrollView { list }
+                }
+            } else {
+                let shown = clip.files.indices.prefix(Self.mostNames)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(shown, id: \.self) { row($0) }
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                // As high as the names, or as the room there is. Every name takes a row, so they needn't be measured.
+                .frame(maxHeight: CGFloat(shown.count) * PanelMetrics.rowHeight)
+                if clip.files.count > shown.count {
+                    Text(verbatim: "and \((clip.files.count - shown.count).formatted()) more")
+                        .font(.system(size: 13)).foregroundStyle(Glass.quietInk)
+                        .padding(.leading, 26)
+                        .frame(height: PanelMetrics.rowHeight)
                 }
             }
             if !isMissing {

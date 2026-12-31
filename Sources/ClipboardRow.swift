@@ -112,7 +112,10 @@ struct ClipboardRow: View {
     // MARK: Files and matches
 
     private func checkFiles() async {
-        guard model.isOpen, item.clip?.kind == .files else { return }
+        // Looking for thousands of files at every opening would keep the disk busy for seconds, and a click on any file would wait
+        // for that. So a row of more files than the pane shows doesn't look for them, and never says how many of them are missing.
+        // A click, Open or Show in Finder still looks, and says File missing only when none of them is left.
+        guard model.isOpen, let clip = item.clip, clip.kind == .files, clip.files.count <= CopiedFiles.mostNames else { return }
         files = await model.clips.fileStates(of: item.id)
     }
 

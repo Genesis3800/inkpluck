@@ -15,6 +15,7 @@ enum TextPaneChecks {
         try checkCode()
         try await checkMatches()
         try await checkSize(directory.appending(path: "size"))
+        try await checkFileNames(directory.appending(path: "names"))
         try await checkCopying(directory.appending(path: "copying"))
         try await checkEditor()
         try await checkVeryLargeTexts()
@@ -338,6 +339,65 @@ enum TextPaneChecks {
             model.closed()
             await clips.finish()
         }
+    }
+
+    /// Counts how often the pane reads a clip's whole text.
+    private final class ReadingClips: ClipHistory {
+        private(set) var reads = 0
+
+        override func text(of id: UUID) -> String? {
+            reads += 1
+            return super.text(of: id)
+        }
+    }
+
+    /// A copy of thousands of files shows the first names, and how many more there are.
+    private static func checkFileNames(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let clips = ReadingClips(store: ClipStore(directory: directory))
+        let model = ClipboardModel(reader: PanelModel(pasteboard: board), clips: clips, preferences: Preferences(defaults: MemoryDefaults()),
+                                   pasteboard: board)
+        model.openAddress = { _ in false }
+        model.revealFiles = { _ in }
+        func pane(_ count: Int) async throws -> PanelWindow {
+            let files = (0..<count).map {
+                CopiedFile(name: String(format: "Quarterly report draft %04d.txt", $0), path: "/Users/maya/Documents/Reports/\($0).txt", byteCount: 1200)
+            }
+            let window = PanelWindow(TextPane(model: model, clip: Clip(id: UUID(), date: .now, kind: .files, title: Clip.title(of: files), files: files)),
+                                     width: PanelMetrics.textPaneWidth)
+            try await waitUntil("the pane's buttons") { window.hasElement(labelled: "Show in Finder") }
+            return window
+        }
+        func buttonTop(in window: PanelWindow) -> CGFloat? {
+            func find(_ element: AnyObject) -> AnyObject? {
+                if element.accessibilityLabel?() == "Show in Finder" { return element }
+                return (element.accessibilityChildren?() ?? []).lazy.compactMap { find($0 as AnyObject) }.first
+            }
+            return find(window.host)?.accessibilityFrame?().maxY
+        }
+
+        let many = try await pane(2000)
+        let names = descendant(of: many.host) { (_: NSScrollView) in true }
+        try check(showsText("and \(1900.formatted()) more", in: many) && names?.documentView?.frame.height == 100 * PanelMetrics.rowHeight,
+                  "Of 2,000 copied files the pane shows the first 100 names, and says how many more there are")
+        let room = names?.frame.height ?? 0
+        try check(room > 400, "The names take the room there is, and scroll (\(room))")
+        try check(clips.reads == 0, "The pane doesn't read the whole clip, as files have no text")
+        many.close()
+
+        let two = try await pane(2), three = try await pane(3)
+        guard let twoTop = buttonTop(in: two), let threeTop = buttonTop(in: three) else { throw CheckFailure("The pane's buttons aren't there.") }
+        let size = Int64(1200).formatted(.byteCount(style: .file))
+        try check((0..<3).allSatisfy { showsText(String(format: "Quarterly report draft %04d.txt, ", $0) + size, in: three) },
+                  "VoiceOver reads a few names one by one, with their sizes, as before")
+        two.close()
+        three.close()
+        try check(twoTop - threeTop == PanelMetrics.rowHeight, "A few names take a row each, and the buttons follow right below them")
+        let fourteen = try await pane(14)
+        try check((0..<14).allSatisfy { showsText(String(format: "Quarterly report draft %04d.txt, ", $0) + size, in: fourteen) },
+                  "VoiceOver reads 14 names one by one too, as they fit without scrolling, as before")
+        fourteen.close()
     }
 
     private static func showsText(_ text: String, in window: PanelWindow) -> Bool {
