@@ -224,11 +224,9 @@ final class HistoryStore: Sendable {
         var settings: HistorySettings { preferences ?? HistorySettings() }
         /// The images that the limit counts, newest first. Pinned ones are kept on top of these.
         var unpinned: [Record] { entries.filter { $0.pin == nil } }
+        var newest: Date? { entries.map(\.date).max() }
         /// Puts an image at the top, also after the clock was set back.
-        var nextDate: Date {
-            let newest = entries.first?.date ?? .distantPast
-            return max(Date(), Date(timeIntervalSinceReferenceDate: newest.timeIntervalSinceReferenceDate.nextUp))
-        }
+        var nextDate: Date { HistoryStore.date(Date(), onTopOf: newest) }
 
         mutating func sortByRecency() {
             entries.sort { HistoryStore.isNewer(($0.date, $0.id), than: ($1.date, $1.id)) }
@@ -238,6 +236,13 @@ final class HistoryStore: Sendable {
     /// The history's order: newest first. Images saved at the same moment keep one fixed order, which the list shares.
     static func isNewer(_ a: (date: Date, id: UUID), than b: (date: Date, id: UUID)) -> Bool {
         a.date == b.date ? a.id.uuidString > b.id.uuidString : a.date > b.date
+    }
+
+    /// `date`, or just after `newest` if that is later, so that a copy goes at the top also when the saved ones carry later
+    /// dates, as after the clock was set back. Nothing comes after the largest date that a file can hold.
+    static func date(_ date: Date, onTopOf newest: Date?) -> Date {
+        guard let next = newest?.timeIntervalSinceReferenceDate.nextUp, next.isFinite else { return date }
+        return max(date, Date(timeIntervalSinceReferenceDate: next))
     }
 
     private struct RemovalIntent: Codable {
@@ -408,7 +413,7 @@ final class HistoryStore: Sendable {
             }
             // An oversized archive from an earlier build stays intact until the user approves a trim.
             guard index.unpinned.count <= HistorySettings.imageLimits.upperBound else { return nil }
-            let record = Record(id: UUID(), date: date, fingerprint: fingerprint, source: source)
+            let record = Record(id: UUID(), date: Self.date(date, onTopOf: index.newest), fingerprint: fingerprint, source: source)
             index.entries.append(record)
             index.sortByRecency()
             let evicted = Set(index.unpinned.dropFirst(index.settings.limit).map(\.id))
@@ -1083,7 +1088,7 @@ final class HistoryStore: Sendable {
                        index: inout Index) throws -> HistoryEntry {
         var record = index.entries[position]
         let thumbnail = try storedThumbnail(for: record.id)
-        if let date, date > record.date {
+        if let date = date.map({ Self.date($0, onTopOf: index.newest) }), date > record.date {
             record.date = date
             record.source = .updated(record.source, by: source)
             index.entries[position] = record

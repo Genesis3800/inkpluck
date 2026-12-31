@@ -11,6 +11,7 @@ enum PinChecks {
         try await checkOldFormat(directory.appending(path: "old-format"))
         try await checkOldLimit(directory.appending(path: "old-limit"))
         try await checkCopyPicture(directory.appending(path: "copy"))
+        try await checkClockSetBack(directory.appending(path: "clock"))
         try await checkSavingAndText(directory.appending(path: "save"))
         try await checkRemoval(directory.appending(path: "remove"))
         try await checkReports(directory.appending(path: "reports"))
@@ -351,6 +352,36 @@ enum PinChecks {
         let copiedGone = await restarted.copyPicture(ids[1])
         try check(!copiedGone && board.changeCount == untouched, "A picture that is gone can't be copied")
         await restarted.finishHistory()
+    }
+
+    /// Pictures saved before the clock was set back carry later dates than the clock shows now.
+    private static func checkClockSetBack(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let store = HistoryStore(directory: directory)
+        _ = try store.apply(HistoryChange.limit(3).plan(for: []), clipboard: HistoryClipboardVersion(board), requestedAt: .now)
+        let ahead = Date.now + 3 * 3_600
+        var ids: [UUID] = []
+        for number in 0..<3 {
+            let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: number)))
+            guard let entry = try await store.insert(pixels, at: ahead + Double(number)) else { throw CheckFailure("Could not save a picture.") }
+            ids.append(entry.id)
+        }
+        func copied(_ number: Int) async throws -> HistoryEntry? {
+            try await store.capture(ImageImport.decode(.bytes(ReadingStage.picture(number: number))), at: .now, promoteExisting: true,
+                                    automaticClipboard: nil, submittedAt: .now)?.entry
+        }
+        let new = try await copied(3)
+        var order = try await store.snapshot().entries.map(\.id)
+        try check(new.map { order == [$0.id, ids[2], ids[1]] && $0.date > ahead + 2 } == true,
+                  "After the clock was set back, a new picture is saved at the top of a full history, just after the later dates")
+        let again = try await copied(1)
+        order = try await store.snapshot().entries.map(\.id)
+        try check(again?.id == ids[1] && order.first == ids[1], "A saved picture copied again goes to the top too")
+        let model = try await started(directory, board)
+        let latest = try await collect(4, in: model, from: board)
+        try check(model.historyEntries.map(\.id) == [latest, ids[1]] + (new.map { [$0.id] } ?? []), "So does a picture copied in another app")
+        await model.finishHistory()
     }
 
     private static func checkSavingAndText(_ directory: URL) async throws {

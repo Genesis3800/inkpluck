@@ -1294,7 +1294,14 @@ enum ClipboardModelChecks {
 
         let ancient = Date(timeIntervalSinceReferenceDate: -1e12)
         clips.add(.text("Before the year 1"), at: ancient, limit: 200)
-        _ = try await pictures.store.insert(ImageImport.decode(.bytes(ReadingStage.picture(number: 5))), at: ancient)
+        // A new picture goes at the top, so only the file can give it such a date.
+        let added = try await pictures.store.insert(ImageImport.decode(.bytes(ReadingStage.picture(number: 5))), at: ancient)
+        let index = pictures.directory.appending(path: "index.json")
+        var file = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any] ?? [:]
+        file["entries"] = (file["entries"] as? [[String: Any]] ?? []).map { entry in
+            entry["id"] as? String == added?.id.uuidString ? entry.merging(["date": ancient.timeIntervalSinceReferenceDate]) { $1 } : entry
+        }
+        try JSONSerialization.data(withJSONObject: file).write(to: index, options: .atomic)
         _ = await reader.refreshHistory()
         await KeepTime.forever.removeOldItems(from: reader, clips)
         try check(KeepTime.forever.oldItems(in: reader, clips).isEmpty && clips.clips.contains { $0.date == ancient } &&
