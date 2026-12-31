@@ -21,6 +21,7 @@ enum ListChecks {
         try await checkStates(directory.appending(path: "states"))
         try await checkManyFiles(directory.appending(path: "many-files"))
         try await checkFilesNotAnswering(directory.appending(path: "not-answering"))
+        try await checkLargeSizes(directory.appending(path: "large-sizes"))
         try await checkFailedCopy(directory.appending(path: "failed"))
         try await checkBottomBar(directory.appending(path: "bar"))
         try await checkLongList(directory.appending(path: "long"))
@@ -806,6 +807,34 @@ enum ListChecks {
         let copied = stage.board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
         try check(copied.map(\.lastPathComponent) == ["Studio lease.pdf"] && model.notAnswering.isEmpty,
                   "Once the files answer, the next click copies")
+    }
+
+    /// A size near the largest number comes only from an index that was changed by hand. A row that adds two of them must not
+    /// stop Inkpluck.
+    private static func checkLargeSizes(_ directory: URL) async throws {
+        let folders = try ["Open studio photos", "Kiln logs"].map { name in
+            let folder = directory.appending(path: name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(count: 100).write(to: folder.appending(path: "one.txt"))
+            return folder
+        }
+        let store = directory.appending(path: "stage/clips"), saved = ClipHistory(store: ClipStore(directory: store))
+        saved.start()
+        saved.add(.files(folders), at: .now, limit: 200)
+        try await waitUntil("the folders' sizes") { saved.clips[0].files.allSatisfy { $0.byteCount == 100 } }
+        // A looked-at folder keeps its size, so the row shows what the index says.
+        _ = try ClipStore(directory: store).update(saved.clips[0].id) {
+            for index in $0.clip.files.indices { $0.clip.files[index].byteCount = .max }
+        }
+        await saved.finish()
+        let stage = try await Stage(directory.appending(path: "stage"), filled: false)
+        defer { stage.close() }
+        let size = Int64.max.formatted(.byteCount(style: .file))
+        try await waitUntil("the row's size") {
+            stage.host.layoutSubtreeIfNeeded()
+            return stage.values.contains(size)
+        }
+        try check(true, "The list opens with a row of files whose sizes add up past the largest number, and the row shows the largest")
     }
 
     private static func checkFailedCopy(_ directory: URL) async throws {

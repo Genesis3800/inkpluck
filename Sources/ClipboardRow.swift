@@ -141,7 +141,7 @@ struct ClipboardRow: View {
         if gone > 0 { return gone == 1 ? "1 file missing" : "\(gone) files missing" }
         guard let files = item.clip?.files, !files.isEmpty else { return nil }
         let sizes = files.compactMap(\.byteCount)
-        return sizes.count == files.count ? sizes.reduce(0, +).formatted(.byteCount(style: .file)) : nil
+        return sizes.count == files.count ? sizes.reduce(Int64(0)) { $0.addingSize($1) }.formatted(.byteCount(style: .file)) : nil
     }
 
     // MARK: Files and matches
