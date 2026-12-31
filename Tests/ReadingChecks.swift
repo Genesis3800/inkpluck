@@ -23,6 +23,7 @@ enum ReadingChecks {
         try await checkTimers(directory.appending(path: "timers"))
         try await checkRemovalAndQuit(directory.appending(path: "removal"))
         try await checkSavedReadings(directory.appending(path: "saved"))
+        try await checkTablesWithoutRows(directory.appending(path: "no-rows"))
         try await checkOldSelections(directory.appending(path: "old"))
         try await checkDraftAfterTemporaryReading(directory.appending(path: "draft-recovery"))
         try await checkSearchReplacement(directory.appending(path: "search"))
@@ -770,6 +771,33 @@ enum ReadingChecks {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         return try (encoder.encode(saved) as NSData).compressed(using: .lzfse) as Data
+    }
+
+    /// No reader makes a table without rows. Table does nothing for one, and a saved reading that holds one is damaged.
+    private static func checkTablesWithoutRows(_ root: URL) async throws {
+        let bounds = CGRect(x: 10, y: 40, width: 180, height: 36)
+        let first = try await ReadingStage(root, images: 1)
+        var reading = first.reading(0)
+        reading.tables = [DocumentTable(id: "no rows", rows: [], bounds: bounds, rowBounds: [], columnBounds: [bounds])]
+        try await first.open(0)
+        first.document.answer(with: reading)
+        let file = first.folder(0).appending(path: SavedReading.fileName)
+        try await waitUntil("the table") { first.model.tables.count == 1 && FileManager.default.fileExists(atPath: file.path) }
+        first.model.selectTable()
+        try check(!first.model.isSelectingCells && first.model.previewRowIndices.isEmpty, "Choosing Table for a table without rows does nothing")
+        await first.finish()
+
+        let restarted = try await ReadingStage(root, images: 0)
+        try await restarted.open(0, waitForText: false)
+        try? await waitUntil("the saved reading", timeout: .seconds(5)) {
+            restarted.document.waiting == 1 || restarted.model.result?.document != nil
+        }
+        try check(restarted.document.waiting == 1 && restarted.model.result?.document == nil,
+                  "A saved reading with a table without rows counts as damaged, so the picture is read again")
+        restarted.document.answer(with: restarted.reading(0))
+        try await waitUntil("the new reading") { restarted.model.result?.document != nil && restarted.hasSavedReading(0) }
+        try check(restarted.model.tables.isEmpty, "Its new reading replaces the file")
+        await restarted.finish()
     }
 
     // MARK: Work saved by earlier builds

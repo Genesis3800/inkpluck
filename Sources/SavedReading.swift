@@ -126,7 +126,7 @@ struct SavedReading: Codable {
         for table in tables {
             guard let bounds = Self.rect(table.bounds) else { return nil }
             let rowBounds = Self.rects(table.rowBounds), columnBounds = Self.rects(table.columnBounds)
-            guard rowBounds.count == table.rows.count, !columnBounds.isEmpty,
+            guard !table.rows.isEmpty, rowBounds.count == table.rows.count, !columnBounds.isEmpty,
                   table.rows.allSatisfy({ $0.count == columnBounds.count }) else { return nil }
             restoredTables.append(DocumentTable(id: table.id, rows: table.rows, bounds: bounds, rowBounds: rowBounds, columnBounds: columnBounds))
         }

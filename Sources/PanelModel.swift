@@ -1449,6 +1449,8 @@ extension PanelModel {
 
     /// Chosen by hand, Table brings back the cells selected before, or else selects the whole table.
     func selectTable() {
+        // A table without rows or columns has no cells to select.
+        guard let chosen = selectedTable ?? tables.first, !chosen.rowBounds.isEmpty, !chosen.columnBounds.isEmpty else { return }
         if !isSelectingCells { toggleCellSelection() }
         guard let table = selectedTable, previewRowIndices.isEmpty else { return }
         commitCells(tableID: table.id, rows: 0...(table.rowBounds.count - 1), columns: 0...(table.columnBounds.count - 1), additive: false)
