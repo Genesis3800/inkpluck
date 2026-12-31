@@ -45,3 +45,27 @@ enum KeepTime: String, CaseIterable, Codable {
         await reader.removeOldImages(before: start, keeping: pinned)
     }
 }
+
+/// What the Mac's clock showed at one moment, beside a clock that nobody can set and that goes on while the Mac sleeps. Two of
+/// them tell whether the Mac's clock was put ahead in between, which would make every item look older than it is.
+struct ClockReading: Codable, Equatable {
+    /// Ahead by more than this, the date was set wrong rather than corrected.
+    static let leeway: TimeInterval = 3_600
+
+    let boot: String
+    let date: Date
+    /// Seconds since the Mac started, also those it slept.
+    let sinceStart: Double
+
+    static var now: Self {
+        let clock = ContinuousClock()
+        let passed = clock.systemEpoch.duration(to: clock.now).components
+        return Self(boot: HistoryMoment.bootSession, date: .now, sinceStart: Double(passed.seconds) + Double(passed.attoseconds) / 1e18)
+    }
+
+    /// How much further the Mac's clock has moved since `earlier` than the time that really passed. Nil across a restart, when
+    /// nothing can tell.
+    func drift(since earlier: Self) -> TimeInterval? {
+        boot == earlier.boot ? date.timeIntervalSince(earlier.date) - (sinceStart - earlier.sinceStart) : nil
+    }
+}

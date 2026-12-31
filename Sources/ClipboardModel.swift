@@ -41,6 +41,8 @@ final class ClipboardModel {
     @ObservationIgnored var closeWindow: () -> Void = {}
     @ObservationIgnored var openAddress: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     @ObservationIgnored var revealFiles: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
+    /// What the Mac's clocks show. Checks replace it, as they can't set the Mac's clock.
+    @ObservationIgnored var readClocks: () -> ClockReading = { .now }
 
     // MARK: State
 
@@ -743,11 +745,18 @@ final class ClipboardModel {
     }
 
     /// Removes items once they are older than the user wants to keep them, for as long as Inkpluck runs. Not while the window
-    /// is open, as its rows stay where they are then.
+    /// is open, as its rows stay where they are then. Nor once the Mac's clock has gone ahead by much more than the time that
+    /// really passed, as when the date is set wrong, which makes every item look old: then nothing goes for its age until the
+    /// clock is right again, or until the next launch. The last look before this launch counts too, unless the Mac restarted.
     func keepRemovingOldItems() async {
+        var agreed = preferences.clocksAtLastLook ?? readClocks()
         while !Task.isCancelled {
+            let clocks = readClocks(), drift = clocks.drift(since: agreed) ?? 0
+            if abs(drift) <= ClockReading.leeway { agreed = clocks }
+            preferences.clocksAtLastLook = clocks
             // Another running copy may have pinned one of them, or been told to keep everything. The window may open meanwhile.
-            if !isOpen, !reader.keepTime.oldItems(in: reader, clips).isEmpty, await reader.refreshHistory(), !isOpen {
+            if drift <= ClockReading.leeway, !isOpen, !reader.keepTime.oldItems(in: reader, clips).isEmpty,
+               await reader.refreshHistory(), !isOpen {
                 clips.refresh()
                 await reader.keepTime.removeOldItems(from: reader, clips)
             }

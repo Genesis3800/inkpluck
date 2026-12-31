@@ -39,6 +39,11 @@ final class Preferences {
         get { (defaults.object(forKey: "chosenKeepTime") as? String).flatMap(KeepTime.init(rawValue:)) }
         set { defaults.set(newValue?.rawValue, forKey: "chosenKeepTime") }
     }
+    /// The clocks at the last look for old items, so that the next launch can tell whether the date was put ahead since.
+    var clocksAtLastLook: ClockReading? {
+        get { defaults.data(forKey: "clocksAtLastLook").flatMap { try? JSONDecoder().decode(ClockReading.self, from: $0) } }
+        set { defaults.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: "clocksAtLastLook") }
+    }
     /// Bundle identifiers.
     var excludedApps: [String] { didSet { defaults.set(excludedApps, forKey: "excludedApps") } }
 

@@ -168,7 +168,7 @@ enum ClipboardModelChecks {
             ("numbers", checkNumbers), ("order", checkOrder), ("pins", checkPins), ("deleting", checkDeleting),
             ("captions", checkDeletedCaption), ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
             ("late-results", checkLateResults), ("pausing", checkPausing), ("old", checkOldItems), ("old-on-disk", checkOldOnDisk),
-            ("pictures", checkPictures), ("picture-text", checkPictureText), ("failures", checkFailures), ("speed", checkSpeed)
+            ("clock", checkClockAhead), ("pictures", checkPictures), ("picture-text", checkPictureText), ("failures", checkFailures), ("speed", checkSpeed)
         ]
         for (name, part) in parts { try await part(directory.appending(path: name)) }
     }
@@ -1301,6 +1301,67 @@ enum ClipboardModelChecks {
                   reader.historyEntries.contains { $0.date == ancient }, "Forever keeps an item, whatever date a file gives it")
         await pictures.finish()
         await clips.finish()
+    }
+
+    /// Checks can't set the Mac's clock, so they hand the model what the clocks show.
+    private static func checkClockAhead(_ root: URL) async throws {
+        let day = 86_400.0
+        let earlier = ClockReading(boot: "check", date: Date(timeIntervalSinceReferenceDate: 800_000_000), sinceStart: 1_000)
+        func later(_ seconds: Double, ahead: Double = 0, boot: String = "check") -> ClockReading {
+            ClockReading(boot: boot, date: earlier.date + seconds + ahead, sinceStart: earlier.sinceStart + seconds)
+        }
+        try check(later(8 * 3_600).drift(since: earlier) == 0 && later(60, ahead: 8 * day).drift(since: earlier) == 8 * day &&
+                  later(60, ahead: 8 * day, boot: "next").drift(since: earlier) == nil,
+                  "A night's sleep is no jump of the clock, a date put ahead is, and after a restart nothing can tell")
+        let first = ClockReading.now
+        try await Task.sleep(for: .milliseconds(50))
+        try check(first.boot == HistoryMoment.bootSession && abs(ClockReading.now.drift(since: first) ?? 1) < 0.5,
+                  "The Mac's clock and the one that goes on while it sleeps keep step")
+
+        // The pictures are from 2001, and the texts are a few days old.
+        let stage = try await Stage(root, pictures: 2)
+        let model = stage.model, now = Date().timeIntervalSinceReferenceDate
+        for days in [3.0, 2.0] { stage.clips.copied("From \(days) days ago", at: now - days * day) }
+        func rows(_ model: ClipboardModel) -> Int { (model.pinnedItems + model.recentItems).count }
+        var clocks = earlier
+        model.readClocks = { clocks }
+        let cleaning = Task { await model.keepRemovingOldItems() }
+        try await stage.settle()
+        await stage.reader.setKeepTime(.day)
+        clocks = later(60, ahead: 8 * day)
+        try await stage.pass(60)
+        // The loop has looked once it sleeps again.
+        try await waitUntil("the look") { stage.clock.sleepers(until: 120) == 1 }
+        try check(rows(model) == 4, "When the Mac's date jumps ahead by more than the time to keep items, nothing goes for its age")
+        clocks = later(120, ahead: 8 * day)
+        try await stage.pass(60)
+        try await waitUntil("the next look") { stage.clock.sleepers(until: 180) == 1 }
+        try check(rows(model) == 4, "Nor at the next look")
+        clocks = later(180)
+        try await stage.pass(60)
+        try await waitUntil("the old items to go") { rows(model) == 0 }
+        try check(true, "Once the clock is right again, old items go")
+        cleaning.cancel()
+        try await stage.pass(60)
+        await stage.finish()
+
+        // The date was put ahead while Inkpluck was closed.
+        let relaunch = try await Stage(root.appending(path: "launch"), pictures: 2)
+        await relaunch.reader.setKeepTime(.day)
+        relaunch.preferences.clocksAtLastLook = earlier
+        clocks = later(3_600, ahead: 8 * day)
+        relaunch.model.readClocks = { clocks }
+        let launched = Task { await relaunch.model.keepRemovingOldItems() }
+        try await waitUntil("the first look") { relaunch.clock.sleepers(until: 60) == 1 }
+        try check(rows(relaunch.model) == 2, "So it is when the date was put ahead while Inkpluck was closed")
+        launched.cancel()
+        // Nothing can tell a date set wrong from one put right, so a hold lasts one launch at most.
+        let next = Task { await relaunch.model.keepRemovingOldItems() }
+        try await waitUntil("the old pictures to go") { rows(relaunch.model) == 0 }
+        try check(true, "From the next launch on, the clock counts as right")
+        next.cancel()
+        try await relaunch.pass(60)
+        await relaunch.finish()
     }
 
     // MARK: Pictures in the history
