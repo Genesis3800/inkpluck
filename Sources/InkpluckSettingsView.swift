@@ -337,9 +337,8 @@ struct StorageSettingsView: View {
         } else if model.needsHistoryTrim {
             SettingsCard {
                 HStack(spacing: 16) {
-                    SettingsLabel("More than \(HistorySettings.imageLimits.upperBound) pictures",
-                                  note: Text("They are all still here. New ones are saved once the oldest are removed."))
-                    Button("Remove the Oldest…") { limitPictures(to: HistorySettings.imageLimits.upperBound) }
+                    SettingsLabel("More than \(model.imageLimit) pictures", note: overLimitNote)
+                    Button("Remove the Oldest…") { limitPictures(to: model.imageLimit) }
                         .buttonStyle(PanelButtonStyle(small: true))
                         .disabled(!canChangePictures)
                 }
@@ -385,6 +384,13 @@ struct StorageSettingsView: View {
 
     private var keepTimeNote: Text? {
         storage.droppedKeepTime.map { Text("Your choice, \($0.name), was reset. Choose again.") }
+    }
+
+    /// Below the largest limit, keeping more pictures saves new ones too.
+    private var overLimitNote: Text {
+        model.imageLimit < HistorySettings.imageLimits.upperBound
+            ? Text("They are all still here. New ones are saved once the oldest are removed or you keep more.")
+            : Text("They are all still here. New ones are saved once the oldest are removed.")
     }
 
     /// What keeps items from being shown, saved or removed.

@@ -12,6 +12,7 @@ enum PreferenceChecks {
         try await checkExcludedApps(directory: directory)
         try await checkTypedLimit()
         try await checkStorage(directory: directory.appending(path: "storage"))
+        try await checkPicturesOverLimit(directory: directory.appending(path: "over-limit"))
         try await checkLargeSizes(directory: directory.appending(path: "sizes"))
         try await checkPicturesFirst(directory: directory.appending(path: "pictures-first"))
         try await checkCopiedWhileClearing(directory: directory.appending(path: "copied-while-clearing"))
@@ -315,6 +316,58 @@ enum PreferenceChecks {
                   "This removes 1 picture and 2 texts, links and files from Inkpluck, also pinned ones. Copied files stay where they are. " +
                   "It also removes items that this version can’t show.", "Beside other items the question names it as well")
         await stage.finish()
+        await clips.finish()
+    }
+
+    /// More pictures than the saved limit, as an older version can leave them. New ones wait until the oldest are removed.
+    private static func checkPicturesOverLimit(directory: URL) async throws {
+        let stage = try await ReadingStage(directory.appending(path: "images"), images: 5)
+        let model: PanelModel = stage.model, index = stage.directory.appending(path: "index.json")
+        try await waitUntil("five pictures", timeout: .seconds(5)) { model.historySettingsReady && model.historyEntries.count == 5 }
+        var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any] ?? [:]
+        saved["preferences"] = ["limit": 3, "isPaused": false]
+        try JSONSerialization.data(withJSONObject: saved).write(to: index, options: .atomic)
+        _ = await model.refreshHistory()
+        let clips = ClipHistory(store: ClipStore(directory: directory.appending(path: "clips")))
+        clips.start()
+        let storage = StorageSettings(model: model, preferences: Preferences(defaults: MemoryDefaults()), clips: clips)
+        let window = PanelWindow(StorageSettingsView(storage: storage), width: 392)
+        defer { window.close() }
+        func removeOldest() -> AnyObject? { elements(in: window.host).first { $0.accessibilityLabel?() == "Remove the Oldest…" } }
+        try await waitUntil("the line about too many pictures", timeout: .seconds(4)) {
+            texts(in: window.host).contains("More than 3 pictures") && removeOldest() != nil
+        }
+        try check(model.imageLimit == 3, "With more pictures than the saved limit, Settings names that limit")
+        try check(texts(in: window.host).contains("They are all still here. New ones are saved once the oldest are removed or you keep more."),
+                  "It says that new pictures are saved once the oldest are removed or more are kept")
+        guard removeOldest()?.accessibilityPerformPress?() == true else { throw CheckFailure("Could not press Remove the Oldest.") }
+        try await waitUntil("the question", timeout: .seconds(4)) { storage.removal != nil }
+        try check(storage.removal == .pictures(2), "Remove the Oldest asks to remove the pictures beyond the saved limit")
+        try await answer("Remove 2 Pictures", on: window.panel)
+        try await waitUntil("three pictures") { !model.isChangingHistory && model.historyEntries.count == 3 }
+        try await waitUntil("the line going away", timeout: .seconds(4)) { !texts(in: window.host).contains("More than 3 pictures") }
+        try check(model.imageLimit == 3 && model.historyEntries.map(\.id) == stage.ids.suffix(3).reversed() && !model.needsHistoryTrim,
+                  "Confirming it keeps the newest pictures, and the line goes away")
+        await stage.finish()
+
+        // At the largest limit only removing the oldest makes room.
+        let largest = HistorySettings.imageLimits.upperBound, folder = directory.appending(path: "largest")
+        let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: 0)))
+        _ = try await HistoryChecks.seedArchive(pixels, directory: folder, count: largest + 2, limit: largest)
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let full = PinChecks.makeModel(folder, board)
+        full.startHistory()
+        let settings = StorageSettings(model: full, preferences: Preferences(defaults: MemoryDefaults()), clips: clips)
+        let pane = PanelWindow(StorageSettingsView(storage: settings), width: 392)
+        defer { pane.close() }
+        try await waitUntil("the line about too many pictures at the largest limit", timeout: .seconds(10)) {
+            texts(in: pane.host).contains("More than \(largest.formatted()) pictures")
+        }
+        try check(texts(in: pane.host).contains("They are all still here. New ones are saved once the oldest are removed.") &&
+                  full.historyNotice == "Remove the oldest pictures in Settings to save new ones.",
+                  "At the largest limit Settings and the list only say to remove the oldest")
+        await full.finishHistory()
         await clips.finish()
     }
 

@@ -26,6 +26,8 @@ final class ImageHistory {
     private(set) var cleanupPending = false
     private(set) var needsRepair = false
     private(set) var skippedFromLastCopy = 0
+    /// Pictures shown as unpinned whose unpin isn't saved yet.
+    private var unpinsUnderWay = 0
     let search: HistorySearch
     let readings: ImageReadings
     /// Images have left the history: deleted, or pushed out by newer ones.
@@ -418,7 +420,7 @@ final class ImageHistory {
         guard let currentSize = try? store.currentSize(for: entry.id) else { return }
         updateSize(currentSize, for: entry.id)
         if let existing = entries.first(where: { $0.id == entry.id }), existing.date >= entry.date { return }
-        let retainedCount = unpinnedCount > HistorySettings.imageLimits.upperBound ? unpinnedCount : limit
+        let retainedCount = max(unpinnedCount, limit)
         entries.removeAll { $0.id == entry.id }
         entries.append(entry)
         entries.sort { HistoryStore.isNewer(($0.date, $0.id), than: ($1.date, $1.id)) }
@@ -431,6 +433,9 @@ final class ImageHistory {
 
     /// How many images the limit counts.
     var unpinnedCount: Int { entries.count { $0.pin == nil } }
+    /// Whether there are more pictures than the limit, so that new ones wait until the oldest are removed. A picture shown as
+    /// unpinned before its unpin is saved doesn’t count, as in a full history the oldest picture goes with it.
+    var isOverLimit: Bool { unpinnedCount - unpinsUnderWay > limit }
 
     private func removeEntries(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
@@ -601,6 +606,9 @@ final class ImageHistory {
     }
 
     func setPin(_ pin: Double?, for id: UUID) async throws {
+        let isUnpinning = pin == nil && entries.contains { $0.id == id && $0.pin != nil }
+        if isUnpinning { unpinsUnderWay += 1 }
+        defer { if isUnpinning { unpinsUnderWay -= 1 } }
         // At once, so that the next pin gets a place of its own.
         showPin(pin, for: id)
         try await send { .pin(id, pin, $0) }

@@ -7,6 +7,8 @@ enum PinChecks {
     static func run(directory: URL) async throws {
         try await checkLimits(directory.appending(path: "limits"))
         try await checkLargestLimit(directory.appending(path: "largest"))
+        try await checkOverLimit(directory.appending(path: "over-limit"))
+        try await checkLimitWrittenBack(directory.appending(path: "written-back"))
         try await checkTwoStores(directory.appending(path: "two-stores"))
         try await checkRememberedList(directory.appending(path: "remembered"))
         try await checkOldFormat(directory.appending(path: "old-format"))
@@ -142,8 +144,12 @@ enum PinChecks {
         try await waitUntil("pinned picture copied again") { model.historyEntries.first?.id == ids[0] }
         try await checkList(model.historyEntries.map(\.pin) == [2.5, nil, 3], "Copying a pinned picture again keeps its pin")
 
-        await model.pinImage(ids[0], at: nil)
-        try await checkList(model.historyEntries.count == 3, "Unpinning alone removes nothing")
+        let unpinning = Task.immediate { await model.pinImage(ids[0], at: nil) }
+        try check(model.historyEntries.first?.pin == nil && !model.needsHistoryTrim && model.historyNotice == nil,
+                  "An unpin shows at once, and the list doesn't ask to remove pictures while it is saved")
+        await unpinning.value
+        try await checkList(model.historyEntries.map(\.id) == [ids[0], fourth] && !model.needsHistoryTrim,
+                            "Unpinning in a full history removes the oldest picture that isn't pinned at once")
         let sixth = try await collect(6, in: model, from: board)
         try await checkList(model.historyEntries.map(\.id) == [sixth, fourth], "An unpinned picture counts again at the next copy")
 
@@ -174,6 +180,50 @@ enum PinChecks {
         _ = try await collect(2, in: model, from: board)
         try check(model.historyEntries.count == 500, "New copies are still collected after unpinning at the largest limit")
         await model.finishHistory()
+    }
+
+    /// Writes a saved limit into the index without removing anything, as an older version leaves it.
+    private static func saveLimit(_ limit: Int, in directory: URL) throws {
+        let index = directory.appending(path: "index.json")
+        var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any] ?? [:]
+        var preferences = saved["preferences"] as? [String: Any] ?? [:]
+        preferences["limit"] = limit
+        saved["preferences"] = preferences
+        try JSONSerialization.data(withJSONObject: saved).write(to: index, options: .atomic)
+    }
+
+    /// 2.0.0 removes nothing when a picture is unpinned in a full history, so it can leave more pictures than the limit.
+    private static func checkOverLimit(_ directory: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let ids = try await seed(6, in: directory)
+        try saveLimit(3, in: directory)
+        let store = HistoryStore(directory: directory)
+        let saved = try await store.insert(ImageImport.decode(.bytes(ReadingStage.picture(number: 30))))
+        let kept = try await store.snapshot().entries.map(\.id)
+        try check(saved == nil && kept == Array(ids.reversed()),
+                  "A history with more pictures than its limit keeps every one of them when a new picture comes")
+        let model = try await started(directory, board)
+        try check(model.needsHistoryTrim && model.historyNotice == "Remove the oldest pictures or keep more in Settings to save new ones.",
+                  "The list then says to remove the oldest pictures or keep more in Settings")
+        await model.requestImageLimit(model.imageLimit)
+        try check(model.storageConfirmation?.affectedIDs == Set(ids.prefix(3)), "Removing the oldest asks to remove those beyond the limit")
+        await model.confirmStorageChange()
+        let new = try await collect(30, in: model, from: board)
+        try check(!model.needsHistoryTrim && model.historyEntries.map(\.id) == [new, ids[5], ids[4]],
+                  "After that a new picture is saved again, and pushes out only the oldest one")
+        await model.finishHistory()
+    }
+
+    /// What the review saw happen: an older version writes back 499, the largest limit it knows, beside more pictures than that.
+    private static func checkLimitWrittenBack(_ directory: URL) async throws {
+        let pixels = try await ImageImport.decode(.bytes(ReadingStage.picture(number: 0)))
+        let ids = try await HistoryChecks.seedArchive(pixels, directory: directory, count: 600, limit: 499)
+        let store = HistoryStore(directory: directory)
+        let saved = try await store.insert(ImageImport.decode(.bytes(ReadingStage.picture(number: 1))))
+        let kept = try await store.snapshot()
+        try check(saved == nil && Set(kept.entries.map(\.id)) == Set(ids) && kept.settings.limit == 499,
+                  "With 499 written back by an older version beside 600 pictures, the next copy keeps every picture")
     }
 
     private static func checkTwoStores(_ directory: URL) async throws {

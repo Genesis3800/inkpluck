@@ -145,13 +145,16 @@ final class PanelModel {
 
     var historyEntries: [HistoryEntry] { history?.entries ?? [] }
     var historySearch: HistorySearch? { history?.search }
-    var needsHistoryTrim: Bool { (history?.unpinnedCount ?? 0) > HistorySettings.imageLimits.upperBound }
+    var needsHistoryTrim: Bool { history?.isOverLimit ?? false }
     var historyNotice: String? {
         if let notice = history?.notice { return notice }
         if let skipped = history?.skippedFromLastCopy, skipped > 0 {
             return skipped == 1 ? "Skipped 1 image from this copy." : "Skipped \(skipped) images from this copy."
         }
-        return needsHistoryTrim ? "Remove the oldest pictures in Settings to save new ones." : nil
+        guard needsHistoryTrim else { return nil }
+        // Below the largest limit, keeping more pictures saves new ones too.
+        return imageLimit < HistorySettings.imageLimits.upperBound ? "Remove the oldest pictures or keep more in Settings to save new ones."
+            : "Remove the oldest pictures in Settings to save new ones."
     }
     var backgroundAccessAllowed: Bool {
         history?.access == .default || history?.access == .alwaysAllow

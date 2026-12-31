@@ -159,6 +159,9 @@ struct HistoryMoment: Codable, Sendable {
 
 struct HistorySettings: Codable, Sendable {
     static let imageLimits = 1...499
+    /// The largest limit that 1.0.0 knows. While a picture is pinned it is written where 1.0.0 looks for the limit, as 1.0.0 counts
+    /// pinned pictures too and would remove some.
+    static let limitForOlderVersions = 499
     var limit = 20
     var isPaused = false
     /// When the pause ends by itself. Added after 1.0.0, which stays paused until the user resumes.
@@ -388,7 +391,7 @@ final class HistoryStore: Sendable {
             var index = try readIndex()
             guard accepts(index.settings, automaticClipboard, submittedAt, noticedAt: noticed ?? date) else { return (false, nil as HistoryEntry?) }
             let existing = try existingEntry(fingerprint, promotingTo: promotionDate, from: source, index: &index)
-            return (existing != nil || index.unpinned.count <= HistorySettings.imageLimits.upperBound, existing)
+            return (existing != nil || index.unpinned.count <= index.settings.limit, existing)
         }
         guard duplicate.0 else { return nil }
         if let existing = duplicate.1 { return Insertion(entry: existing) }
@@ -411,8 +414,9 @@ final class HistoryStore: Sendable {
             if let duplicate = try existingEntry(fingerprint, promotingTo: promotionDate, from: source, index: &index) {
                 return Insertion(entry: duplicate)
             }
-            // An oversized archive from an earlier build stays intact until the user approves a trim.
-            guard index.unpinned.count <= HistorySettings.imageLimits.upperBound else { return nil }
+            // A history with more pictures than its limit, as an older version can leave it, stays intact until the user approves
+            // a trim. So a new picture only ever pushes out the oldest one.
+            guard index.unpinned.count <= index.settings.limit else { return nil }
             let record = Record(id: UUID(), date: Self.date(date, onTopOf: index.newest), fingerprint: fingerprint, source: source)
             index.entries.append(record)
             index.sortByRecency()
@@ -499,10 +503,9 @@ final class HistoryStore: Sendable {
             var index = try readIndex()
             guard let position = index.entries.firstIndex(where: { $0.id == id && $0.pin != pin }) else { return [] }
             index.entries[position].pin = pin
-            // The next capture makes room for an unpinned image. Past the largest limit it would wait for an approved trim
-            // instead, so there the oldest image goes now.
+            // A new picture would wait for an approved trim once there is one picture too many, so the oldest goes now.
             let counted = index.unpinned
-            let isOver = pin == nil && counted.count == HistorySettings.imageLimits.upperBound + 1
+            let isOver = pin == nil && counted.count == index.settings.limit + 1
             let evicted = Set(counted.suffix(isOver ? 1 : 0).map(\.id))
             try commit(&index, removing: evicted, settings: index.settings, clearing: false)
             return evicted
@@ -1073,7 +1076,7 @@ final class HistoryStore: Sendable {
         if index.entries.contains(where: { $0.pin != nil }) {
             var settings = index.settings
             index.limit = settings.limit
-            settings.limit = HistorySettings.imageLimits.upperBound
+            settings.limit = HistorySettings.limitForOlderVersions
             index.preferences = settings
         }
         // Forgotten first, so that whatever a write that fails leaves behind is read again.
