@@ -270,6 +270,11 @@ class ReleaseChecks(unittest.TestCase):
         for command in commands:
             self.assertIn(" --expected-commit ", command)
 
+    def test_releasing_md_keeps_the_trial_of_the_update_away_from_real_history(self):
+        after = (release.ROOT / "RELEASING.md").read_text().split("\n## After\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("a separate macOS user account, or on another Mac, where the new version has never run", after)
+        self.assertIn("never in the account that holds your own history", after)
+
     def test_project_floor_next_number_and_draft_retry(self):
         old = record(build=23, draft=False)
         draft = record("v0.8.2", build=27)

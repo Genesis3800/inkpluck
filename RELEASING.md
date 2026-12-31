@@ -44,7 +44,8 @@ On GitHub, open the draft, tick **Set as the latest release** and press **Publis
 ## After
 
 - Download Inkpluck from the website and open it.
-- In a copy of the previous version, turn on Open at login, choose **Check for Updates…** and install the update. Then log out and in once: Inkpluck should open by itself, with everything it had, and still be allowed to see what you copy.
+- Try the update in a separate macOS user account, or on another Mac, where the new version has never run, and never in the account that holds your own history. The previous version uses the same data as the new one and rewrites the list of pictures in its own older form, so 1.0.0, for example, drops pins, the app each picture came from, the keep time and the picture limit.
+- There, open a copy of the previous version, copy a few texts and pictures, turn on Open at login, choose **Check for Updates…** and install the update. Then log out and in once: Inkpluck should open by itself, with everything it had, and still be allowed to see what you copy.
 
 ## When something is wrong
 
