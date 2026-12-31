@@ -141,14 +141,15 @@ private actor PDFFile {
     }
 
     /// A page as it looks on paper, upright and on white. Its long side has 2400 to 3600 pixels: two for each point, more on
-    /// a small page and fewer on a very large one.
+    /// a small page and fewer on a very large one. A page shorter than a point can't be opened: it holds nothing to see, and
+    /// it would have more pixels per point than the zoom can take.
     func picture(of index: Int) throws -> (pixels: CGImage, pixelsPerPoint: CGFloat) {
         try Task.checkCancellation()
         guard let page = document.page(at: index) else { throw Failure.unreadable }
         let box = page.bounds(for: .cropBox).size
         let size = page.rotation % 180 == 0 ? box : CGSize(width: box.height, height: box.width)
         let longSide = max(size.width, size.height)
-        guard longSide > 0, longSide.isFinite else { throw Failure.unreadable }
+        guard longSide >= 1, longSide.isFinite else { throw Failure.unreadable }
         let scale = min(max(2 * longSide, 2400), 3600) / longSide
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: max(1, Int((size.width * scale).rounded())),

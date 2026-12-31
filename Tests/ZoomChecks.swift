@@ -7,6 +7,7 @@ enum ZoomChecks {
     static func run(directory: URL) async throws {
         try await checkResolutions()
         try await checkLimits()
+        try await checkManyPixelsPerPoint()
         try checkActivationRules(directory.appending(path: "window"))
         try await checkPanel(directory)
     }
@@ -113,6 +114,34 @@ enum ZoomChecks {
         try check(!canvas.allowsMagnification, "The interrupted pinch ends when the panel stops being the key window")
         try await PanelZoomChecks.pinch(Array(repeating: 0.1, count: 3), in: panel, at: center)
         try check(isScale(0.6), "A pinch after an interrupted one does nothing once the screenshot has lost focus")
+    }
+
+    /// AppKit holds no zoom below 0.0001. A picture with more pixels per point than that zoom can show at 200%, as a picture
+    /// saved with a resolution of millions of DPI would have, stays at it instead of stopping the app.
+    private static func checkManyPixelsPerPoint() async throws {
+        let panel = GestureTestPanel(contentRect: CGRect(x: -16000, y: -16000, width: 400, height: 250),
+                                     styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let canvas = SelectionScrollView(frame: CGRect(x: 0, y: 0, width: 400, height: 250))
+        canvas.autoresizingMask = [.width, .height]
+        panel.contentView = canvas
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil) }
+        let zoom = CanvasZoom()
+        func isScale(_ scale: CGFloat) -> Bool { abs(canvas.magnification - scale) < 1e-9 }
+        func settle() async throws {
+            canvas.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        canvas.display(SelectionCanvas(image: NSImage(size: CGSize(width: 2400, height: 2400)), pixelsPerPoint: 24_000, zoom: zoom))
+        try await settle()
+        try check(isScale(0.0001) && abs(canvas.maxMagnification - 0.0001) < 1e-9 && zoom.percent == 240 && !zoom.canZoomIn,
+                  "A picture with 24,000 pixels per point opens at the smallest zoom there is, and can't zoom in")
+        canvas.display(SelectionCanvas(image: NSImage(size: CGSize(width: 2400, height: 2400)), pixelsPerPoint: 1e300, zoom: zoom))
+        try await settle()
+        zoom.zoomIn()
+        try await settle()
+        try check(isScale(0.0001) && !zoom.canZoomIn && !zoom.canZoomOut,
+                  "A number of pixels per point too large to count doesn't stop the app either")
     }
 
     /// The clipboard window makes Inkpluck active and gives the focus back when it closes. The checks can't make their own

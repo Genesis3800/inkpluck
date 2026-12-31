@@ -288,7 +288,8 @@ final class SelectionScrollView: NSScrollView {
             minMagnification = smallest
         } else {
             minMagnification = smallest
-            maxMagnification = largest
+            // AppKit raises a smallest zoom below 0.0001, which a picture with very many pixels per point asks for.
+            maxMagnification = max(largest, minMagnification)
         }
         if let saved = pendingViewport {
             pendingViewport = nil
@@ -416,7 +417,8 @@ final class SelectionScrollView: NSScrollView {
     private func reportZoom() {
         updateShadow()
         guard let controls else { return }
-        let state = ZoomState(percent: Int((magnification * pixelsPerPoint * 100).rounded()),
+        // An absurd number of pixels per point gives a percent too large to count, which would stop the app.
+        let state = ZoomState(percent: Int(exactly: (magnification * pixelsPerPoint * 100).rounded()) ?? .max,
                               canZoomIn: magnification < maxMagnification / 1.0001,
                               canZoomOut: magnification > minMagnification * Self.limitTolerance,
                               isFitted: fitsImage)

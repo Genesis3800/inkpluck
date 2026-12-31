@@ -12,6 +12,7 @@ enum PDFChecks {
         try await checkPictures(directory)
         try await checkPages(directory)
         try await checkStates(directory)
+        try await checkTinyPages(directory)
         try await checkControls(directory)
         try await checkReader(directory)
         try await checkLeftPages(directory.appending(path: "left"))
@@ -174,6 +175,68 @@ enum PDFChecks {
         finding.yield(.available(cloud))
         try await ReadingChecks.settle(0.4)
         try check(pages.state == .closed && shown == 1, "A PDF closed while it opens shows nothing later")
+    }
+
+    /// A page shorter than a point would have more pixels per point than the zoom can take. A page of a point or two opens at
+    /// its real size, as a tiny picture does.
+    private static func checkTinyPages(_ directory: URL) async throws {
+        let pages = PDFPages()
+        var shown: [Shown] = []
+        pages.show = { shown.append(($0, $1, $2)) }
+        let window = PanelWindow(PDFStateView(pages: pages), width: 400)
+        defer { window.close() }
+        for side in [0.001, 0.1, 0.5, 0.999] {
+            let url = directory.appending(path: "Tiny \(side).pdf")
+            try makePDF([CGSize(width: side, height: side)], at: url)
+            open(url, in: pages)
+            try await waitUntil("the tiny page") { pages.state != .opening }
+            try? await waitUntil("its message", timeout: .seconds(2)) { shows("This PDF can’t be opened", in: window) }
+            try check(pages.state == .unreadable && shown.isEmpty && shows("This PDF can’t be opened", in: window),
+                      "A page of \(side) points can’t be opened, and the pane says so")
+        }
+
+        let panel = GestureTestPanel(contentRect: CGRect(x: -16000, y: -16000, width: 400, height: 250),
+                                     styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let canvas = SelectionScrollView(frame: CGRect(x: 0, y: 0, width: 400, height: 250))
+        canvas.autoresizingMask = [.width, .height]
+        panel.contentView = canvas
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil) }
+        let zoom = CanvasZoom()
+        func settle() async throws {
+            canvas.layoutSubtreeIfNeeded()
+            try await ReadingChecks.settle(0.05)
+        }
+        for side in [1, 1.5, 2] as [CGFloat] {
+            let url = directory.appending(path: "Small \(side).pdf")
+            try makePDF([CGSize(width: side, height: side)], at: url)
+            shown = []
+            open(url, in: pages)
+            try await waitUntil("the small page") { shown.count == 1 }
+            let page = shown[0]
+            let image = NSImage(cgImage: page.pixels, size: NSSize(width: page.pixels.width, height: page.pixels.height))
+            canvas.display(SelectionCanvas(image: image, tallestWhole: 1.2, pixelsPerPoint: page.scale, zoom: zoom))
+            try await settle()
+            let opened = zoom.percent == 100 && zoom.canZoomIn && !zoom.canZoomOut
+            for _ in 0..<4 { zoom.zoomIn() }
+            try await settle()
+            let largest = zoom.percent == Int(CanvasZoom.maxZoomPercent) && !zoom.canZoomIn && zoom.canZoomOut
+            zoom.actualSize()
+            try await settle()
+            try check(page.scale == 2400 / side && opened && largest && zoom.percent == 100 && zoom.isFitted,
+                      "A page of \(side) points opens at its real size, zooms to \(Int(CanvasZoom.maxZoomPercent))% and back")
+        }
+        pages.close()
+    }
+
+    /// Whether the window shows this text. SwiftUI's texts give it as their value, and answer to the selector only.
+    private static func shows(_ text: String, in window: PanelWindow) -> Bool {
+        window.host.layoutSubtreeIfNeeded()
+        func search(_ element: AnyObject) -> Bool {
+            let value = element.perform?(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String
+            return value == text || (element.accessibilityChildren?() ?? []).contains { search($0 as AnyObject) }
+        }
+        return search(window.host)
     }
 
     private static func checkControls(_ directory: URL) async throws {
