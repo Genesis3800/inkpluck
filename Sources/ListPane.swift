@@ -90,7 +90,8 @@ struct ListPane: View {
     }
 
     private var rows: some View {
-        let query = TranscriptIndex.normalize(model.query)
+        // The rows mark the words of the search whose results they show. The list goes back to its top at once.
+        let query = model.shownTerm, typed = TranscriptIndex.normalize(model.query)
         let numbers = model.numberedRows
         let entries = entries
         return ScrollViewReader { scroll in
@@ -129,7 +130,7 @@ struct ListPane: View {
                 Task { scroll.scrollTo(chosen) }
             }
             .onChange(of: model.isOpen) { scroll.scrollTo("rows", anchor: .top) }
-            .onChange(of: query) { scroll.scrollTo("rows", anchor: .top) }
+            .onChange(of: typed) { scroll.scrollTo("rows", anchor: .top) }
         }
     }
 }

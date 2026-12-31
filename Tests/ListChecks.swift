@@ -14,6 +14,7 @@ enum ListChecks {
         try await checkLongSearch(directory.appending(path: "long-search"))
         try await checkSearch(directory.appending(path: "search"))
         try await checkRedrawing(directory.appending(path: "redrawing"))
+        try await checkMarks(directory.appending(path: "marks"))
         try await checkLongText(directory.appending(path: "long-text"))
         try await checkDragging(directory.appending(path: "dragging"))
         try await checkMovingPins(directory.appending(path: "pins"))
@@ -423,6 +424,31 @@ enum ListChecks {
                   "The pointer, the arrow keys, a pin's line, the side pane, a missing file and a copy change only the rows they concern"
                       + not(looks))
         try check(counts.isEmpty, "Only those rows are drawn again" + not(counts))
+    }
+
+    /// Each letter typed drew the next words' marks on the last results first, which the next results replaced a moment later.
+    private static func checkMarks(_ directory: URL) async throws {
+        let stage = try await Stage(directory)
+        defer { stage.close() }
+        let model = stage.model
+        model.query = "ferries"
+        try await waitUntil("two results") { !model.isLookingUp && model.results.count == 2 }
+        try await stage.settle()
+        let ids = model.results.map(\.id)
+        func drawings(of ids: [UUID]) throws -> [Data?] {
+            try ids.map { id in
+                guard let row = stage.rows.first(where: { $0.id == id }) else { throw CheckFailure("No row for a result.") }
+                return stage.host.drawing(of: row)
+            }
+        }
+        let marked = try drawings(of: ids)
+        model.query = "harbour"
+        stage.host.layoutSubtreeIfNeeded()
+        let waiting = model.isLookingUp, typed = try drawings(of: ids)
+        try check(waiting && typed == marked, "While the next results are on their way, the rows keep the marks of the results on view")
+        try await waitUntil("the next result") { !model.isLookingUp }
+        try await stage.settle()
+        try check(model.results.map(\.id) == [ids[0]] && (try drawings(of: [ids[0]])) != [marked[0]], "Then the rows mark the new words")
     }
 
     private static func checkLongText(_ directory: URL) async throws {

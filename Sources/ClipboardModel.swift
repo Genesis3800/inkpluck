@@ -89,6 +89,8 @@ final class ClipboardModel {
     private var clipMatches: Set<UUID> = []
     /// What the last finished search found. It stays on view until the next results are in, so the list doesn't flicker.
     @ObservationIgnored private var found: Set<UUID> = []
+    /// The search that `found` belongs to. The rows mark its words, so the marks change together with the results.
+    @ObservationIgnored private var foundTerm = ""
     /// Original texts of matching pictures, for the words shown in search results.
     private var transcripts: [UUID: String] = [:]
     /// Each row's words around the match, and the query they belong to. They go with the transcripts when the search ends.
@@ -173,7 +175,7 @@ final class ClipboardModel {
             return aDate == bDate ? a.id.uuidString > b.id.uuidString : aDate > bDate
         }
         if isSearching {
-            if !isLookingUp { found = clipMatches.union(reader.historySearch?.matches ?? []) }
+            if !isLookingUp { (found, foundTerm) = (clipMatches.union(reader.historySearch?.matches ?? []), term) }
             made.rows = (made.pins + made.recent).filter { item in
                 found.contains(item.id) && (filter == .all || item.isImage == (filter == .images))
             }
@@ -221,6 +223,12 @@ final class ClipboardModel {
     /// The results for the query are still on their way.
     var isLookingUp: Bool { isSearching && (matchedTerm != term || reader.historySearch?.isSearching == true) }
 
+    /// The search whose results are on view, as TranscriptIndex prepares it. Empty when there is none.
+    var shownTerm: String {
+        _ = listing
+        return isSearching ? foundTerm : ""
+    }
+
     /// The words around a match in a picture, once its text has been looked up.
     func transcript(of id: UUID) -> String? { transcripts[id] }
 
@@ -247,6 +255,7 @@ final class ClipboardModel {
         guard isSearching else {
             clipMatches = []
             matchedTerm = ""
+            foundTerm = ""
             transcripts = [:]
             rowMatches = [:]
             filter = .all
