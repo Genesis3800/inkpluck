@@ -811,10 +811,12 @@ final class PanelModel {
     func removeNewestSelection() -> Bool {
         guard case .idle = phase, mode == .verify else { return false }
         if isSelectingCells {
-            guard let selection = tableSelection else { return false }
+            guard let selection = tableSelection, let table = selectedTable else { return false }
             let drags = selection.rowDrags ?? [:]
-            guard let newest = selection.rows.map({ drags[$0] ?? 0 }).max() else { return false }
-            var rows = selection.rows.filter { (drags[$0] ?? 0) == newest }
+            // A damaged file can hold rows that the table doesn't have.
+            let selected = selection.rows.filter(table.rows.indices.contains)
+            guard let newest = selected.map({ drags[$0] ?? 0 }).max() else { return false }
+            var rows = selected.filter { (drags[$0] ?? 0) == newest }
             if newest == 0, let last = IndexSet(rows).rangeView.last { rows = Set(last) }
             return removeRows(rows)
         }
@@ -937,7 +939,8 @@ final class PanelModel {
             case .rows(_, let drags): numbers += drags.values
             }
         }
-        return (numbers.max() ?? 0) + 1
+        // A damaged file can hold the largest number there is, and one more would stop the app.
+        return min(numbers.max() ?? 0, .max - 1) + 1
     }
 
     func reportUnmappedAddition() {

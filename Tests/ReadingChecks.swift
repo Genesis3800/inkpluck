@@ -24,6 +24,7 @@ enum ReadingChecks {
         try await checkRemovalAndQuit(directory.appending(path: "removal"))
         try await checkSavedReadings(directory.appending(path: "saved"))
         try await checkTablesWithoutRows(directory.appending(path: "no-rows"))
+        try await checkDamagedSelections(directory.appending(path: "damaged-selections"))
         try await checkOldSelections(directory.appending(path: "old"))
         try await checkDraftAfterTemporaryReading(directory.appending(path: "draft-recovery"))
         try await checkSearchReplacement(directory.appending(path: "search"))
@@ -798,6 +799,48 @@ enum ReadingChecks {
         try await waitUntil("the new reading") { restarted.model.result?.document != nil && restarted.hasSavedReading(0) }
         try check(restarted.model.tables.isEmpty, "Its new reading replaces the file")
         await restarted.finish()
+    }
+
+    /// Values that no build writes into a saved selection: a drag number as large as a number can be, and rows that the table
+    /// doesn't have.
+    private static func checkDamagedSelections(_ root: URL) async throws {
+        let drags = try await ReadingStage(root.appending(path: "drag"), images: 1)
+        let map = FragmentMap(drags.reading(0))
+        guard let alpha = map.span(in: 0..<5), let beta = map.span(in: 6..<10) else { throw CheckFailure("No letters to drag.") }
+        try drags.store.saveSelection(SavedSelection(fragments: [SelectedFragment(alpha, drag: .max)]), for: drags.ids[0])
+        try await drags.open(0)
+        drags.document.answer(with: drags.reading(0))
+        try await waitUntil("the saved piece") { drags.model.result?.fragmentMap != nil && drags.model.fragments.count == 1 }
+        drags.model.commitFragment(beta, additive: true)
+        try check(drags.model.fragments.count == 2, "A saved drag number as large as a number can be doesn't stop the next drag")
+        await drags.finish()
+
+        let cells = try await ReadingStage(root.appending(path: "rows"), images: 1)
+        let rows = [CGRect(x: 10, y: 40, width: 180, height: 18), CGRect(x: 10, y: 58, width: 180, height: 18)]
+        let columns = [CGRect(x: 10, y: 40, width: 90, height: 36), CGRect(x: 100, y: 40, width: 90, height: 36)]
+        guard let table = DocumentTable(rows: [["A", "B"], ["C", "D"]], bounds: CGRect(x: 10, y: 40, width: 180, height: 36),
+                                        rowBounds: rows, columnBounds: columns) else { throw CheckFailure("No table.") }
+        var reading = cells.reading(0)
+        reading.tables = [table]
+        var selection = TableSelection(tableID: table.id)
+        selection.rows = [-1_000_000, 0, 1]
+        selection.columns = 0...1
+        try cells.store.saveSelection(SavedSelection(tableSelection: selection), for: cells.ids[0])
+        try await cells.open(0)
+        cells.document.answer(with: reading)
+        try await waitUntil("the saved cells") { cells.model.isSelectingCells }
+        // AppKit's run loop would catch an exception in Delete, and the main thread would then do nothing more. So the deadline
+        // waits on another thread, and the checks fail instead of waiting for ever.
+        let deadline = DispatchWorkItem { @Sendable in
+            print("FAIL Delete stopped at a saved row that the table doesn't have.")
+            exit(1)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: deadline)
+        let removed = cells.model.removeNewestSelection()
+        deadline.cancel()
+        try check(removed && cells.model.tableSelection?.rows == [-1_000_000] && !cells.model.removeNewestSelection(),
+                  "A saved row that the table doesn't have doesn't stop Delete, which removes only the table's own rows")
+        await cells.finish()
     }
 
     // MARK: Work saved by earlier builds
