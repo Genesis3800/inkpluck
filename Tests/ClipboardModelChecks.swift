@@ -169,7 +169,7 @@ enum ClipboardModelChecks {
             ("later-dates", checkLaterDates),
             ("captions", checkDeletedCaption), ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
             ("late-results", checkLateResults), ("pausing", checkPausing), ("old", checkOldItems), ("old-on-disk", checkOldOnDisk),
-            ("clock", checkClockAhead), ("pictures", checkPictures), ("picture-text", checkPictureText), ("failures", checkFailures), ("speed", checkSpeed)
+            ("clock", checkClockAhead), ("full-list", checkEditingFullList), ("pictures", checkPictures), ("picture-text", checkPictureText), ("failures", checkFailures), ("speed", checkSpeed)
         ]
         for (name, part) in parts { try await part(directory.appending(path: name)) }
     }
@@ -1037,6 +1037,41 @@ enum ClipboardModelChecks {
         try await waitUntil("edited text found") { model.results.map(\.id) == [other] }
         try check(true, "Results follow an edit made during the search")
         await stage.finish()
+    }
+
+    /// Something is copied while the oldest text of a full list is being edited, as with Cut or Copy in the editor.
+    private static func checkEditingFullList(_ root: URL) async throws {
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let clips = ClipHistory(store: ClipStore(directory: root.appending(path: "clips")))
+        let model = ClipboardModel(reader: PanelModel(pasteboard: board), clips: clips, preferences: Preferences(defaults: MemoryDefaults()),
+                                   pasteboard: board)
+        clips.start()
+        for number in 1...3 { clips.add(.text("Crossing \(number)"), at: .now - 60 + Double(number), limit: 3) }
+        guard let oldest = clips.clips.last else { throw CheckFailure("No oldest text.") }
+        model.opened()
+        model.edit(oldest.id)
+        model.editedText = { "Crossing 1, then the late ferry" }
+        // The app saves a copy made in its window as one from Inkpluck, under the limit from Settings.
+        clips.add(.text("the late ferry"), from: .inkpluck, at: .now, limit: 3)
+        try await ReadingChecks.settle(0.1)
+        try check(clips.clips.map(\.title) == ["the late ferry", "Crossing 3", "Crossing 1"] && model.editing == oldest.id && model.shown == oldest.id,
+                  "A copy made while the oldest text of a full list is edited takes the next oldest, and the editing goes on")
+        model.finishEditing()
+        try check(clips.text(of: oldest.id) == "Crossing 1, then the late ferry" && clips.clips.last?.id == oldest.id &&
+                  clips.clips.last?.date == oldest.date, "The edit is saved, and the text keeps its date, as every edited text does")
+
+        // With a limit of 1 the edited text and the copy just made can't both count, and both stay.
+        clips.trim(to: 1)
+        guard let only = clips.clips.first, clips.clips.count == 1 else { throw CheckFailure("No single text.") }
+        model.edit(only.id)
+        clips.add(.text("Skerry"), from: .inkpluck, at: .now, limit: 1)
+        try await ReadingChecks.settle(0.1)
+        try check(clips.clips.map(\.title) == ["Skerry", only.title] && model.editing == only.id,
+                  "With a limit of 1 too, the text being edited stays beside the copy")
+        model.cancelEditing()
+        model.closed()
+        await clips.finish()
     }
 
     private static func checkDragging(_ root: URL) async throws {

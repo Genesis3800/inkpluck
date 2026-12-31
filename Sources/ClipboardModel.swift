@@ -70,8 +70,8 @@ final class ClipboardModel {
     private(set) var isDragging = false
     /// The pane has shown a picture since it opened, so the window keeps the reader's width for texts too.
     private(set) var keepsReaderWidth = false
-    /// The item whose text is being edited in the pane.
-    private(set) var editing: UUID?
+    /// The item whose text is being edited in the pane. The limit for texts doesn't take it meanwhile.
+    private(set) var editing: UUID? { didSet { clips.editing = editing } }
     /// The text in the pane's editor.
     @ObservationIgnored var editedText: () -> String? = { nil }
 

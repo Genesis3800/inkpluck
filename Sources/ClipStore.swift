@@ -91,11 +91,13 @@ final class ClipStore: Sendable {
             rows.sort { HistoryStore.isNewer(($0.clip.date, $0.clip.id), than: ($1.clip.date, $1.clip.id)) }
         }
 
-        /// The row `kept`, a copy just made, counts as the newest, so the limit never cuts it.
-        mutating func trim(to limit: Int, keeping kept: UUID? = nil) {
+        /// The row `kept`, a copy just made, counts as the newest, so the limit never cuts it. Nor does it cut `spared`, a text that
+        /// is being edited, which stays as a pinned one does. It counts next, so that an older text goes in its place.
+        mutating func trim(to limit: Int, keeping kept: UUID? = nil, sparing spared: UUID? = nil) {
             let unpinned = rows.filter { $0.clip.pin == nil }
-            let counted = unpinned.filter { $0.clip.id == kept } + unpinned.filter { $0.clip.id != kept }
-            let surplus = Set(counted.dropFirst(max(0, limit)).map(\.clip.id))
+            let first = unpinned.filter { $0.clip.id == kept } + unpinned.filter { $0.clip.id == spared && $0.clip.id != kept }
+            let counted = first + unpinned.filter { $0.clip.id != kept && $0.clip.id != spared }
+            let surplus = Set(counted.dropFirst(max(0, limit)).map(\.clip.id).filter { $0 != spared })
             rows.removeAll { surplus.contains($0.clip.id) }
         }
     }
@@ -189,8 +191,10 @@ final class ClipStore: Sendable {
 
     // MARK: Changing
 
-    /// Saves a copy. A text or files copied before keep their identity and their pin.
-    func add(_ capture: ClipCapture, from source: CopySource? = nil, at date: Date, limit: Int) throws -> (id: UUID, snapshot: Snapshot) {
+    /// Saves a copy. A text or files copied before keep their identity and their pin. The limit doesn't take `edited`, the text
+    /// that is being edited.
+    func add(_ capture: ClipCapture, from source: CopySource? = nil, at date: Date, limit: Int,
+             sparing edited: UUID? = nil) throws -> (id: UUID, snapshot: Snapshot) {
         var contents = Contents(capture, at: date)
         contents.clip.source = source
         let fresh = contents.clip.id
@@ -213,7 +217,7 @@ final class ClipStore: Sendable {
             }
             index.rows.append(try save(&contents))
             index.sort()
-            index.trim(to: room, keeping: contents.clip.id)
+            index.trim(to: room, keeping: contents.clip.id, sparing: edited)
             // A new copy that the limit cuts at once leaves no file that no row shows. A text copied before is in the index, so its
             // file goes after the index, as the file of every removed row does.
             if contents.clip.id == fresh, !index.ids.contains(fresh) { try? FileManager.default.removeItem(at: clipURL(fresh)) }

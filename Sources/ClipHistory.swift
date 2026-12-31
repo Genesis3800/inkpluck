@@ -12,6 +12,8 @@ class ClipHistory {
     /// Whether there are also clips or files that this version can't read. The list doesn't show them.
     private(set) var hasUnreadable = false
     private(set) var isReady = false
+    /// The clip whose text is being edited in the window. The limit doesn't take it meanwhile.
+    @ObservationIgnored var editing: UUID?
 
     private let store: ClipStore
     /// Goes up with every change, for searches under way.
@@ -42,7 +44,7 @@ class ClipHistory {
     /// oldest clip that isn't pinned goes, but no more than the copy adds. A longer list waits for Settings.
     func add(_ capture: ClipCapture, from source: CopySource? = nil, at date: Date, limit: Int) {
         publish("save what you copied") {
-            let (id, snapshot) = try store.add(capture, from: source, at: date, limit: limit)
+            let (id, snapshot) = try store.add(capture, from: source, at: date, limit: limit, sparing: editing)
             if case .files(let urls) = capture { keepAccess(to: urls, for: id) }
             return snapshot
         }
