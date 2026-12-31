@@ -319,6 +319,8 @@ struct SearchMatch: Equatable, Sendable {
         if let nearby = line.index(range.lowerBound, offsetBy: -room, limitedBy: line.startIndex), nearby > line.startIndex {
             let lead = line[line.index(nearby, offsetBy: room / 2)..<range.lowerBound]
             start = lead.firstIndex(of: " ").map(line.index(after:)) ?? lead.startIndex
+            // A space and an accent after it are one character. A match that starts with the accent starts inside it.
+            start = min(start, range.lowerBound)
         }
         before = (start > line.startIndex ? "…" : "") + line[start..<range.lowerBound]
         words = String(line[range])

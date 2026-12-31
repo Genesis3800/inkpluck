@@ -57,6 +57,13 @@ enum ListChecks {
             }
         }
         try check(matches > 1000, "Odd Unicode never breaks a match")
+        // The line break before a mark becomes a space, which makes one character with it.
+        let word = String(repeating: "a", count: 30)
+        let marks = [(word + "\n\u{301}x tail", "\u{301}x"), (word + "\t\u{301}x tail", "\u{301}x"), (word + "\n\u{93F}\u{915} more", "\u{93F}\u{915}"),
+                     ("https://example.com/a/long/address/without/spaces\n\u{E34}\u{E01} more", "\u{E34}\u{E01}"), (word + "\n\u{1F3FD} more", "\u{1F3FD}")]
+        try check(marks.allSatisfy { text, query in found(query, in: text).map { $0.before == "…" && $0.words == query } == true }
+                      && found("\u{301}x", in: "Invoice 2026 December\n\u{301}x", room: 14)?.words == "\u{301}x",
+                  "A search that begins with an accent or a vowel sign finds it at the start of a line after a long word")
     }
 
     private static func checkKeyPlaces() throws {
