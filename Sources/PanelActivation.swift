@@ -20,12 +20,22 @@ enum PanelActivation {
     static func remembers(frontmost: pid_t?, own: pid_t) -> Bool {
         frontmost.map { $0 != own } ?? false
     }
+
+    /// How long the focus waits before it goes back as the panel closes. Not at all after Return or ⌘1 to ⌘9: no other window
+    /// follows them, and the next key, such as ⌘V, is meant for the app in front.
+    static func waitBeforeFocusGoesBack(closedByKey: Bool) -> Duration {
+        closedByKey ? .zero : .milliseconds(150)
+    }
 }
 
 /// Makes Inkpluck the active app when the screenshot in the menu bar panel it sits in is clicked, and gives the focus back
 /// when the panel closes.
 struct PanelActivator: NSViewRepresentable {
+    /// Whether the panel closed after Return or ⌘1 to ⌘9.
+    let closedByKey: () -> Bool
+
     final class Activator: NSView {
+        var closedByKey: () -> Bool = { false }
         private var open = false
         /// Whether a click on the screenshot asked to make Inkpluck active since the panel opened.
         private var activated = false
@@ -81,11 +91,11 @@ struct PanelActivator: NSViewRepresentable {
                 previous = nil
                 return
             }
-            let panel = window
+            let panel = window, wait = PanelActivation.waitBeforeFocusGoesBack(closedByKey: closedByKey())
             // Settings, About, the Changelogs and Sparkle's windows open right after the panel closes for them, and a click
             // on another app makes that app active just as the panel closes. Let both settle first.
             Task { @MainActor [weak self, weak panel] in
-                try? await Task.sleep(for: .milliseconds(150))
+                if wait > .zero { try? await Task.sleep(for: wait) }
                 // macOS reports the panel's closing and opening late, so it may already be showing again. The focus then
                 // goes back when it closes again.
                 guard self?.open != true, panel?.isVisible != true else { return }
@@ -102,7 +112,12 @@ struct PanelActivator: NSViewRepresentable {
         }
     }
 
-    func makeNSView(context: Context) -> Activator { Activator() }
-    func updateNSView(_ activator: Activator, context: Context) {}
+    func makeNSView(context: Context) -> Activator {
+        let activator = Activator()
+        activator.closedByKey = closedByKey
+        return activator
+    }
+
+    func updateNSView(_ activator: Activator, context: Context) { activator.closedByKey = closedByKey }
     static func dismantleNSView(_ activator: Activator, coordinator: ()) { NotificationCenter.default.removeObserver(activator) }
 }

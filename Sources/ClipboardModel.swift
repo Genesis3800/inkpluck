@@ -39,6 +39,8 @@ final class ClipboardModel {
     @ObservationIgnored private let clock: any ReadingClock
     /// Closes the window. The app sets it.
     @ObservationIgnored var closeWindow: () -> Void = {}
+    /// The window last closed after Return or ⌘1 to ⌘9, so the next key, such as ⌘V, is meant for the app in front.
+    @ObservationIgnored private(set) var closedByKey = false
     @ObservationIgnored var openAddress: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     @ObservationIgnored var revealFiles: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
     /// What the Mac's clocks show. Checks replace it, as they can't set the Mac's clock.
@@ -290,6 +292,7 @@ final class ClipboardModel {
         firstDates = [:]
         isOpen = true
         missing = []
+        closedByKey = false
         listScrolled()
         reader.opened()
         // Opening checks the clipboard once more, so a copy made just before counts as made before.
@@ -530,7 +533,10 @@ final class ClipboardModel {
             try? await clock.sleep(seconds: delay ?? Self.buttonFeedback)
             guard !Task.isCancelled, let self else { return }
             copied = nil
-            if delay != nil { closeWindow() }
+            if delay != nil {
+                closedByKey = delay == Self.keyFeedback
+                closeWindow()
+            }
         }
     }
 

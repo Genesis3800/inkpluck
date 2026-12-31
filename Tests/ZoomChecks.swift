@@ -132,6 +132,9 @@ enum ZoomChecks {
         try check(PanelActivation.remembers(frontmost: 12, own: 34) && !PanelActivation.remembers(frontmost: 34, own: 34)
                   && !PanelActivation.remembers(frontmost: nil, own: 34),
                   "The panel remembers the app in front when it opens, unless that is Inkpluck, as when it opens again quickly")
+        try check(PanelActivation.waitBeforeFocusGoesBack(closedByKey: false) == .milliseconds(150)
+                      && PanelActivation.waitBeforeFocusGoesBack(closedByKey: true) == .zero,
+                  "The focus goes back a moment after the panel closes, and at once after Return or ⌘1 to ⌘9")
         let board = NSPasteboard.forChecks()
         defer { board.releaseGlobally() }
         let reader = PanelModel(pasteboard: board)

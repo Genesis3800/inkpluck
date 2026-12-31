@@ -165,7 +165,7 @@ enum ClipboardModelChecks {
         let parts: [(String, (URL) async throws -> Void)] = [
             ("opening", checkOpening), ("arrivals", checkArrivals), ("pointing", checkPointing), ("holding", checkHolding),
             ("cells", checkCells), ("escape", checkEscape), ("arrows", checkArrows), ("space", checkSpaceAtFirst), ("return", checkReturn),
-            ("picture-keys", checkKeysInPicture),
+            ("picture-keys", checkKeysInPicture), ("closing-by-key", checkClosingByKey),
             ("numbers", checkNumbers), ("order", checkOrder), ("pins", checkPins), ("deleting", checkDeleting),
             ("later-dates", checkLaterDates),
             ("captions", checkDeletedCaption), ("copying", checkCopying), ("editing", checkEditing), ("dragging", checkDragging), ("search", checkSearch),
@@ -685,6 +685,30 @@ enum ClipboardModelChecks {
         try check(model.copied == .row(older), "Return copies that picture too")
         try await stage.pass(0.05)
         try check(stage.closings == 1 && !model.isOpen, "Then the window closes")
+        await stage.finish()
+    }
+
+    /// No other window follows Return and ⌘1 to ⌘9, and the next key, such as ⌘V, is meant for the app in front.
+    private static func checkClosingByKey(_ root: URL) async throws {
+        let stage = try await Stage(root)
+        let model = stage.model, ferry = stage.clips.copied("Harbour Ferries", at: 2)
+        stage.clips.copied("Old Quay", at: 1)
+        // Opens the window, closes it, and tells whether the keyboard goes back to the app in front at once.
+        func closed(_ how: () -> Void, waiting seconds: Double) async throws -> Bool {
+            try await stage.open()
+            let closings = stage.closings
+            how()
+            try await stage.settle()
+            try await stage.pass(seconds)
+            guard stage.closings == closings + 1, !model.isOpen else { throw CheckFailure("The window didn't close.") }
+            return model.closedByKey
+        }
+        let afterReturn = try await closed({ _ = model.press(.down); _ = model.press(.enter) }, waiting: ClipboardModel.keyFeedback)
+        let afterNumber = try await closed({ _ = model.press(.number(2)) }, waiting: ClipboardModel.keyFeedback)
+        let afterEscape = try await closed({ _ = model.press(.escape) }, waiting: 0)
+        let afterClick = try await closed({ model.click(ferry) }, waiting: ClipboardModel.rowFeedback)
+        try check(afterReturn && afterNumber, "After Return and ⌘1 to ⌘9 the keyboard goes back to the app in front at once")
+        try check(!afterEscape && !afterClick, "After other closings, such as Esc or a click on a row, it waits as before")
         await stage.finish()
     }
 

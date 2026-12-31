@@ -26,7 +26,7 @@ struct ClipboardView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge)
         .onAppear { hasAppeared = true }
         // As large as the window, it would hide everything in it from macOS's search for what is under the pointer.
-        .background { PanelActivator().frame(width: 0, height: 0).accessibilityHidden(true) }
+        .background { PanelActivator(closedByKey: { model.closedByKey }).frame(width: 0, height: 0).accessibilityHidden(true) }
     }
 
     private var divider: some View { Rectangle().fill(Glass.line).frame(width: PanelLayout.divider) }
