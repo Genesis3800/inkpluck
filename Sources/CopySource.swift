@@ -109,8 +109,10 @@ final class FrontApp {
     }
 
     /// Whether one of these apps is in front, or was announced since this was last asked. Every check asks it once.
+    /// An app's helpers count as the app: com.apple.Passwords.MenuBarExtra, the key in the menu bar, as com.apple.Passwords.
     func isOne(of apps: [String]) -> Bool {
         defer { announced = [] }
-        return identifier.map(apps.contains) == true || announced.contains(where: apps.contains)
+        func isListed(_ app: String) -> Bool { apps.contains { app == $0 || app.hasPrefix($0 + ".") } }
+        return identifier.map(isListed) == true || announced.contains(where: isListed)
     }
 }

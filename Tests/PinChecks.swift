@@ -722,6 +722,24 @@ enum PinChecks {
                   "It stays out if an excluded app was announced only after the last check and has been left since")
         copyText("ordinary again", to: board)
         try check(collector.check() == ["ordinary again"], "The next copy from another app is delivered")
+
+        // The key that Passwords puts in the menu bar is a helper app of its own.
+        let helper = "com.apple.Passwords.MenuBarExtra"
+        front = helper
+        copyText("secret from the menu bar", to: board)
+        try check(collector.check().isEmpty, "A copy stays out if a helper of an excluded app is in front, such as the key in the menu bar")
+        announce(safari)
+        _ = collector.check()
+        announce(helper)
+        copyText("secret from the menu bar again", to: board)
+        front = safari
+        announce(safari)
+        try check(collector.check().isEmpty, "It stays out if such a helper was announced and has just been left")
+        front = "com.apple.PasswordsX"
+        announce(front)
+        _ = collector.check()
+        copyText("from an app named alike", to: board)
+        try check(collector.check() == ["from an app named alike"], "An app whose identifier only starts like an excluded one's is not left out")
     }
 
     private static func checkSources() throws {
