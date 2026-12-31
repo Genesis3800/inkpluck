@@ -28,6 +28,7 @@ enum ClipChecks {
         try await checkSlowDisk(directory: directory.appending(path: "slow-disk"))
         try await checkFolders(directory: directory.appending(path: "folders"))
         try await checkPipes(directory: directory.appending(path: "pipes"))
+        try await checkBookmarks(directory: directory.appending(path: "bookmarks"))
         try checkQuitAfterCopy(directory: directory.appending(path: "quit"))
         try await checkQuickCopies(directory: directory.appending(path: "quick"))
     }
@@ -1000,6 +1001,50 @@ enum ClipChecks {
         _ = await (pipeStates, leaseStates)
         let waited = ContinuousClock.now - start
         try check(waited < .seconds(8), "A look at the pipe's row, and at a file copied after it, ends within seconds (\(waited))")
+    }
+
+    /// Making a bookmark opens the file. Only files and folders get one, so that nothing waits for a named pipe.
+    private static func checkBookmarks(directory: URL) async throws {
+        let files = FileManager.default
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let pipe = directory.appending(path: "Kiln log"), pipeLink = directory.appending(path: "Kiln log link")
+        guard mkfifo(pipe.path, 0o600) == 0 else { throw CheckFailure("Could not make a named pipe.") }
+        try files.createSymbolicLink(at: pipeLink, withDestinationURL: pipe)
+        defer {
+            let writer = open(pipe.path, O_WRONLY | O_NONBLOCK)
+            if writer >= 0 { close(writer) }
+        }
+        let lease = try makeFile("Studio lease.pdf", in: directory), photos = directory.appending(path: "Open studio photos")
+        _ = try makeFile("one.txt", in: photos)
+        let leaseLink = directory.appending(path: "Lease link")
+        try files.createSymbolicLink(at: leaseLink, withDestinationURL: lease)
+        let store = directory.appending(path: "store")
+        let clips = history(store)
+        func copy(_ url: URL, at time: Double) throws -> UUID {
+            guard let copied = try capture([url as NSURL]) else { throw CheckFailure("\(url.lastPathComponent) wasn't read.") }
+            clips.add(copied, at: date(time), limit: 200)
+            return clips.clips[0].id
+        }
+        let pipeRow = try copy(pipe, at: 1), pipeLinkRow = try copy(pipeLink, at: 2)
+        let others = try [lease, photos, leaseLink].enumerated().map { try copy($1, at: Double(3 + $0)) }
+
+        var start = ContinuousClock.now
+        await clips.finish()
+        var waited = ContinuousClock.now - start
+        try check(waited < .seconds(1.5), "Quitting right after a named pipe was copied doesn't wait for it (\(waited))")
+        start = .now
+        let states = (await clips.fileStates(of: pipeRow), await clips.fileStates(of: pipeLinkRow))
+        waited = ContinuousClock.now - start
+        try check(states.0.map(\.url?.path) == [pipe.path] && states.1.map(\.url?.path) == [pipeLink.path] && waited < .seconds(1.5),
+                  "A copied named pipe, and a link to one, are looked at at once (\(waited))")
+        let saved = ClipStore(directory: store)
+        func bookmark(_ id: UUID) throws -> Data? { try saved.contents(of: id).clip.files[0].bookmark }
+        try check(try bookmark(pipeRow) == nil && bookmark(pipeLinkRow) == nil, "Neither gets a bookmark, as making one would open the pipe")
+        try check(try others.allSatisfy { try bookmark($0) != nil }, "A file, a folder and a link to a file still get one")
+        let board = NSPasteboard.forChecks()
+        defer { board.releaseGlobally() }
+        let copiedBack = await clips.copy(pipeRow, plain: false, to: board)
+        try check(copiedBack && paths(on: board) == ["Kiln log"], "A click on the pipe's row copies it")
     }
 
     /// Waits on the main thread, which needs none of Swift's shared threads.

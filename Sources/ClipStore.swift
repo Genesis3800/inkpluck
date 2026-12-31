@@ -552,7 +552,7 @@ extension CopiedFile {
         let hasAccess = url.startAccessingSecurityScopedResource()
         defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .fileSizeKey, .contentTypeKey, .isUbiquitousItemKey,
-                                         .ubiquitousItemDownloadingStatusKey]
+                                         .ubiquitousItemDownloadingStatusKey, .isRegularFileKey, .isSymbolicLinkKey]
         guard !url.pathComponents.contains(where: { $0 == ".Trash" || $0 == ".Trashes" }),
               let values = try? url.resourceValues(forKeys: keys) else { return .missing }
         // The bookmark of a symbolic link leads to the file behind it, without counting as a move. The row has to name that file,
@@ -560,7 +560,13 @@ extension CopiedFile {
         name = url.lastPathComponent
         if hasMoved {
             path = url.path
-            bookmark = (try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess])) ?? bookmark
+            // Making a bookmark opens the file, which a named pipe or a device can keep waiting for ever. So only a file or a
+            // folder gets one, and a link goes by what it leads to.
+            let behind: URLResourceValues? = values.isSymbolicLink == true
+                ? (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])) : values
+            if behind?.isRegularFile == true || behind?.isDirectory == true {
+                bookmark = (try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess])) ?? bookmark
+            }
         }
         isFolder = values.isDirectory == true && values.isPackage != true
         type = values.contentType?.identifier
